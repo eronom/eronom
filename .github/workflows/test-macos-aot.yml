@@ -85,7 +85,7 @@ jobs:
 
   verify-macos:
     name: Execute & Test on macOS (arm64 + Rosetta x86_64)
-    runs-on: macos-14
+    runs-on: macos-latest
     needs: [cross-build-linux]
     steps:
       - name: Checkout repository
@@ -120,10 +120,14 @@ jobs:
           echo "$OUT_ARM64"
           [ "$OUT_ARM64" = "$EXPECTED" ]
 
-          OUT_X64=$(./ci-macos-out/mac_aot_x64)
-          echo "=== x86_64 (Rosetta) stdout ==="
-          echo "$OUT_X64"
-          [ "$OUT_X64" = "$EXPECTED" ]
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            OUT_X64=$(./ci-macos-out/mac_aot_x64)
+            echo "=== x86_64 (Rosetta) stdout ==="
+            echo "$OUT_X64"
+            [ "$OUT_X64" = "$EXPECTED" ]
+          else
+            echo "Rosetta 2 not installed on this runner; skipping x86_64 execution"
+          fi
 
       - name: Build eronom and eronom-cranelift on macOS
         run: |
@@ -150,10 +154,14 @@ jobs:
           echo "$OUT_HOST"
           [ "$OUT_HOST" = "$EXPECTED" ]
 
-          OUT_HOST_X64=$(./ci-macos-out/mac_aot_host_x64)
-          echo "=== host x86_64 stdout ==="
-          echo "$OUT_HOST_X64"
-          [ "$OUT_HOST_X64" = "$EXPECTED" ]
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            OUT_HOST_X64=$(./ci-macos-out/mac_aot_host_x64)
+            echo "=== host x86_64 stdout ==="
+            echo "$OUT_HOST_X64"
+            [ "$OUT_HOST_X64" = "$EXPECTED" ]
+          else
+            echo "Rosetta 2 not installed on this runner; skipping host x86_64 execution"
+          fi
 
       - name: Verify standalone fallback for objects and arrays on macOS
         run: |
