@@ -1,0 +1,172 @@
+name: Verify macOS Cranelift AOT
+
+on:
+  push:
+    branches:
+      - feat/macos-cranelift-aot
+  workflow_dispatch:
+
+concurrency:
+  group: macos-aot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cross-build-linux:
+    name: Cross-Compile macOS Mach-O on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-macos-aot
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc g++ clang libssl-dev
+
+      - name: Build eronom and eronom-cranelift
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Run Cranelift and AOT unit tests
+        run: |
+          cargo test -p eronom-cranelift
+          cargo test --lib jit::aot
+
+      - name: Cross-compile test script to macOS arm64 and x86_64
+        run: |
+          mkdir -p ci-macos-out
+          cat <<'EOF' > ci-macos-out/mac_aot_test.er
+          let greet = "hey"
+          greet = "macOS Cranelift!"
+          print(greet)
+
+          fn fib(n) {
+              if (n <= 1) {
+                  return n
+              }
+              return fib(n - 1) + fib(n - 2)
+          }
+          let res = fib(10)
+          print(res)
+
+          let neg = -42
+          print(neg)
+          EOF
+
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos -o ci-macos-out/mac_aot_arm64
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos-x86_64 -o ci-macos-out/mac_aot_x64
+
+          ls -lh ci-macos-out/
+          ARM64_SIZE=$(wc -c < ci-macos-out/mac_aot_arm64)
+          X64_SIZE=$(wc -c < ci-macos-out/mac_aot_x64)
+          if [ "$ARM64_SIZE" -ge 100000 ] || [ "$X64_SIZE" -ge 100000 ]; then
+            echo "::error::Expected pure-native micro-binaries < 100KB (got arm64=$ARM64_SIZE, x64=$X64_SIZE)"
+            exit 1
+          fi
+
+      - name: Upload cross-compiled macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-aot-cross-bins
+          path: ci-macos-out/*
+          if-no-files-found: error
+
+  verify-macos:
+    name: Execute & Test on macOS (arm64 + Rosetta x86_64)
+    runs-on: macos-14
+    needs: [cross-build-linux]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64-aot
+
+      - name: Download cross-compiled macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-aot-cross-bins
+          path: ci-macos-out
+
+      - name: Verify and run Linux cross-compiled Mach-O binaries on macOS
+        run: |
+          chmod +x ci-macos-out/mac_aot_arm64 ci-macos-out/mac_aot_x64
+          file ci-macos-out/mac_aot_arm64 ci-macos-out/mac_aot_x64
+          otool -L ci-macos-out/mac_aot_arm64 ci-macos-out/mac_aot_x64
+          codesign --verify --verbose=4 ci-macos-out/mac_aot_arm64
+          codesign --verify --verbose=4 ci-macos-out/mac_aot_x64
+
+          EXPECTED=$'macOS Cranelift!\n55\n-42'
+
+          OUT_ARM64=$(./ci-macos-out/mac_aot_arm64)
+          echo "=== arm64 stdout ==="
+          echo "$OUT_ARM64"
+          [ "$OUT_ARM64" = "$EXPECTED" ]
+
+          OUT_X64=$(./ci-macos-out/mac_aot_x64)
+          echo "=== x86_64 (Rosetta) stdout ==="
+          echo "$OUT_X64"
+          [ "$OUT_X64" = "$EXPECTED" ]
+
+      - name: Build eronom and eronom-cranelift on macOS
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Run Cranelift and AOT unit tests on macOS
+        run: |
+          cargo test -p eronom-cranelift
+          cargo test --lib jit::aot
+
+      - name: Build and run native macOS AOT binaries via host linker
+        run: |
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -o ci-macos-out/mac_aot_host
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos-x86_64 -o ci-macos-out/mac_aot_host_x64
+          ls -lh ci-macos-out/mac_aot_host ci-macos-out/mac_aot_host_x64
+          otool -L ci-macos-out/mac_aot_host ci-macos-out/mac_aot_host_x64
+          codesign --verify --verbose=4 ci-macos-out/mac_aot_host
+
+          EXPECTED=$'macOS Cranelift!\n55\n-42'
+
+          OUT_HOST=$(./ci-macos-out/mac_aot_host)
+          echo "=== host arm64 stdout ==="
+          echo "$OUT_HOST"
+          [ "$OUT_HOST" = "$EXPECTED" ]
+
+          OUT_HOST_X64=$(./ci-macos-out/mac_aot_host_x64)
+          echo "=== host x86_64 stdout ==="
+          echo "$OUT_HOST_X64"
+          [ "$OUT_HOST_X64" = "$EXPECTED" ]
+
+      - name: Verify standalone fallback for objects and arrays on macOS
+        run: |
+          cat <<'EOF' > ci-macos-out/mac_obj_test.er
+          let obj = { x: 10 }
+          let arr = [20, 30]
+          print(obj.x)
+          print(arr[1])
+          EOF
+          ./target/debug/eronom build ci-macos-out/mac_obj_test.er --aot -o ci-macos-out/mac_obj_bin
+          OUT_OBJ=$(./ci-macos-out/mac_obj_bin)
+          echo "=== fallback binary stdout ==="
+          echo "$OUT_OBJ"
+          EXPECTED_OBJ=$'10\n30'
+          [ "$OUT_OBJ" = "$EXPECTED_OBJ" ]
+
