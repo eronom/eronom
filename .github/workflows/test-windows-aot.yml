@@ -1,0 +1,170 @@
+name: Verify Windows Cranelift AOT
+
+on:
+  push:
+    branches:
+      - feat/windows-cranelift-aot
+  workflow_dispatch:
+
+concurrency:
+  group: windows-aot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cross-build-linux:
+    name: Cross-Compile Windows PE64 on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-windows-aot
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc g++ clang libssl-dev
+
+      - name: Build eronom and eronom-cranelift
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Run Cranelift and AOT unit tests
+        run: |
+          cargo test -p eronom-cranelift
+          cargo test --lib jit::aot
+
+      - name: Cross-compile test script to Windows x86_64
+        run: |
+          mkdir -p ci-windows-out
+          cat <<'EOF' > ci-windows-out/win_aot_test.er
+          let greet = "hey"
+          greet = "Windows Cranelift!"
+          print(greet)
+
+          fn fib(n) {
+              if (n <= 1) {
+                  return n
+              }
+              return fib(n - 1) + fib(n - 2)
+          }
+          let res = fib(10)
+          print(res)
+
+          let neg = -42
+          print(neg)
+          EOF
+
+          ./target/debug/eronom build ci-windows-out/win_aot_test.er --aot -t windows -o ci-windows-out/win_aot_x64.exe
+
+          ls -lh ci-windows-out/
+          WIN_SIZE=$(wc -c < ci-windows-out/win_aot_x64.exe)
+          if [ "$WIN_SIZE" -ge 100000 ]; then
+            echo "::error::Expected pure-native micro-binary < 100KB (got $WIN_SIZE)"
+            exit 1
+          fi
+
+      - name: Upload cross-compiled Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-aot-cross-bins
+          path: ci-windows-out/*
+          if-no-files-found: error
+
+  verify-windows:
+    name: Execute & Test on Windows (x86_64)
+    runs-on: windows-latest
+    needs: [cross-build-linux]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-aot
+
+      - name: Download cross-compiled Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-aot-cross-bins
+          path: ci-windows-out
+
+      - name: Run Linux cross-compiled PE64 binary on Windows
+        shell: pwsh
+        run: |
+          $item = Get-Item ci-windows-out\win_aot_x64.exe
+          Write-Host "Cross-compiled Windows binary size: $($item.Length) bytes"
+          $out = (& .\ci-windows-out\win_aot_x64.exe | Out-String).Trim() -replace "`r`n", "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          Write-Host "=== cross-compiled Windows stdout ==="
+          Write-Host $out
+          $expected = "Windows Cranelift!`n55`n-42"
+          if ($out -ne $expected) {
+            throw "Unexpected stdout:`n$out`nExpected:`n$expected"
+          }
+
+      - name: Build eronom and eronom-cranelift on Windows
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Run Cranelift and AOT unit tests on Windows
+        run: |
+          cargo test -p eronom-cranelift
+          cargo test --lib jit::aot
+
+      - name: Build and run native Windows AOT binary
+        shell: pwsh
+        run: |
+          .\target\debug\eronom.exe build ci-windows-out\win_aot_test.er --aot -o ci-windows-out\win_aot_host.exe
+          if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
+          $item = Get-Item ci-windows-out\win_aot_host.exe
+          Write-Host "Host Windows AOT binary size: $($item.Length) bytes"
+          if ($item.Length -ge 100000) {
+            throw "Expected pure-native micro-binary < 100KB, got $($item.Length)"
+          }
+          $out = (& .\ci-windows-out\win_aot_host.exe | Out-String).Trim() -replace "`r`n", "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          Write-Host "=== host Windows stdout ==="
+          Write-Host $out
+          $expected = "Windows Cranelift!`n55`n-42"
+          if ($out -ne $expected) {
+            throw "Unexpected stdout:`n$out`nExpected:`n$expected"
+          }
+
+      - name: Verify standalone fallback for objects and arrays on Windows
+        shell: pwsh
+        run: |
+          @(
+            'let obj = { x: 10 }',
+            'let arr = [20, 30]',
+            'print(obj.x)',
+            'print(arr[1])'
+          ) | Set-Content -Path ci-windows-out\win_obj_test.er -Encoding UTF8
+
+          .\target\debug\eronom.exe build ci-windows-out\win_obj_test.er --aot -o ci-windows-out\win_obj_bin.exe
+          if ($LASTEXITCODE -ne 0) { throw "Fallback build failed with exit code $LASTEXITCODE" }
+          $out = (& .\ci-windows-out\win_obj_bin.exe | Out-String).Trim() -replace "`r`n", "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
+          Write-Host "=== fallback binary stdout ==="
+          Write-Host $out
+          if ($out -ne "10`n30") {
+            throw "Unexpected fallback stdout: $out"
+          }

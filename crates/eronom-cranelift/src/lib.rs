@@ -1859,6 +1859,51 @@ print(res);
     }
 
     #[test]
+    fn test_cranelift_cross_windows_strings_and_neg() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_clif_win_str_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_clif_win_str_{}.exe", std::process::id()));
+        let script = r#"
+let greet = "hey"
+greet = "Windows Cranelift!"
+print(greet)
+
+fn fib(n) {
+    if (n <= 1) {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+let res = fib(10)
+print(res)
+
+let neg = -42
+print(neg)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+
+        let res = build_cranelift_binary(&script_path, &out_path, Some("windows"));
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Build failed: {:?}", res.err());
+
+        let bytes = std::fs::read(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let (code, output) = eronom::jit::aot::pe_writer::run_pe64_standalone(&bytes).unwrap();
+            assert_eq!(code, 0, "Windows executable exited with non-zero code");
+            let normalized = output.replace("\r\n", "\n");
+            assert_eq!(
+                normalized.trim(),
+                "Windows Cranelift!\n55\n-42",
+                "Unexpected output: {:?}",
+                output
+            );
+        }
+    }
+
+    #[test]
     fn test_cranelift_cross_macos_micro_binary() {
         let temp_dir = std::env::temp_dir();
         let script_path = temp_dir.join(format!("test_clif_mac_bin_{}.er", std::process::id()));
