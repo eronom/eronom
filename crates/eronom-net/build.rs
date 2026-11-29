@@ -1,7 +1,7 @@
 use std::env;
 use std::path::Path;
 
-fn collect_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+fn collect_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>, include_asm: bool) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut sorted: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         sorted.sort();
@@ -11,8 +11,8 @@ fn collect_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
                 if name == "des" || name == "rc4" || name == "md4" || name == "dsa" {
                     continue;
                 }
-                collect_sources(&p, out);
-            } else if p.extension().is_some_and(|ext| ext == "cc" || ext == "S") {
+                collect_sources(&p, out, include_asm);
+            } else if p.extension().is_some_and(|ext| ext == "cc" || (include_asm && ext == "S")) {
                 out.push(p);
             }
         }
@@ -29,10 +29,10 @@ fn main() {
     let bssl_dir = root_dir.join("deps").join("boringssl");
     if bssl_dir.exists() {
         let mut bssl_sources = Vec::new();
-        collect_sources(&bssl_dir.join("crypto"), &mut bssl_sources);
-        collect_sources(&bssl_dir.join("ssl"), &mut bssl_sources);
-        collect_sources(&bssl_dir.join("gen"), &mut bssl_sources);
-        collect_sources(&bssl_dir.join("third_party"), &mut bssl_sources);
+        collect_sources(&bssl_dir.join("crypto"), &mut bssl_sources, !is_windows);
+        collect_sources(&bssl_dir.join("ssl"), &mut bssl_sources, !is_windows);
+        collect_sources(&bssl_dir.join("gen"), &mut bssl_sources, !is_windows);
+        collect_sources(&bssl_dir.join("third_party"), &mut bssl_sources, !is_windows);
 
         let mut bssl_build = cc::Build::new();
         bssl_build
@@ -57,6 +57,13 @@ fn main() {
             .define("OPENSSL_NO_MD4", None)
             .warnings(false)
             .opt_level_str("z");
+
+        if is_windows {
+            bssl_build
+                .define("WIN32_LEAN_AND_MEAN", None)
+                .define("NOMINMAX", None)
+                .define("OPENSSL_NO_ASM", None);
+        }
 
         for src in &bssl_sources {
             println!("cargo:rerun-if-changed={}", src.display());
@@ -244,6 +251,7 @@ fn main() {
         println!("cargo:rustc-link-lib=dbghelp");
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rustc-link-lib=shell32");
+        println!("cargo:rustc-link-lib=bcrypt");
     } else if target_os == "macos" {
         println!("cargo:rustc-link-lib=c++");
     }
