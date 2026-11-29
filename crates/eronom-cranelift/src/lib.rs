@@ -1332,17 +1332,26 @@ pub fn build_cranelift_binary(
                     let liber_http = find_static_lib("er_http").unwrap_or_else(|| std::path::PathBuf::from("er_http.lib"));
                     let libusockets = find_static_lib("usockets").unwrap_or_else(|| std::path::PathBuf::from("usockets.lib"));
                     let libuv = find_static_lib("uv").unwrap_or_else(|| std::path::PathBuf::from("uv.lib"));
+                    let libboringssl = find_static_lib("boringssl");
                     let linker_bin = find_msvc_linker();
                     let mut cmd = Command::new(&linker_bin);
                     cmd.arg(&format!("/OUT:{}", output_path.display()))
                         .arg(&temp_obj)
                         .arg(&liber_http)
                         .arg(&libusockets)
-                        .arg(&libuv)
-                        .arg("ws2_32.lib")
+                        .arg(&libuv);
+
+                    if let Some(ref boringssl) = libboringssl {
+                        cmd.arg(boringssl);
+                    } else {
+                        cmd.arg("boringssl.lib");
+                    }
+
+                    cmd.arg("ws2_32.lib")
                         .arg("psapi.lib")
                         .arg("user32.lib")
                         .arg("advapi32.lib")
+                        .arg("bcrypt.lib")
                         .arg("iphlpapi.lib")
                         .arg("userenv.lib")
                         .arg("dbghelp.lib")
@@ -1355,13 +1364,16 @@ pub fn build_cranelift_binary(
                         .arg("/OPT:REF")
                         .arg("/OPT:ICF");
 
-                    if let Some(parent) = liber_http.parent() {
+                    if let Some(parent) = liber_http.parent().filter(|p| !p.as_os_str().is_empty()) {
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
-                    if let Some(parent) = libusockets.parent() {
+                    if let Some(parent) = libusockets.parent().filter(|p| !p.as_os_str().is_empty()) {
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
-                    if let Some(parent) = libuv.parent() {
+                    if let Some(parent) = libuv.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        cmd.arg(format!("/LIBPATH:{}", parent.display()));
+                    }
+                    if let Some(parent) = libboringssl.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
 
