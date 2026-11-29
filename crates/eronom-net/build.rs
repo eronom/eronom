@@ -244,6 +244,8 @@ fn main() {
         println!("cargo:rustc-link-lib=dbghelp");
         println!("cargo:rustc-link-lib=ole32");
         println!("cargo:rustc-link-lib=shell32");
+    } else if target_os == "macos" {
+        println!("cargo:rustc-link-lib=c++");
     }
 
     u_websockets_build.compile("er_http");
