@@ -121,14 +121,20 @@ jobs:
           }
 
       - name: Build eronom and eronom-cranelift on Windows
+        shell: pwsh
         run: |
           cargo build --bin eronom
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build -p eronom-cranelift
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Cranelift and AOT unit tests on Windows
+        shell: pwsh
         run: |
           cargo test -p eronom-cranelift
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --lib jit::aot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and run native Windows AOT binary
         shell: pwsh
