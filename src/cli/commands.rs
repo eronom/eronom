@@ -100,6 +100,7 @@ pub enum Commands {
         ssr: bool,
         ssg: bool,
         ppr: bool,
+        sc: bool,
         aot: bool,
         in_process: bool,
         cranelift: bool,
@@ -164,12 +165,13 @@ pub const BUILD_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::
     "-t, --target <target>       Target platform: host, windows, linux, macos",
     "-o, --output <output>       Output executable path",
     "--runner-stub <path>        Custom runner stub binary path",
+    "--sc/--self-contained       Package into a self-contained standalone binary",
     "--ssr                       Build for Server-Side Rendering (SSR)",
     "--ssg                       Build for Static Site Generation (SSG)",
     "--ppr                       Build for Partial Prerendering (PPR)",
     "--aot                       Compile ahead-of-time (AOT) to standalone native binary",
     "--in-process/--no-cc        Build standalone binary in-process without external cc",
-    "--cranelift                 Use pure-Rust Cranelift backend for native AOT codegen",
+    "--cranelift                 Use pure-Rust Cranelift backend (default for scripts)",
     "--mir                       [Deprecated] Legacy alias for native code generation",
     "-h, --help                  Print help",
 ));
@@ -242,7 +244,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let iter = eronom_clap::SliceIterator::new(args);
             let parsed = eronom_clap::parse_with_table(BUILD_TABLE, iter)?;
             if parsed.flag("-h") || parsed.flag("--help") {
-                let h = eronom_clap::format_help("eronom build [DIR] [OPTIONS]", BUILD_PARAMS, &[]);
+                let h = eronom_clap::format_help("eronom build [FILE|DIR] [OPTIONS]", BUILD_PARAMS, &[]);
                 print!("{}", h);
                 std::process::exit(0);
             }
@@ -264,6 +266,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let ssr = parsed.flag("--ssr");
             let ssg = parsed.flag("--ssg");
             let ppr = parsed.flag("--ppr");
+            let sc = parsed.flag("--sc") || parsed.flag("--self-contained");
             let aot = parsed.flag("--aot");
             let in_process = parsed.flag("--in-process") || parsed.flag("--no-cc");
             let cranelift = parsed.flag("--cranelift");
@@ -276,6 +279,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
                 ssr,
                 ssg,
                 ppr,
+                sc,
                 aot,
                 in_process,
                 cranelift,
@@ -499,4 +503,42 @@ pub fn get_port_from_config_file(dir: &str) -> Option<u16> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_build_sc_and_default_cranelift_forms() {
+        let cli_sc = Cli::try_parse_from(["eronom", "build", "app.er", "--sc", "-o", "app"]).unwrap();
+        match cli_sc.command.unwrap() {
+            Commands::Build { dir, output, sc, cranelift, aot, .. } => {
+                assert_eq!(dir, "app.er");
+                assert_eq!(output.as_deref(), Some("app"));
+                assert!(sc);
+                assert!(!cranelift);
+                assert!(!aot);
+            }
+            other => panic!("Expected Build command, got {:?}", other),
+        }
+
+        let cli_alias = Cli::try_parse_from(["eronom", "build", "app.er", "--self-contained", "-o", "app"]).unwrap();
+        match cli_alias.command.unwrap() {
+            Commands::Build { sc, .. } => assert!(sc),
+            other => panic!("Expected Build command, got {:?}", other),
+        }
+
+        let cli_default = Cli::try_parse_from(["eronom", "build", "app", "-o", "app"]).unwrap();
+        match cli_default.command.unwrap() {
+            Commands::Build { dir, output, sc, cranelift, aot, .. } => {
+                assert_eq!(dir, "app");
+                assert_eq!(output.as_deref(), Some("app"));
+                assert!(!sc);
+                assert!(!cranelift);
+                assert!(!aot);
+            }
+            other => panic!("Expected Build command, got {:?}", other),
+        }
+    }
 }

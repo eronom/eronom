@@ -69,7 +69,7 @@ eronom dev app/ -p 4000
 Compiles Eronom applications into production web bundles or standalone native machine binaries.
 
 ```bash
-eronom build [dir] [options]
+eronom build [file|dir] [options]
 ```
 
 **Target & Output Options**:
@@ -82,10 +82,12 @@ eronom build [dir] [options]
 - `--ssg`: Build for Static Site Generation (pre-renders pages to static HTML/CSS/JS).
 - `--ppr`: Build for Partial Prerendering (static shell with dynamic reactive streaming).
 
-**Native Standalone Compilation Options**:
-- `--aot`: Compile script ahead-of-time directly into a standalone native binary without needing an external runtime.
+**Native & Standalone Compilation Options**:
+- Default for `.er` scripts (`eronom build <file> -o <out>`, with or without `.er`): Compiles directly using the pure-Rust Cranelift native code generation backend (no `--cranelift` flag required).
+- `--sc` (`--self-contained`): Package the script or project into a self-contained standalone binary with the embedded runtime runner.
+- `--aot`: Compile script ahead-of-time directly into a standalone native binary (with automatic standalone fallback when required).
 - `--in-process` (or `--no-cc`): Generate native binaries entirely in-process without requiring an external GCC, Clang, or LLVM installation.
-- `--cranelift`: Compile using the pure-Rust Cranelift native code generation backend.
+- `--cranelift`: Explicitly select the pure-Rust Cranelift native code generation backend (default for scripts).
 
 ---
 

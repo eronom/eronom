@@ -1310,7 +1310,13 @@ pub fn build_cranelift_binary(
         f.instructions.iter().any(|i| matches!(i, EirInst::MakeObject { .. } | EirInst::MakeArray { .. } | EirInst::ArrayGet { .. } | EirInst::ArraySet { .. }))
     });
     if requires_runtime {
-        anyhow::bail!("Objects and arrays in standalone mode require runtime runner");
+        anyhow::bail!("Objects and arrays in standalone mode require runtime runner. Use '--sc' to package as a self-contained standalone binary.");
+    }
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
 
     let mut backend = CraneliftBackend::new(&module_name, target)?;

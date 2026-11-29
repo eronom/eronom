@@ -34,9 +34,11 @@ src/cli/
   - `--ssr`: Dynamic server rendering (default).
   - `--ssg`: Static site pre-rendering.
   - `--ppr`: Partial prerendering with streaming reactive islands.
-- Dispatches native machine code compilation:
-  - `--aot`: Native machine code via `src/jit/aot/`.
-  - `--cranelift`: Pure-Rust Cranelift compiler.
+- Dispatches native and standalone compilation:
+  - Default for `.er` scripts (`eronom build <file> -o <out>`): Pure-Rust Cranelift native compiler.
+  - `--sc` (`--self-contained`): Self-contained standalone single-binary bundle via `bundle.rs`.
+  - `--aot`: Native machine code via `src/jit/aot/` (with standalone runner fallback).
+  - `--cranelift`: Pure-Rust Cranelift compiler (default for scripts).
 - Packages self-contained single-binary executables via `bundle.rs` by embedding script assets directly into a native runner stub.
 
 ### 4. `spinner.rs`

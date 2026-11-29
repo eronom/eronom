@@ -39,6 +39,6 @@ eronom toolchain list
 # Install an optional toolchain
 eronom toolchain add cranelift
 
-# Compile a script using the Cranelift backend
-eronom build server.er --cranelift -o dist/server
+# Compile a script using the default Cranelift backend (no --cranelift needed)
+eronom build server -o dist/server
 ```

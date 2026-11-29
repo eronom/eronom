@@ -48,6 +48,55 @@ pub fn run_cli(args: Vec<String>) -> anyhow::Result<()> {
     }
 }
 
+fn resolve_build_script_path(raw_path: &Path, raw_arg: &str) -> Option<std::path::PathBuf> {
+    if raw_arg.ends_with(".er") {
+        return Some(raw_path.to_path_buf());
+    }
+    if raw_path.is_dir() {
+        return None;
+    }
+    let with_er = std::path::PathBuf::from(format!("{}.er", raw_arg));
+    if with_er.is_file() {
+        return Some(with_er);
+    }
+    if raw_path.is_file() {
+        return Some(raw_path.to_path_buf());
+    }
+    None
+}
+
+fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn package_self_contained(
+    entry_script: &Path,
+    project_dir: Option<&Path>,
+    out_path: &Path,
+    target: Option<&str>,
+    runner_stub: Option<&str>,
+) -> anyhow::Result<()> {
+    let display_target = project_dir.unwrap_or(entry_script);
+    println!(
+        "Packaging {} into self-contained standalone binary: {}",
+        display_target.display(),
+        out_path.display()
+    );
+    let stub_path = if let Some(s) = runner_stub {
+        std::path::PathBuf::from(s)
+    } else if let Some(p) = crate::jit::aot::resolve_target_stub(None, target) {
+        p
+    } else {
+        std::env::current_exe()?
+    };
+    bundle::create_standalone_binary(&stub_path, entry_script, project_dir, out_path)
+}
+
 pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
     match cmd {
         Commands::Init {
@@ -69,24 +118,37 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             ssr: _,
             ssg,
             ppr,
+            sc,
             aot,
             in_process,
             cranelift,
             mir,
         } => {
+            if sc && (cranelift || aot || mir) {
+                anyhow::bail!("Cannot use --sc together with --cranelift, --aot, or --mir.");
+            }
+
             if dir.starts_with("target=") || dir.starts_with("target:") {
                 let _val = dir.split_once('=').or_else(|| dir.split_once(':')).unwrap().1;
                 dir = ".".to_string();
             }
 
-            let path = Path::new(&dir);
-            let is_script = dir.ends_with(".er") || path.is_file();
-            let wants_binary = aot || cranelift || mir || output.is_some() || target.is_some() || runner_stub.is_some() || is_script;
+            let raw_path = Path::new(&dir);
+            let resolved_script = resolve_build_script_path(raw_path, &dir);
+            let is_script = resolved_script.is_some();
+            let wants_binary = sc
+                || aot
+                || cranelift
+                || mir
+                || output.is_some()
+                || target.is_some()
+                || runner_stub.is_some()
+                || is_script;
 
-            let stem = if is_script {
-                path.file_stem().unwrap_or_default()
+            let stem = if let Some(ref script_path) = resolved_script {
+                script_path.file_stem().unwrap_or_default()
             } else {
-                path.file_name().unwrap_or_default()
+                raw_path.file_name().unwrap_or_default()
             };
             let bin_name = if stem == "." || stem.is_empty() {
                 "server_bin".to_string()
@@ -101,37 +163,65 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                 out_path = out_path.join(&bin_name);
             }
 
-            if is_script {
-                let no_clif = std::env::var("ERONOM_NO_CRANELIFT").map(|v| v == "1" || v == "true").unwrap_or(false);
-                let use_cranelift = (cranelift || mir || (aot && in_process)) && !no_clif;
-                if use_cranelift {
-                    println!("Compiling {} into native standalone binary with Cranelift: {}", path.display(), out_path.display());
-                    crate::toolchain::run_cranelift_build(path, &out_path, target.as_deref())?;
-                    println!("✓ Successfully built native executable: {}", out_path.display());
-                    return Ok(());
+            let no_clif = std::env::var("ERONOM_NO_CRANELIFT")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false);
+
+            if let Some(ref script_path) = resolved_script {
+                if !script_path.exists() {
+                    anyhow::bail!("Source script not found: {}", script_path.display());
                 }
-                if aot {
-                    println!("Compiling {} into native standalone binary (AOT): {}", path.display(), out_path.display());
+                ensure_parent_dir(&out_path)?;
+
+                let use_sc = sc
+                    || (runner_stub.is_some() && !aot && !cranelift && !mir)
+                    || (no_clif && !aot && !cranelift && !mir);
+                if use_sc {
+                    package_self_contained(
+                        script_path,
+                        None,
+                        &out_path,
+                        target.as_deref(),
+                        runner_stub.as_deref(),
+                    )?;
+                } else if (aot && !(cranelift || mir || in_process)) || (aot && no_clif) {
+                    println!(
+                        "Compiling {} into native standalone binary (AOT): {}",
+                        script_path.display(),
+                        out_path.display()
+                    );
                     crate::jit::aot::build_aot_binary_with_target_and_options(
-                        path,
+                        script_path,
                         &out_path,
                         target.as_deref(),
                         in_process,
                         runner_stub.as_deref().map(Path::new),
                     )?;
                 } else {
-                    println!("Packaging {} into self-contained standalone binary: {}", path.display(), out_path.display());
-                    let stub_path = if let Some(ref s) = runner_stub {
-                        std::path::PathBuf::from(s)
-                    } else if let Some(p) = crate::jit::aot::resolve_target_stub(None, target.as_deref()) {
-                        p
-                    } else {
-                        std::env::current_exe()?
-                    };
-                    bundle::create_standalone_binary(&stub_path, path, None, &out_path)?;
+                    if no_clif {
+                        anyhow::bail!("Cranelift build disabled by ERONOM_NO_CRANELIFT");
+                    }
+                    println!(
+                        "Compiling {} into native standalone binary with Cranelift: {}",
+                        script_path.display(),
+                        out_path.display()
+                    );
+                    crate::toolchain::run_cranelift_build(
+                        script_path,
+                        &out_path,
+                        target.as_deref(),
+                    )?;
                 }
                 println!("✓ Successfully built native executable: {}", out_path.display());
                 return Ok(());
+            }
+
+            if !raw_path.exists() && wants_binary {
+                anyhow::bail!(
+                    "Source script '{}' (or '{}.er') or project directory not found.",
+                    dir,
+                    dir
+                );
             }
 
             let mode = if ppr {
@@ -147,24 +237,35 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
 
             // If user requested a binary output from the project directory, compile or package the entrypoint
             if wants_binary {
-                let build_server = path.join("build").join("server.er");
-                let direct_server = path.join("server.er");
+                let build_server = raw_path.join("build").join("server.er");
+                let direct_server = raw_path.join("server.er");
                 let script_to_compile = if build_server.exists() {
                     build_server
                 } else if direct_server.exists() {
                     direct_server
                 } else {
-                    path.join("main.er")
+                    raw_path.join("main.er")
                 };
 
-                let no_clif = std::env::var("ERONOM_NO_CRANELIFT").map(|v| v == "1" || v == "true").unwrap_or(false);
-                if (cranelift || mir || (aot && in_process)) && !no_clif {
-                    println!("Compiling {} into native standalone binary with Cranelift: {}", script_to_compile.display(), out_path.display());
-                    crate::toolchain::run_cranelift_build(&script_to_compile, &out_path, target.as_deref())?;
-                    println!("✓ Successfully built native executable: {}", out_path.display());
-                    return Ok(());
-                } else if aot {
-                    println!("Compiling {} into native standalone binary (AOT): {}", script_to_compile.display(), out_path.display());
+                ensure_parent_dir(&out_path)?;
+
+                if !sc && (cranelift || mir || (aot && in_process)) && !no_clif {
+                    println!(
+                        "Compiling {} into native standalone binary with Cranelift: {}",
+                        script_to_compile.display(),
+                        out_path.display()
+                    );
+                    crate::toolchain::run_cranelift_build(
+                        &script_to_compile,
+                        &out_path,
+                        target.as_deref(),
+                    )?;
+                } else if !sc && aot {
+                    println!(
+                        "Compiling {} into native standalone binary (AOT): {}",
+                        script_to_compile.display(),
+                        out_path.display()
+                    );
                     crate::jit::aot::build_aot_binary_with_target_and_options(
                         &script_to_compile,
                         &out_path,
@@ -173,15 +274,13 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         runner_stub.as_deref().map(Path::new),
                     )?;
                 } else {
-                    println!("Packaging {} into self-contained standalone binary: {}", path.display(), out_path.display());
-                    let stub_path = if let Some(ref s) = runner_stub {
-                        std::path::PathBuf::from(s)
-                    } else if let Some(p) = crate::jit::aot::resolve_target_stub(None, target.as_deref()) {
-                        p
-                    } else {
-                        std::env::current_exe()?
-                    };
-                    bundle::create_standalone_binary(&stub_path, &script_to_compile, Some(path), &out_path)?;
+                    package_self_contained(
+                        &script_to_compile,
+                        Some(raw_path),
+                        &out_path,
+                        target.as_deref(),
+                        runner_stub.as_deref(),
+                    )?;
                 }
                 println!("✓ Successfully built native executable: {}", out_path.display());
             }
@@ -243,5 +342,171 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn test_resolve_build_script_path_supports_omitted_er_extension() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "eronom_cli_resolve_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let script = temp_dir.join("hello.er");
+        std::fs::write(&script, "print(42)\n").unwrap();
+
+        // Without .er extension when output binary doesn't exist
+        let stem_arg = temp_dir.join("hello");
+        let resolved = resolve_build_script_path(&stem_arg, stem_arg.to_str().unwrap());
+        assert_eq!(resolved, Some(script.clone()));
+
+        // Without .er extension even when output binary already exists
+        std::fs::write(&stem_arg, b"previous binary").unwrap();
+        let resolved_with_existing_out =
+            resolve_build_script_path(&stem_arg, stem_arg.to_str().unwrap());
+        assert_eq!(resolved_with_existing_out, Some(script));
+
+        // Explicit .er path
+        let explicit = temp_dir.join("missing.er");
+        assert_eq!(
+            resolve_build_script_path(&explicit, explicit.to_str().unwrap()),
+            Some(explicit)
+        );
+
+        // Directory resolves to None (project build)
+        assert_eq!(
+            resolve_build_script_path(&temp_dir, temp_dir.to_str().unwrap()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_build_sc_rejects_conflicting_flags() {
+        let res_clif = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            "app.er".into(),
+            "--sc".into(),
+            "--cranelift".into(),
+        ]);
+        assert!(res_clif.is_err());
+
+        let res_aot = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            "app.er".into(),
+            "--sc".into(),
+            "--aot".into(),
+        ]);
+        assert!(res_aot.is_err());
+    }
+
+    #[test]
+    fn test_build_default_cranelift_without_flag_and_extension() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "eronom_cli_clif_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let script = temp_dir.join("calc.er");
+        let stem_arg = temp_dir.join("calc");
+        let out_bin = temp_dir.join("calc");
+        std::fs::write(&script, "let a = 19\nlet b = 23\nprint(a + b)\n").unwrap();
+
+        let res = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            stem_arg.to_str().unwrap().into(),
+            "-o".into(),
+            out_bin.to_str().unwrap().into(),
+        ]);
+        assert!(res.is_ok(), "Default Cranelift build failed: {:?}", res.err());
+
+        let actual_bin = if cfg!(windows) && out_bin.with_extension("exe").exists() {
+            out_bin.with_extension("exe")
+        } else {
+            out_bin.clone()
+        };
+        assert!(actual_bin.exists());
+        let meta = std::fs::metadata(&actual_bin).unwrap();
+        assert!(
+            meta.len() < 100_000,
+            "Expected native Cranelift micro-binary < 100KB, got {} bytes",
+            meta.len()
+        );
+
+        let output = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute compiled binary");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_build_sc_self_contained_standalone() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "eronom_cli_sc_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let script = temp_dir.join("app.er");
+        let out_bin = temp_dir.join("app_sc");
+        std::fs::write(
+            &script,
+            "let obj = { msg: \"self-contained\" }\nlet arr = [10, 20]\nprint(obj.msg)\nprint(arr[1])\n",
+        )
+        .unwrap();
+
+        let res = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            script.to_str().unwrap().into(),
+            "--sc".into(),
+            "-o".into(),
+            out_bin.to_str().unwrap().into(),
+        ]);
+        assert!(res.is_ok(), "--sc build failed: {:?}", res.err());
+        assert!(out_bin.exists());
+
+        let bytes = std::fs::read(&out_bin).unwrap();
+        assert!(bytes.ends_with(bundle::MAGIC_BYTES));
+
+        if crate::jit::aot::resolve_target_stub(None, None).is_some() {
+            let output = Command::new(&out_bin)
+                .output()
+                .expect("Failed to execute --sc standalone binary");
+            assert!(
+                output.status.success(),
+                "Standalone binary failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "self-contained\n20"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 

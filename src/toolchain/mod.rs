@@ -71,9 +71,25 @@ pub fn find_toolchain(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // 5. Walk ancestors of CWD looking for target/debug/eronom-<name>
+    // 5. Walk ancestors of CWD and current_exe looking for target/{debug,release}/eronom-<name>
     if let Ok(cwd) = std::env::current_dir() {
         let mut curr = Some(cwd.as_path());
+        while let Some(parent) = curr {
+            let d1 = parent.join("target").join("debug").join(&bin_name);
+            if d1.exists() {
+                return Some(d1);
+            }
+            let d2 = parent.join("target").join("release").join(&bin_name);
+            if d2.exists() {
+                return Some(d2);
+            }
+            curr = parent.parent();
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let canonical = exe.canonicalize().unwrap_or(exe);
+        let mut curr = canonical.parent();
         while let Some(parent) = curr {
             let d1 = parent.join("target").join("debug").join(&bin_name);
             if d1.exists() {
