@@ -93,9 +93,11 @@ pub struct CraneliftBackend {
     pub module: ObjectModule,
     pub target_triple: Triple,
     pub is_server: bool,
+    pub uses_gc_stub: bool,
     declared_funcs: HashMap<String, (FuncId, Signature)>,
     #[allow(dead_code)]
     runtime_funcs: HashMap<String, FuncId>,
+    aot_rt_funcs: HashMap<String, FuncId>,
     sys_exit_fid: Option<FuncId>,
     print_i64_fid: Option<FuncId>,
     print_str_fid: Option<FuncId>,
@@ -163,8 +165,10 @@ impl CraneliftBackend {
             module: clif_module,
             target_triple,
             is_server: false,
+            uses_gc_stub: false,
             declared_funcs: HashMap::new(),
             runtime_funcs: HashMap::new(),
+            aot_rt_funcs: HashMap::new(),
             sys_exit_fid: None,
             print_i64_fid: None,
             print_str_fid: None,
@@ -178,6 +182,85 @@ impl CraneliftBackend {
             global_data_ids: HashMap::new(),
             string_literals: HashMap::new(),
         })
+    }
+
+    fn declare_aot_rt_fn(
+        &mut self,
+        name: &str,
+        params: &[types::Type],
+        ret: Option<types::Type>,
+    ) -> anyhow::Result<FuncId> {
+        if let Some(&fid) = self.aot_rt_funcs.get(name) {
+            return Ok(fid);
+        }
+        let fid = self.declare_runtime_fn(name, params, ret)?;
+        self.aot_rt_funcs.insert(name.to_string(), fid);
+        Ok(fid)
+    }
+
+    fn call_aot_rt(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        name: &str,
+        params: &[types::Type],
+        ret: Option<types::Type>,
+        args: &[cranelift_codegen::ir::Value],
+    ) -> anyhow::Result<Option<cranelift_codegen::ir::Value>> {
+        let fid = self.declare_aot_rt_fn(name, params, ret)?;
+        let f_ref = self.module.declare_func_in_func(fid, builder.func);
+        let call_inst = builder.ins().call(f_ref, args);
+        let res = builder.inst_results(call_inst);
+        Ok(res.first().copied())
+    }
+
+    fn intern_literal_data(&mut self, text: &str) -> anyhow::Result<DataId> {
+        if let Some(&id) = self.string_literals.get(text) {
+            return Ok(id);
+        }
+        let mut desc = DataDescription::new();
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        desc.define(bytes.into_boxed_slice());
+        let id = self.module.declare_data(
+            &format!("__er_str_{}", self.string_literals.len()),
+            Linkage::Local,
+            false,
+            false,
+        )?;
+        self.module.define_data(id, &desc)?;
+        self.string_literals.insert(text.to_string(), id);
+        Ok(id)
+    }
+
+    fn emit_interned_string_val(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        text: &str,
+    ) -> anyhow::Result<cranelift_codegen::ir::Value> {
+        let id = self.intern_literal_data(text)?;
+        let data_ref = self.module.declare_data_in_func(id, builder.func);
+        let ptr = builder.ins().symbol_value(types::I64, data_ref);
+        let len = builder.ins().iconst(types::I64, text.len() as i64);
+        let res = self.call_aot_rt(
+            builder,
+            "er_aot_intern_str",
+            &[types::I64, types::I64],
+            Some(types::I64),
+            &[ptr, len],
+        )?;
+        Ok(res.unwrap())
+    }
+
+    fn emit_literal_ptr_and_len(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        text: &str,
+    ) -> anyhow::Result<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)> {
+        let id = self.intern_literal_data(text)?;
+        let data_ref = self.module.declare_data_in_func(id, builder.func);
+        let ptr = builder.ins().symbol_value(types::I64, data_ref);
+        let len = builder.ins().iconst(types::I64, text.len() as i64);
+        Ok((ptr, len))
     }
 
     #[allow(dead_code)]
@@ -412,46 +495,48 @@ impl CraneliftBackend {
     }
 
     pub fn compile_module(mut self, eir: &EirModule) -> anyhow::Result<Vec<u8>> {
-        // 1. Define platform runtime routines (macOS libSystem IR wrappers, Windows IAT thunks, or Linux syscalls)
+        // 1. Define platform runtime routines when targeting bare standalone micro-binaries (non-GC-stub)
         let is_windows = self.target_triple.operating_system == target_lexicon::OperatingSystem::Windows;
         let is_macos = matches!(
             self.target_triple.operating_system,
             target_lexicon::OperatingSystem::Darwin(_) | target_lexicon::OperatingSystem::MacOSX { .. }
         );
-        if is_macos {
-            self.define_macos_runtime_stubs()?;
-        } else if self.target_triple.architecture == target_lexicon::Architecture::X86_64 {
-            let (exit_bytes, print_i64_bytes, print_str_bytes) = if is_windows {
-                (
-                    X86_64_WIN_SYS_EXIT_BYTES,
-                    X86_64_WIN_PRINT_I64_BYTES,
-                    X86_64_WIN_PRINT_STR_BYTES,
-                )
-            } else {
-                (
-                    X86_64_SYS_EXIT_BYTES,
-                    X86_64_PRINT_I64_BYTES,
-                    X86_64_PRINT_STR_BYTES,
-                )
-            };
+        if !self.uses_gc_stub {
+            if is_macos {
+                self.define_macos_runtime_stubs()?;
+            } else if self.target_triple.architecture == target_lexicon::Architecture::X86_64 {
+                let (exit_bytes, print_i64_bytes, print_str_bytes) = if is_windows {
+                    (
+                        X86_64_WIN_SYS_EXIT_BYTES,
+                        X86_64_WIN_PRINT_I64_BYTES,
+                        X86_64_WIN_PRINT_STR_BYTES,
+                    )
+                } else {
+                    (
+                        X86_64_SYS_EXIT_BYTES,
+                        X86_64_PRINT_I64_BYTES,
+                        X86_64_PRINT_STR_BYTES,
+                    )
+                };
 
-            let mut exit_sig = self.module.make_signature();
-            exit_sig.params.push(AbiParam::new(types::I64));
-            let exit_fid = self.module.declare_function("er_sys_exit", Linkage::Export, &exit_sig)?;
-            self.module.define_function_bytes(exit_fid, 16, exit_bytes, &[])?;
-            self.sys_exit_fid = Some(exit_fid);
+                let mut exit_sig = self.module.make_signature();
+                exit_sig.params.push(AbiParam::new(types::I64));
+                let exit_fid = self.module.declare_function("er_sys_exit", Linkage::Export, &exit_sig)?;
+                self.module.define_function_bytes(exit_fid, 16, exit_bytes, &[])?;
+                self.sys_exit_fid = Some(exit_fid);
 
-            let mut print_i64_sig = self.module.make_signature();
-            print_i64_sig.params.push(AbiParam::new(types::I64));
-            let print_i64_fid = self.module.declare_function("er_print_i64", Linkage::Export, &print_i64_sig)?;
-            self.module.define_function_bytes(print_i64_fid, 16, print_i64_bytes, &[])?;
-            self.print_i64_fid = Some(print_i64_fid);
+                let mut print_i64_sig = self.module.make_signature();
+                print_i64_sig.params.push(AbiParam::new(types::I64));
+                let print_i64_fid = self.module.declare_function("er_print_i64", Linkage::Export, &print_i64_sig)?;
+                self.module.define_function_bytes(print_i64_fid, 16, print_i64_bytes, &[])?;
+                self.print_i64_fid = Some(print_i64_fid);
 
-            let mut print_str_sig = self.module.make_signature();
-            print_str_sig.params.push(AbiParam::new(types::I64));
-            let print_str_fid = self.module.declare_function("er_print_str", Linkage::Export, &print_str_sig)?;
-            self.module.define_function_bytes(print_str_fid, 16, print_str_bytes, &[])?;
-            self.print_str_fid = Some(print_str_fid);
+                let mut print_str_sig = self.module.make_signature();
+                print_str_sig.params.push(AbiParam::new(types::I64));
+                let print_str_fid = self.module.declare_function("er_print_str", Linkage::Export, &print_str_sig)?;
+                self.module.define_function_bytes(print_str_fid, 16, print_str_bytes, &[])?;
+                self.print_str_fid = Some(print_str_fid);
+            }
         }
 
         // Declare native runtime imports for HTTP and object operations
@@ -483,7 +568,21 @@ impl CraneliftBackend {
             for inst in &func.instructions {
                 match inst {
                     EirInst::DefineGlobal { name, .. } | EirInst::GetGlobal { name, .. } => {
-                        if name != "print" && name != "println" && name != "serve" && name != "JSON" && !self.global_data_ids.contains_key(name) {
+                        if self.uses_gc_stub {
+                            if name != "print"
+                                && name != "println"
+                                && name != "serve"
+                                && name != "JSON"
+                                && name != "gc"
+                            {
+                                self.intern_literal_data(name)?;
+                            }
+                        } else if name != "print"
+                            && name != "println"
+                            && name != "serve"
+                            && name != "JSON"
+                            && !self.global_data_ids.contains_key(name)
+                        {
                             let data_id = self.module.declare_data(&format!("__er_g_{}", name), Linkage::Local, true, false)?;
                             let mut desc = DataDescription::new();
                             desc.define_zeroinit(8);
@@ -492,15 +591,7 @@ impl CraneliftBackend {
                         }
                     }
                     EirInst::ConstString { val, .. } | EirInst::GetProperty { key: val, .. } | EirInst::SetProperty { key: val, .. } => {
-                        if !self.string_literals.contains_key(val) {
-                            let mut desc = DataDescription::new();
-                            let mut bytes = val.as_bytes().to_vec();
-                            bytes.push(0);
-                            desc.define(bytes.into_boxed_slice());
-                            let str_id = self.module.declare_data(&format!("__er_str_{}", self.string_literals.len()), Linkage::Local, false, false)?;
-                            self.module.define_data(str_id, &desc)?;
-                            self.string_literals.insert(val.clone(), str_id);
-                        }
+                        self.intern_literal_data(val)?;
                     }
                     _ => {}
                 }
@@ -542,9 +633,8 @@ impl CraneliftBackend {
             self.module.clear_context(&mut ctx);
         }
 
-        // 5. Emit standard standalone _start entrypoint (invokes main and er_sys_exit)
-        // If compiling as an HTTP server binary, CRT handles _start when linking with cc
-        if !self.is_server {
+        // 5. Emit standard standalone _start entrypoint only for non-stub micro-binaries
+        if !self.is_server && !self.uses_gc_stub {
             let start_sig = self.module.make_signature();
             let start_fid = self.module.declare_function("_start", Linkage::Export, &start_sig)?;
             ctx.func.signature = start_sig;
@@ -589,6 +679,22 @@ impl CraneliftBackend {
         func: &EirFunction,
         _eir: &EirModule,
     ) -> anyhow::Result<()> {
+        use eronom_core::value::{TAG_FALSE, TAG_NULL, TAG_TRUE};
+
+        #[inline]
+        fn store_shadow_slot(
+            builder: &mut FunctionBuilder,
+            shadow_slot: Option<cranelift_codegen::ir::StackSlot>,
+            reg: usize,
+            val: cranelift_codegen::ir::Value,
+        ) {
+            if let Some(slot) = shadow_slot {
+                builder
+                    .ins()
+                    .stack_store(types::I64, val, slot, (reg * 8) as i32);
+            }
+        }
+
         let mut int_vars = Vec::with_capacity(func.reg_count);
         let mut float_vars = Vec::with_capacity(func.reg_count);
 
@@ -596,6 +702,17 @@ impl CraneliftBackend {
             int_vars.push(builder.declare_var(types::I64));
             float_vars.push(builder.declare_var(types::F64));
         }
+
+        // Allocate shadow-stack GC root frame when compiling for eronom-gc-stub
+        let shadow_slot = if self.uses_gc_stub && func.reg_count > 0 {
+            Some(builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (func.reg_count * 8) as u32,
+                3,
+            )))
+        } else {
+            None
+        };
 
         // Identify branch targets to create Cranelift basic blocks
         let mut block_map: HashMap<usize, Block> = HashMap::new();
@@ -627,6 +744,27 @@ impl CraneliftBackend {
             }
         }
 
+        if let Some(slot) = shadow_slot {
+            let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
+            for i in 0..func.reg_count {
+                let init_val = if i < func.arity && i < params.len() {
+                    params[i]
+                } else {
+                    null_val
+                };
+                builder.ins().stack_store(types::I64, init_val, slot, (i * 8) as i32);
+            }
+            let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let slot_cnt = builder.ins().iconst(types::I64, func.reg_count as i64);
+            self.call_aot_rt(
+                builder,
+                "er_aot_push_roots",
+                &[types::I64, types::I64],
+                None,
+                &[slot_addr, slot_cnt],
+            )?;
+        }
+
         let mut terminated = false;
 
         for (idx, inst) in func.instructions.iter().enumerate() {
@@ -656,8 +794,10 @@ impl CraneliftBackend {
                     builder.def_var(int_vars[*dest], v);
                 }
                 EirInst::ConstNull { dest } => {
-                    let v = builder.ins().iconst(types::I64, 0);
+                    let raw = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
+                    let v = builder.ins().iconst(types::I64, raw);
                     builder.def_var(int_vars[*dest], v);
+                    store_shadow_slot(builder, shadow_slot, *dest, v);
                 }
                 EirInst::Move { dest, src, ty } => {
                     if *ty == EirType::F64 {
@@ -666,47 +806,170 @@ impl CraneliftBackend {
                     } else {
                         let v = builder.use_var(int_vars[*src]);
                         builder.def_var(int_vars[*dest], v);
+                        if *ty == EirType::Dynamic {
+                            store_shadow_slot(builder, shadow_slot, *dest, v);
+                        }
                     }
+                }
+                EirInst::IntToFloat { dest, src } => {
+                    let iv = builder.use_var(int_vars[*src]);
+                    let fv = builder.ins().fcvt_from_sint(types::F64, iv);
+                    builder.def_var(float_vars[*dest], fv);
+                }
+                EirInst::Box { dest, src, from_ty } => {
+                    let boxed = if self.uses_gc_stub {
+                        match *from_ty {
+                            EirType::I64 => {
+                                let iv = builder.use_var(int_vars[*src]);
+                                let fv = builder.ins().fcvt_from_sint(types::F64, iv);
+                                builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
+                            }
+                            EirType::F64 => {
+                                let fv = builder.use_var(float_vars[*src]);
+                                builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
+                            }
+                            EirType::Bool => {
+                                let bv = builder.use_var(int_vars[*src]);
+                                let is_t = builder.ins().icmp_imm_s(IntCC::NotEqual, bv, 0);
+                                let t_val = builder.ins().iconst(types::I64, TAG_TRUE as i64);
+                                let f_val = builder.ins().iconst(types::I64, TAG_FALSE as i64);
+                                builder.ins().select(is_t, t_val, f_val)
+                            }
+                            _ => builder.use_var(int_vars[*src]),
+                        }
+                    } else if *from_ty == EirType::F64 {
+                        let fv = builder.use_var(float_vars[*src]);
+                        builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
+                    } else {
+                        builder.use_var(int_vars[*src])
+                    };
+                    builder.def_var(int_vars[*dest], boxed);
+                    store_shadow_slot(builder, shadow_slot, *dest, boxed);
                 }
                 EirInst::Binary { dest, op, ty, left, right } => {
                     if *ty == EirType::F64 {
                         let l = builder.use_var(float_vars[*left]);
                         let r = builder.use_var(float_vars[*right]);
-                        let res = match op {
-                            EirBinaryOp::Add => builder.ins().fadd(l, r),
-                            EirBinaryOp::Sub => builder.ins().fsub(l, r),
-                            EirBinaryOp::Mul => builder.ins().fmul(l, r),
-                            EirBinaryOp::Div => builder.ins().fdiv(l, r),
-                            EirBinaryOp::Lt => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThan, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            EirBinaryOp::Le => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            EirBinaryOp::Gt => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThan, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            EirBinaryOp::Ge => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            EirBinaryOp::Eq => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            EirBinaryOp::Ne => {
-                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, l, r);
-                                builder.ins().uextend(types::I64, c)
-                            }
-                            _ => builder.ins().fadd(l, r),
-                        };
-                        if matches!(op, EirBinaryOp::Lt | EirBinaryOp::Le | EirBinaryOp::Gt | EirBinaryOp::Ge | EirBinaryOp::Eq | EirBinaryOp::Ne) {
-                            builder.def_var(int_vars[*dest], res);
+                        if matches!(op, EirBinaryOp::Mod) && self.uses_gc_stub {
+                            let lb = builder.ins().bitcast(types::I64, MemFlagsData::new(), l);
+                            let rb = builder.ins().bitcast(types::I64, MemFlagsData::new(), r);
+                            let m_bits = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_val_mod",
+                                    &[types::I64, types::I64],
+                                    Some(types::I64),
+                                    &[lb, rb],
+                                )?
+                                .unwrap();
+                            let mf = builder.ins().bitcast(types::F64, MemFlagsData::new(), m_bits);
+                            builder.def_var(float_vars[*dest], mf);
                         } else {
-                            builder.def_var(float_vars[*dest], res);
+                            let res = match op {
+                                EirBinaryOp::Add => builder.ins().fadd(l, r),
+                                EirBinaryOp::Sub => builder.ins().fsub(l, r),
+                                EirBinaryOp::Mul => builder.ins().fmul(l, r),
+                                EirBinaryOp::Div => builder.ins().fdiv(l, r),
+                                EirBinaryOp::Lt => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThan, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                EirBinaryOp::Le => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                EirBinaryOp::Gt => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThan, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                EirBinaryOp::Ge => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                EirBinaryOp::Eq => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                EirBinaryOp::Ne => {
+                                    let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::NotEqual, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
+                                _ => builder.ins().fadd(l, r),
+                            };
+                            if matches!(op, EirBinaryOp::Lt | EirBinaryOp::Le | EirBinaryOp::Gt | EirBinaryOp::Ge | EirBinaryOp::Eq | EirBinaryOp::Ne) {
+                                builder.def_var(int_vars[*dest], res);
+                            } else {
+                                builder.def_var(float_vars[*dest], res);
+                            }
+                        }
+                    } else if self.uses_gc_stub && *ty == EirType::Dynamic {
+                        let l = builder.use_var(int_vars[*left]);
+                        let r = builder.use_var(int_vars[*right]);
+                        let (is_cmp, val_res) = match op {
+                            EirBinaryOp::Add => (
+                                false,
+                                self.call_aot_rt(builder, "er_aot_val_add", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Sub => (
+                                false,
+                                self.call_aot_rt(builder, "er_aot_val_sub", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Mul => (
+                                false,
+                                self.call_aot_rt(builder, "er_aot_val_mul", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Div => (
+                                false,
+                                self.call_aot_rt(builder, "er_aot_val_div", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Mod => (
+                                false,
+                                self.call_aot_rt(builder, "er_aot_val_mod", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::BitAnd | EirBinaryOp::BitOr | EirBinaryOp::BitXor | EirBinaryOp::Shl | EirBinaryOp::Shr => {
+                                let code = match op {
+                                    EirBinaryOp::BitAnd => 0,
+                                    EirBinaryOp::BitOr => 1,
+                                    EirBinaryOp::BitXor => 2,
+                                    EirBinaryOp::Shl => 3,
+                                    _ => 4,
+                                };
+                                let op_c = builder.ins().iconst(types::I32, code);
+                                (
+                                    false,
+                                    self.call_aot_rt(builder, "er_aot_val_bitop", &[types::I64, types::I64, types::I32], Some(types::I64), &[l, r, op_c])?.unwrap(),
+                                )
+                            }
+                            EirBinaryOp::Eq => (
+                                true,
+                                self.call_aot_rt(builder, "er_aot_val_eq", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Ne => (
+                                true,
+                                self.call_aot_rt(builder, "er_aot_val_neq", &[types::I64, types::I64], Some(types::I64), &[l, r])?.unwrap(),
+                            ),
+                            EirBinaryOp::Lt | EirBinaryOp::Le | EirBinaryOp::Gt | EirBinaryOp::Ge => {
+                                let code = match op {
+                                    EirBinaryOp::Lt => 0,
+                                    EirBinaryOp::Le => 1,
+                                    EirBinaryOp::Gt => 2,
+                                    _ => 3,
+                                };
+                                let op_c = builder.ins().iconst(types::I32, code);
+                                (
+                                    true,
+                                    self.call_aot_rt(builder, "er_aot_val_cmp", &[types::I64, types::I64, types::I32], Some(types::I64), &[l, r, op_c])?.unwrap(),
+                                )
+                            }
+                        };
+                        if is_cmp {
+                            let t_val = builder.ins().iconst(types::I64, TAG_TRUE as i64);
+                            let is_true = builder.ins().icmp(IntCC::Equal, val_res, t_val);
+                            let b = builder.ins().uextend(types::I64, is_true);
+                            builder.def_var(int_vars[*dest], b);
+                        } else {
+                            builder.def_var(int_vars[*dest], val_res);
+                            store_shadow_slot(builder, shadow_slot, *dest, val_res);
                         }
                     } else {
                         let l = builder.use_var(int_vars[*left]);
@@ -790,24 +1053,66 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::Unary { dest, op, ty, src } => {
-                    if *ty == EirType::F64 {
-                        let s = builder.use_var(float_vars[*src]);
-                        let res = match op {
-                            EirUnaryOp::Neg => builder.ins().fneg(s),
-                            _ => s,
-                        };
-                        builder.def_var(float_vars[*dest], res);
-                    } else {
-                        let s = builder.use_var(int_vars[*src]);
-                        let res = match op {
-                            EirUnaryOp::Neg => builder.ins().ineg(s),
-                            EirUnaryOp::BitNot => builder.ins().bnot(s),
-                            EirUnaryOp::Not => {
-                                let c = builder.ins().icmp_imm_s(cranelift_codegen::ir::condcodes::IntCC::Equal, s, 0);
-                                builder.ins().uextend(types::I64, c)
+                    match op {
+                        EirUnaryOp::Neg => {
+                            if *ty == EirType::F64 {
+                                let s = builder.use_var(float_vars[*src]);
+                                let res = builder.ins().fneg(s);
+                                builder.def_var(float_vars[*dest], res);
+                            } else if self.uses_gc_stub && *ty == EirType::Dynamic {
+                                let s = builder.use_var(int_vars[*src]);
+                                let res = self
+                                    .call_aot_rt(builder, "er_aot_val_neg", &[types::I64], Some(types::I64), &[s])?
+                                    .unwrap();
+                                builder.def_var(int_vars[*dest], res);
+                                store_shadow_slot(builder, shadow_slot, *dest, res);
+                            } else {
+                                let s = builder.use_var(int_vars[*src]);
+                                let res = builder.ins().ineg(s);
+                                builder.def_var(int_vars[*dest], res);
                             }
-                        };
-                        builder.def_var(int_vars[*dest], res);
+                        }
+                        EirUnaryOp::BitNot => {
+                            if self.uses_gc_stub && *ty == EirType::Dynamic {
+                                let s = builder.use_var(int_vars[*src]);
+                                let op_c = builder.ins().iconst(types::I32, 5);
+                                let res = self
+                                    .call_aot_rt(
+                                        builder,
+                                        "er_aot_val_bitop",
+                                        &[types::I64, types::I64, types::I32],
+                                        Some(types::I64),
+                                        &[s, s, op_c],
+                                    )?
+                                    .unwrap();
+                                builder.def_var(int_vars[*dest], res);
+                                store_shadow_slot(builder, shadow_slot, *dest, res);
+                            } else {
+                                let s = builder.use_var(int_vars[*src]);
+                                let res = builder.ins().bnot(s);
+                                builder.def_var(int_vars[*dest], res);
+                            }
+                        }
+                        EirUnaryOp::Not => {
+                            let res = if *ty == EirType::F64 {
+                                let s = builder.use_var(float_vars[*src]);
+                                let zero_f = builder.ins().f64const(0.0);
+                                let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, s, zero_f);
+                                builder.ins().uextend(types::I64, c)
+                            } else if self.uses_gc_stub && *ty == EirType::Dynamic {
+                                let s = builder.use_var(int_vars[*src]);
+                                let truthy = self
+                                    .call_aot_rt(builder, "er_aot_is_truthy", &[types::I64], Some(types::I64), &[s])?
+                                    .unwrap();
+                                let c = builder.ins().icmp_imm_s(IntCC::Equal, truthy, 0);
+                                builder.ins().uextend(types::I64, c)
+                            } else {
+                                let s = builder.use_var(int_vars[*src]);
+                                let c = builder.ins().icmp_imm_s(IntCC::Equal, s, 0);
+                                builder.ins().uextend(types::I64, c)
+                            };
+                            builder.def_var(int_vars[*dest], res);
+                        }
                     }
                 }
                 EirInst::Call { dest, func_name, args, ret_ty } => {
@@ -825,18 +1130,34 @@ impl CraneliftBackend {
                                 builder.def_var(float_vars[*dest], res_val);
                             } else {
                                 builder.def_var(int_vars[*dest], res_val);
+                                store_shadow_slot(builder, shadow_slot, *dest, res_val);
                             }
                         }
                     }
                 }
                 EirInst::Jump { target } => {
+                    if self.uses_gc_stub && *target <= idx {
+                        self.call_aot_rt(builder, "er_aot_gc_safepoint", &[], None, &[])?;
+                    }
                     let target_block = block_map[target];
                     builder.ins().jump(target_block, &[]);
                     terminated = true;
                 }
-                EirInst::BranchIfFalse { cond, target } => {
-                    let cond_val = builder.use_var(int_vars[*cond]);
-                    let is_false = builder.ins().icmp_imm_s(cranelift_codegen::ir::condcodes::IntCC::Equal, cond_val, 0);
+                EirInst::BranchIfFalse { cond, cond_ty, target } => {
+                    let is_false = if *cond_ty == EirType::F64 {
+                        let fv = builder.use_var(float_vars[*cond]);
+                        let z = builder.ins().f64const(0.0);
+                        builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, fv, z)
+                    } else if self.uses_gc_stub && *cond_ty == EirType::Dynamic {
+                        let dv = builder.use_var(int_vars[*cond]);
+                        let truthy = self
+                            .call_aot_rt(builder, "er_aot_is_truthy", &[types::I64], Some(types::I64), &[dv])?
+                            .unwrap();
+                        builder.ins().icmp_imm_s(IntCC::Equal, truthy, 0)
+                    } else {
+                        let iv = builder.use_var(int_vars[*cond]);
+                        builder.ins().icmp_imm_s(IntCC::Equal, iv, 0)
+                    };
                     let target_block = block_map[target];
                     let next_block = builder.create_block();
                     builder.ins().brif(is_false, target_block, &[], next_block, &[]);
@@ -844,31 +1165,51 @@ impl CraneliftBackend {
                     terminated = false;
                 }
                 EirInst::Return { val } => {
-                    if let Some((reg, ty)) = val {
-                        if *ty == EirType::F64 {
-                            let v = builder.use_var(float_vars[*reg]);
-                            builder.ins().return_(&[v]);
+                    let ret_vals: Vec<cranelift_codegen::ir::Value> = if let Some((reg, ty)) = val {
+                        if self.uses_gc_stub && func.name == "main" {
+                            if *ty == EirType::I64 {
+                                vec![builder.use_var(int_vars[*reg])]
+                            } else {
+                                vec![builder.ins().iconst(types::I64, 0)]
+                            }
+                        } else if *ty == EirType::F64 {
+                            vec![builder.use_var(float_vars[*reg])]
                         } else {
-                            let v = builder.use_var(int_vars[*reg]);
-                            builder.ins().return_(&[v]);
+                            vec![builder.use_var(int_vars[*reg])]
                         }
                     } else if func.name == "main" {
-                        let zero = builder.ins().iconst(types::I64, 0);
-                        builder.ins().return_(&[zero]);
+                        vec![builder.ins().iconst(types::I64, 0)]
                     } else {
-                        builder.ins().return_(&[]);
+                        Vec::new()
+                    };
+
+                    if shadow_slot.is_some() {
+                        self.call_aot_rt(builder, "er_aot_pop_roots", &[], None, &[])?;
                     }
+                    builder.ins().return_(&ret_vals);
                     terminated = true;
                 }
                 EirInst::Print { reg, .. } | EirInst::Println { reg, .. } => {
-                    if let Some(print_i64_fid) = self.print_i64_fid {
+                    if self.uses_gc_stub {
+                        let val = builder.use_var(int_vars[*reg]);
+                        let sym = if matches!(inst, EirInst::Println { .. }) {
+                            "er_aot_println_val"
+                        } else {
+                            "er_aot_print_val"
+                        };
+                        self.call_aot_rt(builder, sym, &[types::I64], None, &[val])?;
+                    } else if let Some(print_i64_fid) = self.print_i64_fid {
                         let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
                         let val = builder.use_var(int_vars[*reg]);
                         builder.ins().call(print_ref, &[val]);
                     }
                 }
                 EirInst::ConstString { dest, val } => {
-                    if let Some(&str_id) = self.string_literals.get(val) {
+                    if self.uses_gc_stub {
+                        let s_val = self.emit_interned_string_val(builder, val)?;
+                        builder.def_var(int_vars[*dest], s_val);
+                        store_shadow_slot(builder, shadow_slot, *dest, s_val);
+                    } else if let Some(&str_id) = self.string_literals.get(val) {
                         let data_ref = self.module.declare_data_in_func(str_id, builder.func);
                         let ptr = builder.ins().symbol_value(types::I64, data_ref);
                         let tag = builder.ins().iconst(types::I64, 0xfff4_0000_0000_0000_u64 as i64);
@@ -884,10 +1225,19 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::DefineGlobal { name, src } => {
-                    if let Some(&data_id) = self.global_data_ids.get(name) {
+                    let val = builder.use_var(int_vars[*src]);
+                    if self.uses_gc_stub {
+                        let (ptr, len) = self.emit_literal_ptr_and_len(builder, name)?;
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_set_global",
+                            &[types::I64, types::I64, types::I64],
+                            None,
+                            &[ptr, len, val],
+                        )?;
+                    } else if let Some(&data_id) = self.global_data_ids.get(name) {
                         let data_ref = self.module.declare_data_in_func(data_id, builder.func);
                         let ptr = builder.ins().symbol_value(types::I64, data_ref);
-                        let val = builder.use_var(int_vars[*src]);
                         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), val, ptr, 0);
                     }
                 }
@@ -901,6 +1251,22 @@ impl CraneliftBackend {
                     } else if name == "JSON" {
                         let json_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0003_u64 as i64);
                         builder.def_var(int_vars[*dest], json_tag);
+                    } else if name == "gc" && self.uses_gc_stub {
+                        let gc_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0005_u64 as i64);
+                        builder.def_var(int_vars[*dest], gc_tag);
+                    } else if self.uses_gc_stub {
+                        let (ptr, len) = self.emit_literal_ptr_and_len(builder, name)?;
+                        let val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_get_global",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[ptr, len],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], val);
+                        store_shadow_slot(builder, shadow_slot, *dest, val);
                     } else if let Some(&data_id) = self.global_data_ids.get(name) {
                         let data_ref = self.module.declare_data_in_func(data_id, builder.func);
                         let ptr = builder.ins().symbol_value(types::I64, data_ref);
@@ -914,19 +1280,24 @@ impl CraneliftBackend {
                 EirInst::CallDynamic { dest, callee, args } => {
                     let callee_val = builder.use_var(int_vars[*callee]);
                     let print_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0001_u64 as i64);
-                    let is_print = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, callee_val, print_tag);
+                    let is_print = builder.ins().icmp(IntCC::Equal, callee_val, print_tag);
 
                     let serve_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0002_u64 as i64);
-                    let is_serve = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, callee_val, serve_tag);
+                    let is_serve = builder.ins().icmp(IntCC::Equal, callee_val, serve_tag);
 
                     let stringify_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0004_u64 as i64);
-                    let is_stringify = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, callee_val, stringify_tag);
+                    let is_stringify = builder.ins().icmp(IntCC::Equal, callee_val, stringify_tag);
+
+                    let gc_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0005_u64 as i64);
+                    let is_gc = builder.ins().icmp(IntCC::Equal, callee_val, gc_tag);
 
                     let print_block = builder.create_block();
                     let check_serve_block = builder.create_block();
                     let serve_block = builder.create_block();
                     let check_stringify_block = builder.create_block();
                     let stringify_block = builder.create_block();
+                    let check_gc_block = builder.create_block();
+                    let gc_block = builder.create_block();
                     let indirect_block = builder.create_block();
                     let merge_block = builder.create_block();
 
@@ -936,7 +1307,10 @@ impl CraneliftBackend {
                     builder.ins().brif(is_serve, serve_block, &[], check_stringify_block, &[]);
 
                     builder.switch_to_block(check_stringify_block);
-                    builder.ins().brif(is_stringify, stringify_block, &[], indirect_block, &[]);
+                    builder.ins().brif(is_stringify, stringify_block, &[], check_gc_block, &[]);
+
+                    builder.switch_to_block(check_gc_block);
+                    builder.ins().brif(is_gc, gc_block, &[], indirect_block, &[]);
 
                     // serve_block
                     builder.switch_to_block(serve_block);
@@ -949,13 +1323,31 @@ impl CraneliftBackend {
                         };
                         builder.ins().call(serve_ref, &[cfg_val]);
                     }
-                    let zero_ret = builder.ins().iconst(types::I64, 0);
+                    let null_raw = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
+                    let zero_ret = builder.ins().iconst(types::I64, null_raw);
                     builder.def_var(int_vars[*dest], zero_ret);
                     builder.ins().jump(merge_block, &[]);
 
                     // stringify_block
                     builder.switch_to_block(stringify_block);
-                    if let Some(stringify_fid) = self.json_stringify_fid {
+                    if self.uses_gc_stub {
+                        let arg_val = if !args.is_empty() {
+                            builder.use_var(int_vars[args[0]])
+                        } else {
+                            builder.ins().iconst(types::I64, TAG_NULL as i64)
+                        };
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_json_stringify",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[arg_val],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], res);
+                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                    } else if let Some(stringify_fid) = self.json_stringify_fid {
                         let stringify_ref = self.module.declare_func_in_func(stringify_fid, builder.func);
                         let arg_val = if !args.is_empty() {
                             builder.use_var(int_vars[args[0]])
@@ -971,41 +1363,72 @@ impl CraneliftBackend {
                     }
                     builder.ins().jump(merge_block, &[]);
 
-                    // print_block: print all arguments
-                    builder.switch_to_block(print_block);
-                    for &arg_reg in args {
-                        let arg_val = builder.use_var(int_vars[arg_reg]);
-                        let mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000_u64 as i64);
-                        let masked = builder.ins().band(arg_val, mask);
-                        let str_tag = builder.ins().iconst(types::I64, 0xfff4_0000_0000_0000_u64 as i64);
-                        let is_str = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, masked, str_tag);
-
-                        let str_block = builder.create_block();
-                        let int_block = builder.create_block();
-                        let next_arg_block = builder.create_block();
-
-                        builder.ins().brif(is_str, str_block, &[], int_block, &[]);
-
-                        builder.switch_to_block(str_block);
-                        if let Some(print_str_fid) = self.print_str_fid {
-                            let print_ref = self.module.declare_func_in_func(print_str_fid, builder.func);
-                            let ptr_mask = builder.ins().iconst(types::I64, 0x0000_ffff_ffff_ffff_u64 as i64);
-                            let raw_ptr = builder.ins().band(arg_val, ptr_mask);
-                            builder.ins().call(print_ref, &[raw_ptr]);
-                        }
-                        builder.ins().jump(next_arg_block, &[]);
-
-                        builder.switch_to_block(int_block);
-                        if let Some(print_i64_fid) = self.print_i64_fid {
-                            let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
-                            builder.ins().call(print_ref, &[arg_val]);
-                        }
-                        builder.ins().jump(next_arg_block, &[]);
-
-                        builder.switch_to_block(next_arg_block);
+                    // gc_block
+                    builder.switch_to_block(gc_block);
+                    if self.uses_gc_stub {
+                        self.call_aot_rt(builder, "er_aot_gc_collect", &[], None, &[])?;
                     }
-                    let zero_ret = builder.ins().iconst(types::I64, 0);
-                    builder.def_var(int_vars[*dest], zero_ret);
+                    let gc_ret = builder.ins().iconst(types::I64, null_raw);
+                    builder.def_var(int_vars[*dest], gc_ret);
+                    store_shadow_slot(builder, shadow_slot, *dest, gc_ret);
+                    builder.ins().jump(merge_block, &[]);
+
+                    // print_block: print all arguments cleanly matching VM formatting
+                    builder.switch_to_block(print_block);
+                    if self.uses_gc_stub {
+                        if args.is_empty() {
+                            self.call_aot_rt(builder, "er_aot_print_newline", &[], None, &[])?;
+                        } else if args.len() == 1 {
+                            let arg_val = builder.use_var(int_vars[args[0]]);
+                            self.call_aot_rt(builder, "er_aot_println_val", &[types::I64], None, &[arg_val])?;
+                        } else {
+                            for (arg_idx, &arg_reg) in args.iter().enumerate() {
+                                if arg_idx > 0 {
+                                    self.call_aot_rt(builder, "er_aot_print_space", &[], None, &[])?;
+                                }
+                                let arg_val = builder.use_var(int_vars[arg_reg]);
+                                self.call_aot_rt(builder, "er_aot_print_val", &[types::I64], None, &[arg_val])?;
+                            }
+                            self.call_aot_rt(builder, "er_aot_print_newline", &[], None, &[])?;
+                        }
+                        let null_v = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                        builder.def_var(int_vars[*dest], null_v);
+                        store_shadow_slot(builder, shadow_slot, *dest, null_v);
+                    } else {
+                        for &arg_reg in args {
+                            let arg_val = builder.use_var(int_vars[arg_reg]);
+                            let mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000_u64 as i64);
+                            let masked = builder.ins().band(arg_val, mask);
+                            let str_tag = builder.ins().iconst(types::I64, 0xfff4_0000_0000_0000_u64 as i64);
+                            let is_str = builder.ins().icmp(IntCC::Equal, masked, str_tag);
+
+                            let str_block = builder.create_block();
+                            let int_block = builder.create_block();
+                            let next_arg_block = builder.create_block();
+
+                            builder.ins().brif(is_str, str_block, &[], int_block, &[]);
+
+                            builder.switch_to_block(str_block);
+                            if let Some(print_str_fid) = self.print_str_fid {
+                                let print_ref = self.module.declare_func_in_func(print_str_fid, builder.func);
+                                let ptr_mask = builder.ins().iconst(types::I64, 0x0000_ffff_ffff_ffff_u64 as i64);
+                                let raw_ptr = builder.ins().band(arg_val, ptr_mask);
+                                builder.ins().call(print_ref, &[raw_ptr]);
+                            }
+                            builder.ins().jump(next_arg_block, &[]);
+
+                            builder.switch_to_block(int_block);
+                            if let Some(print_i64_fid) = self.print_i64_fid {
+                                let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
+                                builder.ins().call(print_ref, &[arg_val]);
+                            }
+                            builder.ins().jump(next_arg_block, &[]);
+
+                            builder.switch_to_block(next_arg_block);
+                        }
+                        let zero_ret = builder.ins().iconst(types::I64, 0);
+                        builder.def_var(int_vars[*dest], zero_ret);
+                    }
                     builder.ins().jump(merge_block, &[]);
 
                     // indirect_block: dynamic closure/function call
@@ -1025,9 +1448,10 @@ impl CraneliftBackend {
                     let indirect_res = if !results.is_empty() {
                         results[0]
                     } else {
-                        builder.ins().iconst(types::I64, 0)
+                        builder.ins().iconst(types::I64, null_raw)
                     };
                     builder.def_var(int_vars[*dest], indirect_res);
+                    store_shadow_slot(builder, shadow_slot, *dest, indirect_res);
                     builder.ins().jump(merge_block, &[]);
 
                     // merge_block
@@ -1113,11 +1537,16 @@ impl CraneliftBackend {
         }
 
         if !terminated {
+            if shadow_slot.is_some() {
+                self.call_aot_rt(builder, "er_aot_pop_roots", &[], None, &[])?;
+            }
             if func.name == "main" {
                 let zero = builder.ins().iconst(types::I64, 0);
                 builder.ins().return_(&[zero]);
             } else {
-                builder.ins().return_(&[]);
+                let raw = if self.uses_gc_stub { eronom_core::value::TAG_NULL as i64 } else { 0 };
+                let ret_v = builder.ins().iconst(types::I64, raw);
+                builder.ins().return_(&[ret_v]);
             }
         }
 
@@ -1411,6 +1840,157 @@ pub fn package_object_with_gc_stub(
     Ok(())
 }
 
+/// Determines whether an E-IR module requires `eronom-gc-stub` (heap GC, dynamic NaN-boxed values, floats, closures, or globals).
+pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
+    if std::env::var("ERONOM_FORCE_GC_STUB").as_deref() == Ok("1") {
+        return true;
+    }
+
+    let mut global_has_str: HashMap<&str, bool> = HashMap::new();
+    let mut global_has_non_str: HashMap<&str, bool> = HashMap::new();
+
+    for func in &eir.functions {
+        let mut str_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut null_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+        for inst in &func.instructions {
+            match inst {
+                EirInst::MakeArray { .. }
+                | EirInst::AllocArray { .. }
+                | EirInst::ArrayPush { .. }
+                | EirInst::ArrayGet { .. }
+                | EirInst::ArraySet { .. }
+                | EirInst::MakeObject { .. }
+                | EirInst::GetProperty { .. }
+                | EirInst::SetProperty { .. }
+                | EirInst::GetUpvalue { .. }
+                | EirInst::SetUpvalue { .. }
+                | EirInst::AllocStruct { .. }
+                | EirInst::StructGetField { .. }
+                | EirInst::StructSetField { .. }
+                | EirInst::CallNative { .. }
+                | EirInst::ConstF64 { .. }
+                | EirInst::IntToFloat { .. } => return true,
+                EirInst::MakeClosure { upvalues, .. } if !upvalues.is_empty() => return true,
+                EirInst::Box { from_ty: EirType::F64 | EirType::Bool, .. } => return true,
+                EirInst::Binary { ty: EirType::F64, .. } => return true,
+                EirInst::Binary {
+                    op: EirBinaryOp::Mod | EirBinaryOp::BitAnd | EirBinaryOp::BitOr | EirBinaryOp::BitXor | EirBinaryOp::Shl | EirBinaryOp::Shr,
+                    ..
+                } => return true,
+                EirInst::Unary { op: EirUnaryOp::BitNot, .. } => return true,
+                EirInst::Unary { op: EirUnaryOp::Not | EirUnaryOp::Neg, ty: EirType::Dynamic | EirType::F64, .. } => return true,
+                EirInst::ConstString { dest, .. } => {
+                    null_regs.remove(dest);
+                    str_regs.insert(*dest);
+                }
+                EirInst::ConstNull { dest } => {
+                    str_regs.remove(dest);
+                    null_regs.insert(*dest);
+                }
+                EirInst::Move { dest, src, .. } => {
+                    if str_regs.contains(src) {
+                        str_regs.insert(*dest);
+                    } else {
+                        str_regs.remove(dest);
+                    }
+                    if null_regs.contains(src) {
+                        null_regs.insert(*dest);
+                    } else {
+                        null_regs.remove(dest);
+                    }
+                }
+                EirInst::Box { dest, src, .. } => {
+                    if *dest == *src {
+                        return true;
+                    }
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                EirInst::Binary { dest, left, right, .. } => {
+                    if str_regs.contains(left) || str_regs.contains(right) || null_regs.contains(left) || null_regs.contains(right) {
+                        return true;
+                    }
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                EirInst::Unary { dest, src, .. } => {
+                    if str_regs.contains(src) || null_regs.contains(src) {
+                        return true;
+                    }
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                EirInst::BranchIfFalse { cond, .. } => {
+                    if str_regs.contains(cond) || null_regs.contains(cond) {
+                        return true;
+                    }
+                }
+                EirInst::DefineGlobal { name, src } => {
+                    if name == "JSON" || name == "gc" || null_regs.contains(src) {
+                        return true;
+                    }
+                    if str_regs.contains(src) {
+                        *global_has_str.entry(name.as_str()).or_default() = true;
+                    } else {
+                        *global_has_non_str.entry(name.as_str()).or_default() = true;
+                    }
+                }
+                EirInst::GetGlobal { dest, name } => {
+                    if name == "JSON" || name == "gc" {
+                        return true;
+                    }
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                    if global_has_str.get(name.as_str()).copied().unwrap_or(false)
+                        && global_has_non_str.get(name.as_str()).copied().unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+                EirInst::Call { dest, args, .. } => {
+                    if args.iter().any(|r| str_regs.contains(r) || null_regs.contains(r)) {
+                        return true;
+                    }
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                EirInst::CallDynamic { dest, callee, args } => {
+                    if args.iter().any(|r| null_regs.contains(r)) {
+                        return true;
+                    }
+                    let _ = callee;
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                EirInst::Print { reg, .. } | EirInst::Println { reg, .. } => {
+                    if str_regs.contains(reg) || null_regs.contains(reg) {
+                        return true;
+                    }
+                }
+                EirInst::Return { val: Some((reg, _)) } => {
+                    if str_regs.contains(reg) {
+                        return true;
+                    }
+                }
+                EirInst::ConstI64 { dest, .. } | EirInst::ConstBool { dest, .. } | EirInst::ConstFuncPtr { dest, .. } | EirInst::MakeClosure { dest, .. } => {
+                    str_regs.remove(dest);
+                    null_regs.remove(dest);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for name in global_has_str.keys() {
+        if global_has_non_str.get(name).copied().unwrap_or(false) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Compiles an Eronom source script ahead-of-time directly using Cranelift.
 pub fn build_cranelift_binary(
     script_path: &Path,
@@ -1441,6 +2021,8 @@ pub fn build_cranelift_binary(
         anyhow::bail!("Objects and arrays in standalone mode require runtime runner. Use '--sc' to package as a self-contained standalone binary.");
     }
 
+    let uses_gc_stub = !is_server && eir_requires_gc_stub(&eir_module);
+
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -1449,8 +2031,22 @@ pub fn build_cranelift_binary(
 
     let mut backend = CraneliftBackend::new(&module_name, target)?;
     backend.is_server = is_server;
+    backend.uses_gc_stub = uses_gc_stub;
     let target_os = backend.target_triple.operating_system;
     let target_arch = backend.target_triple.architecture;
+    let target_triple = backend.target_triple.clone();
+
+    if uses_gc_stub {
+        let stub_path = find_gc_stub(&target_triple).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate prebuilt eronom-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub` or set ERONOM_GC_STUB_PATH.",
+                target_triple
+            )
+        })?;
+        let obj_bytes = backend.compile_module(&eir_module)?;
+        return package_object_with_gc_stub(&obj_bytes, &target_triple, &stub_path, output_path);
+    }
+
     let obj_bytes = backend.compile_module(&eir_module)?;
 
     let temp_dir = std::env::temp_dir();
@@ -2243,5 +2839,130 @@ serve({
             String::from_utf8_lossy(&out_exe.stdout),
             "hello gc stub world\n42\n"
         );
+    }
+
+    #[test]
+    fn test_gc_stub_stage3_dynamic_values_strings_globals_and_gc_stress() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage3_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage3_bin_{}", std::process::id()));
+
+        let script = r#"
+let g_keep = "persistent_global_long_string";
+let a = 5 / 2;
+print("div=" + a);
+
+let s1 = "ab";
+let s2 = s1 + "c";
+print(s2 == "abc");
+print("x=" + 42);
+
+let f_val = false;
+let n_val = null;
+if (f_val || n_val) {
+    print("BAD_TRUTHY");
+} else {
+    print("GOOD_FALSY");
+}
+
+fn mix(flag, v) {
+    if (flag) {
+        return v + 10;
+    }
+    return "str:" + v;
+}
+print(mix(true, 32));
+print(mix(false, 99));
+
+let joined = 1;
+if (s2 == "abc") {
+    joined = "merged_branch";
+}
+print(joined);
+
+print(true);
+print(false);
+print(null);
+print("multi=" + 7 + " " + true + " " + false + " " + null);
+
+let local_keep = "live_local_string_kept_through_gc";
+let i = 0;
+let last = "";
+while (i < 1200) {
+    last = "garbage_iter_string_" + i;
+    i = i + 1;
+}
+gc();
+print(g_keep);
+print(local_keep);
+print(last);
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 3 GC stub build failed: {:?}", res.err());
+
+        let out = Command::new(&out_path)
+            .output()
+            .expect("Failed to execute Stage 3 binary");
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(
+            out.status.success(),
+            "Stage 3 binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+div=2.5
+true
+x=42
+GOOD_FALSY
+42
+str:99
+merged_branch
+true
+false
+null
+multi=7 true false null
+persistent_global_long_string
+live_local_string_kept_through_gc
+garbage_iter_string_1199
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 3 stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_stage3_cross_target_payload_only_uses_aot_imports() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage3_cross_{}.er", std::process::id()));
+        std::fs::write(
+            &script_path,
+            "let x = \"x=\" + (5 / 2);\nprint(x == \"x=2.5\");\n",
+        )
+        .unwrap();
+        let stmts = parse_and_resolve_imports(&script_path).unwrap();
+        let compiler = Compiler::new();
+        let function = compiler.compile(&stmts).unwrap();
+        let eir_module = lower::lower_program(&function, "stage3_cross");
+        let _ = std::fs::remove_file(&script_path);
+
+        assert!(eir_requires_gc_stub(&eir_module));
+
+        for target_opt in [None, Some("windows"), Some("macos"), Some("macos-x86_64")] {
+            let mut backend = CraneliftBackend::new("stage3_cross", target_opt).unwrap();
+            backend.uses_gc_stub = true;
+            let triple = backend.target_triple.clone();
+            let obj_bytes = backend.compile_module(&eir_module).unwrap();
+            let payload = payload::object_bytes_to_aot_payload(&obj_bytes, &triple).unwrap();
+            for sym in &payload.imports {
+                assert!(
+                    sym.starts_with("er_aot_"),
+                    "Unexpected non-er_aot import '{}' for target {}",
+                    sym,
+                    triple
+                );
+            }
+        }
     }
 }

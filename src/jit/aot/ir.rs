@@ -59,6 +59,8 @@ pub enum EirInst {
         upval_idx: usize,
     },
     Move { dest: usize, src: usize, ty: EirType },
+    Box { dest: usize, src: usize, from_ty: EirType },
+    IntToFloat { dest: usize, src: usize },
     Binary {
         dest: usize,
         op: EirBinaryOp,
@@ -120,7 +122,7 @@ pub enum EirInst {
     Print { reg: usize, ty: EirType },
     Println { reg: usize, ty: EirType },
     Jump { target: usize },
-    BranchIfFalse { cond: usize, target: usize },
+    BranchIfFalse { cond: usize, cond_ty: EirType, target: usize },
     Return { val: Option<(usize, EirType)> },
     AllocArray { dest: usize, cap: usize },
     ArrayPush { arr: usize, val: usize },

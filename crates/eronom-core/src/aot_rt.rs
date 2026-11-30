@@ -211,6 +211,12 @@ pub extern "C" fn er_aot_println_val(val: u64) {
     println!("{}", Value(val));
 }
 
+/// Prints a single space character to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_print_space() {
+    print!(" ");
+}
+
 /// Prints a single newline to stdout.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_print_newline() {
@@ -294,6 +300,29 @@ pub extern "C" fn er_aot_val_mod(a: u64, b: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_val_eq(a: u64, b: u64) -> u64 {
     Value::boolean(Value(a) == Value(b)).0
+}
+
+/// Compares two NaN-boxed `Value` instances for inequality and returns `TAG_TRUE` or `TAG_FALSE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_neq(a: u64, b: u64) -> u64 {
+    Value::boolean(Value(a) != Value(b)).0
+}
+
+/// Negates a numeric NaN-boxed `Value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_neg(a: u64) -> u64 {
+    let va = Value(a);
+    if va.is_number() {
+        Value::number(-va.as_number()).0
+    } else {
+        Value::null().0
+    }
+}
+
+/// Computes logical NOT of any NaN-boxed `Value`, returning `TAG_TRUE` or `TAG_FALSE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_not(a: u64) -> u64 {
+    Value::boolean(er_aot_is_truthy(a) == 0).0
 }
 
 /// Compares two numeric NaN-boxed values (`0: <`, `1: <=`, `2: >`, `3: >=`) returning `TAG_TRUE`/`TAG_FALSE`.
@@ -411,6 +440,7 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_get_global" => er_aot_get_global as *const (),
         "er_aot_print_val" => er_aot_print_val as *const (),
         "er_aot_println_val" => er_aot_println_val as *const (),
+        "er_aot_print_space" => er_aot_print_space as *const (),
         "er_aot_print_newline" => er_aot_print_newline as *const (),
         "er_aot_str_concat" => er_aot_str_concat as *const (),
         "er_aot_val_add" => er_aot_val_add as *const (),
@@ -419,6 +449,9 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_val_div" => er_aot_val_div as *const (),
         "er_aot_val_mod" => er_aot_val_mod as *const (),
         "er_aot_val_eq" => er_aot_val_eq as *const (),
+        "er_aot_val_neq" => er_aot_val_neq as *const (),
+        "er_aot_val_neg" => er_aot_val_neg as *const (),
+        "er_aot_val_not" => er_aot_val_not as *const (),
         "er_aot_val_cmp" => er_aot_val_cmp as *const (),
         "er_aot_val_bitop" => er_aot_val_bitop as *const (),
         "er_aot_is_truthy" => er_aot_is_truthy as *const (),
