@@ -703,11 +703,30 @@ impl CraneliftBackend {
             float_vars.push(builder.declare_var(types::F64));
         }
 
-        // Allocate shadow-stack GC root frame when compiling for eronom-gc-stub
+        // Allocate shadow-stack GC root frame and scratch dynamic call args buffer
         let shadow_slot = if self.uses_gc_stub && func.reg_count > 0 {
             Some(builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
                 (func.reg_count * 8) as u32,
+                3,
+            )))
+        } else {
+            None
+        };
+
+        let max_dyn_args = func
+            .instructions
+            .iter()
+            .filter_map(|inst| match inst {
+                EirInst::CallDynamic { args, .. } => Some(args.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let dyn_args_slot = if self.uses_gc_stub && max_dyn_args > 0 {
+            Some(builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (max_dyn_args * 8) as u32,
                 3,
             )))
         } else {
@@ -1291,11 +1310,16 @@ impl CraneliftBackend {
                     let gc_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0005_u64 as i64);
                     let is_gc = builder.ins().icmp(IntCC::Equal, callee_val, gc_tag);
 
+                    let parse_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0006_u64 as i64);
+                    let is_parse = builder.ins().icmp(IntCC::Equal, callee_val, parse_tag);
+
                     let print_block = builder.create_block();
                     let check_serve_block = builder.create_block();
                     let serve_block = builder.create_block();
                     let check_stringify_block = builder.create_block();
                     let stringify_block = builder.create_block();
+                    let check_parse_block = builder.create_block();
+                    let parse_block = builder.create_block();
                     let check_gc_block = builder.create_block();
                     let gc_block = builder.create_block();
                     let indirect_block = builder.create_block();
@@ -1307,7 +1331,10 @@ impl CraneliftBackend {
                     builder.ins().brif(is_serve, serve_block, &[], check_stringify_block, &[]);
 
                     builder.switch_to_block(check_stringify_block);
-                    builder.ins().brif(is_stringify, stringify_block, &[], check_gc_block, &[]);
+                    builder.ins().brif(is_stringify, stringify_block, &[], check_parse_block, &[]);
+
+                    builder.switch_to_block(check_parse_block);
+                    builder.ins().brif(is_parse, parse_block, &[], check_gc_block, &[]);
 
                     builder.switch_to_block(check_gc_block);
                     builder.ins().brif(is_gc, gc_block, &[], indirect_block, &[]);
@@ -1359,6 +1386,31 @@ impl CraneliftBackend {
                         builder.def_var(int_vars[*dest], res);
                     } else {
                         let zero = builder.ins().iconst(types::I64, 0);
+                        builder.def_var(int_vars[*dest], zero);
+                    }
+                    builder.ins().jump(merge_block, &[]);
+
+                    // parse_block
+                    builder.switch_to_block(parse_block);
+                    if self.uses_gc_stub {
+                        let arg_val = if !args.is_empty() {
+                            builder.use_var(int_vars[args[0]])
+                        } else {
+                            builder.ins().iconst(types::I64, TAG_NULL as i64)
+                        };
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_json_parse",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[arg_val],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], res);
+                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                    } else {
+                        let zero = builder.ins().iconst(types::I64, null_raw);
                         builder.def_var(int_vars[*dest], zero);
                     }
                     builder.ins().jump(merge_block, &[]);
@@ -1431,31 +1483,173 @@ impl CraneliftBackend {
                     }
                     builder.ins().jump(merge_block, &[]);
 
-                    // indirect_block: dynamic closure/function call
+                    // indirect_block: dynamic closure/method/function call
                     builder.switch_to_block(indirect_block);
-                    let mut dyn_sig = self.module.make_signature();
-                    for _ in args {
-                        dyn_sig.params.push(AbiParam::new(types::I64));
-                    }
-                    dyn_sig.returns.push(AbiParam::new(types::I64));
-                    let sig_ref = builder.import_signature(dyn_sig);
-                    let mut arg_vals = Vec::new();
-                    for &arg_reg in args {
-                        arg_vals.push(builder.use_var(int_vars[arg_reg]));
-                    }
-                    let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &arg_vals);
-                    let results = builder.inst_results(call_inst);
-                    let indirect_res = if !results.is_empty() {
-                        results[0]
+                    if self.uses_gc_stub {
+                        let mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000_u64 as i64);
+                        let masked = builder.ins().band(callee_val, mask);
+                        let is_raw_ptr = builder.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+
+                        let raw_call_blk = builder.create_block();
+                        let val_call_blk = builder.create_block();
+
+                        builder.ins().brif(is_raw_ptr, raw_call_blk, &[], val_call_blk, &[]);
+
+                        builder.switch_to_block(raw_call_blk);
+                        let mut dyn_sig = self.module.make_signature();
+                        for _ in args {
+                            dyn_sig.params.push(AbiParam::new(types::I64));
+                        }
+                        dyn_sig.returns.push(AbiParam::new(types::I64));
+                        let sig_ref = builder.import_signature(dyn_sig);
+                        let mut arg_vals = Vec::new();
+                        for &arg_reg in args {
+                            arg_vals.push(builder.use_var(int_vars[arg_reg]));
+                        }
+                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &arg_vals);
+                        let results = builder.inst_results(call_inst);
+                        let raw_res = if !results.is_empty() {
+                            results[0]
+                        } else {
+                            builder.ins().iconst(types::I64, null_raw)
+                        };
+                        builder.def_var(int_vars[*dest], raw_res);
+                        store_shadow_slot(builder, shadow_slot, *dest, raw_res);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(val_call_blk);
+                        let args_ptr = if let (Some(slot), false) = (dyn_args_slot, args.is_empty()) {
+                            for (i, &arg_reg) in args.iter().enumerate() {
+                                let av = builder.use_var(int_vars[arg_reg]);
+                                builder.ins().stack_store(types::I64, av, slot, (i * 8) as i32);
+                            }
+                            builder.ins().stack_addr(types::I64, slot, 0)
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        let arg_cnt = builder.ins().iconst(types::I64, args.len() as i64);
+                        let val_res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_call_value",
+                                &[types::I64, types::I64, types::I64],
+                                Some(types::I64),
+                                &[callee_val, args_ptr, arg_cnt],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], val_res);
+                        store_shadow_slot(builder, shadow_slot, *dest, val_res);
+                        builder.ins().jump(merge_block, &[]);
                     } else {
-                        builder.ins().iconst(types::I64, null_raw)
-                    };
-                    builder.def_var(int_vars[*dest], indirect_res);
-                    store_shadow_slot(builder, shadow_slot, *dest, indirect_res);
-                    builder.ins().jump(merge_block, &[]);
+                        let mut dyn_sig = self.module.make_signature();
+                        for _ in args {
+                            dyn_sig.params.push(AbiParam::new(types::I64));
+                        }
+                        dyn_sig.returns.push(AbiParam::new(types::I64));
+                        let sig_ref = builder.import_signature(dyn_sig);
+                        let mut arg_vals = Vec::new();
+                        for &arg_reg in args {
+                            arg_vals.push(builder.use_var(int_vars[arg_reg]));
+                        }
+                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &arg_vals);
+                        let results = builder.inst_results(call_inst);
+                        let indirect_res = if !results.is_empty() {
+                            results[0]
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        builder.def_var(int_vars[*dest], indirect_res);
+                        builder.ins().jump(merge_block, &[]);
+                    }
 
                     // merge_block
                     builder.switch_to_block(merge_block);
+                }
+                EirInst::MakeArray { dest, start_reg, count } => {
+                    if self.uses_gc_stub {
+                        let elems_ptr = if let (Some(slot), true) = (shadow_slot, *count > 0) {
+                            for i in 0..*count {
+                                let r = start_reg + i;
+                                let v = builder.use_var(int_vars[r]);
+                                store_shadow_slot(builder, shadow_slot, r, v);
+                            }
+                            builder.ins().stack_addr(types::I64, slot, (*start_reg * 8) as i32)
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        let cnt_val = builder.ins().iconst(types::I64, *count as i64);
+                        let arr_val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_make_array",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[elems_ptr, cnt_val],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], arr_val);
+                        store_shadow_slot(builder, shadow_slot, *dest, arr_val);
+                    }
+                }
+                EirInst::AllocArray { dest, cap } => {
+                    if self.uses_gc_stub {
+                        let cap_val = builder.ins().iconst(types::I64, *cap as i64);
+                        let arr_val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_array_alloc",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[cap_val],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], arr_val);
+                        store_shadow_slot(builder, shadow_slot, *dest, arr_val);
+                    }
+                }
+                EirInst::ArrayPush { arr, val } => {
+                    if self.uses_gc_stub {
+                        let arr_v = builder.use_var(int_vars[*arr]);
+                        let val_v = builder.use_var(int_vars[*val]);
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_array_push",
+                            &[types::I64, types::I64],
+                            Some(types::I64),
+                            &[arr_v, val_v],
+                        )?;
+                    }
+                }
+                EirInst::ArrayGet { dest, arr, index } => {
+                    if self.uses_gc_stub {
+                        let arr_v = builder.use_var(int_vars[*arr]);
+                        let idx_v = builder.use_var(int_vars[*index]);
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_array_get",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[arr_v, idx_v],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], res);
+                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                    }
+                }
+                EirInst::ArraySet { arr, index, val } => {
+                    if self.uses_gc_stub {
+                        let arr_v = builder.use_var(int_vars[*arr]);
+                        let idx_v = builder.use_var(int_vars[*index]);
+                        let val_v = builder.use_var(int_vars[*val]);
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_array_set",
+                            &[types::I64, types::I64, types::I64],
+                            None,
+                            &[arr_v, idx_v, val_v],
+                        )?;
+                    }
                 }
                 EirInst::MakeObject { dest, start_reg, pair_count } => {
                     if let (Some(alloc_fid), Some(set_fid)) = (self.alloc_object_fid, self.object_set_fid) {
@@ -1475,22 +1669,40 @@ impl CraneliftBackend {
                 }
                 EirInst::GetProperty { dest, obj, key } => {
                     let obj_val = builder.use_var(int_vars[*obj]);
-                    if key == "stringify" {
+                    if key == "stringify" || (self.uses_gc_stub && key == "parse") {
                         let json_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0003_u64 as i64);
-                        let is_json = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::Equal, obj_val, json_tag);
+                        let is_json = builder.ins().icmp(IntCC::Equal, obj_val, json_tag);
                         let normal_prop_block = builder.create_block();
-                        let stringify_prop_block = builder.create_block();
+                        let json_prop_block = builder.create_block();
                         let merge_prop_block = builder.create_block();
 
-                        builder.ins().brif(is_json, stringify_prop_block, &[], normal_prop_block, &[]);
+                        builder.ins().brif(is_json, json_prop_block, &[], normal_prop_block, &[]);
 
-                        builder.switch_to_block(stringify_prop_block);
-                        let stringify_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0004_u64 as i64);
-                        builder.def_var(int_vars[*dest], stringify_tag);
+                        builder.switch_to_block(json_prop_block);
+                        let sentinel = if key == "parse" {
+                            0xfff8_0000_0000_0006_u64 as i64
+                        } else {
+                            0xfff8_0000_0000_0004_u64 as i64
+                        };
+                        let sentinel_val = builder.ins().iconst(types::I64, sentinel);
+                        builder.def_var(int_vars[*dest], sentinel_val);
                         builder.ins().jump(merge_prop_block, &[]);
 
                         builder.switch_to_block(normal_prop_block);
-                        if let Some(get_fid) = self.object_get_fid {
+                        if self.uses_gc_stub {
+                            let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, key)?;
+                            let res = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_get_prop",
+                                    &[types::I64, types::I64, types::I64],
+                                    Some(types::I64),
+                                    &[obj_val, key_ptr, key_len],
+                                )?
+                                .unwrap();
+                            builder.def_var(int_vars[*dest], res);
+                            store_shadow_slot(builder, shadow_slot, *dest, res);
+                        } else if let Some(get_fid) = self.object_get_fid {
                             let get_ref = self.module.declare_func_in_func(get_fid, builder.func);
                             let key_ptr = if let Some(&id) = self.string_literals.get(key) {
                                 let data_ref = self.module.declare_data_in_func(id, builder.func);
@@ -1505,6 +1717,19 @@ impl CraneliftBackend {
                         builder.ins().jump(merge_prop_block, &[]);
 
                         builder.switch_to_block(merge_prop_block);
+                    } else if self.uses_gc_stub {
+                        let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, key)?;
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_get_prop",
+                                &[types::I64, types::I64, types::I64],
+                                Some(types::I64),
+                                &[obj_val, key_ptr, key_len],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], res);
+                        store_shadow_slot(builder, shadow_slot, *dest, res);
                     } else if let Some(get_fid) = self.object_get_fid {
                         let get_ref = self.module.declare_func_in_func(get_fid, builder.func);
                         let key_ptr = if let Some(&id) = self.string_literals.get(key) {
@@ -1519,10 +1744,19 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::SetProperty { obj, key, val } => {
-                    if let Some(set_fid) = self.object_set_fid {
+                    let obj_val = builder.use_var(int_vars[*obj]);
+                    let val_val = builder.use_var(int_vars[*val]);
+                    if self.uses_gc_stub {
+                        let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, key)?;
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_set_prop",
+                            &[types::I64, types::I64, types::I64, types::I64],
+                            None,
+                            &[obj_val, key_ptr, key_len, val_val],
+                        )?;
+                    } else if let Some(set_fid) = self.object_set_fid {
                         let set_ref = self.module.declare_func_in_func(set_fid, builder.func);
-                        let obj_val = builder.use_var(int_vars[*obj]);
-                        let val_val = builder.use_var(int_vars[*val]);
                         let key_ptr = if let Some(&id) = self.string_literals.get(key) {
                             let data_ref = self.module.declare_data_in_func(id, builder.func);
                             builder.ins().symbol_value(types::I64, data_ref)
@@ -2015,10 +2249,10 @@ pub fn build_cranelift_binary(
     });
 
     let requires_runtime = !is_server && eir_module.functions.iter().any(|f| {
-        f.instructions.iter().any(|i| matches!(i, EirInst::MakeObject { .. } | EirInst::MakeArray { .. } | EirInst::ArrayGet { .. } | EirInst::ArraySet { .. }))
+        f.instructions.iter().any(|i| matches!(i, EirInst::MakeObject { .. }))
     });
     if requires_runtime {
-        anyhow::bail!("Objects and arrays in standalone mode require runtime runner. Use '--sc' to package as a self-contained standalone binary.");
+        anyhow::bail!("Objects in standalone mode require Stage 5 stub support. Use '--sc' to package as a self-contained standalone binary.");
     }
 
     let uses_gc_stub = !is_server && eir_requires_gc_stub(&eir_module);
@@ -2964,5 +3198,84 @@ garbage_iter_string_1199
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_gc_stub_stage4_arrays_methods_indexing_and_gc_stress() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage4_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage4_bin_{}", std::process::id()));
+
+        let script = r#"
+let arr = [1, 2, 3];
+arr.push(4);
+arr[1] = 99;
+print(arr.length);
+print(arr[0]);
+print(arr[1]);
+print(arr.join("-"));
+print(arr.includes(99));
+print(arr.indexOf(99));
+let popped = arr.pop();
+print(popped);
+print(arr.shift());
+arr.unshift(7);
+print(arr.join(","));
+
+let sliced = arr.slice(1, 3);
+print(sliced.join(":"));
+
+let nested = [[10, 20], [30, 40]];
+nested[1][0] = 77;
+print(nested[1][0]);
+print(nested.flat().join("|"));
+
+let msg = "hello";
+print(msg.length);
+print(msg[1]);
+
+let kept = ["anchor_long_string_zero", "anchor_long_string_one"];
+let k = 0;
+while (k < 1000) {
+    let tmp = ["gc_temp_string_alpha_" + k, "gc_temp_string_beta_" + k];
+    tmp.push(k);
+    k = k + 1;
+}
+gc();
+print(kept.join("/"));
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 4 GC stub build failed: {:?}", res.err());
+
+        let out = Command::new(&out_path)
+            .output()
+            .expect("Failed to execute Stage 4 binary");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(
+            out.status.success(),
+            "Stage 4 binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+4
+1
+99
+1-99-3-4
+true
+1
+4
+1
+7,99,3
+99:3
+77
+10|20|77|40
+5
+e
+anchor_long_string_zero/anchor_long_string_one
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 4 stdout:\n{}", stdout);
     }
 }

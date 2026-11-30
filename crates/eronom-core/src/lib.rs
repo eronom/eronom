@@ -1,6 +1,7 @@
 pub mod alloc;
 pub mod aot_payload;
 pub mod aot_rt;
+pub mod aot_rt_arrays;
 pub mod bytecode;
 pub mod frame;
 pub mod gc;

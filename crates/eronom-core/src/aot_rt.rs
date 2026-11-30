@@ -80,7 +80,7 @@ pub fn reset_aot_rt() {
 }
 
 #[inline(always)]
-unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
+pub(crate) unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
     if ptr.is_null() || len == 0 {
         return "";
     }
@@ -107,7 +107,7 @@ fn append_formatted_value(buf: &mut String, val: Value) {
 }
 
 #[inline(always)]
-fn alloc_aot_string(s: &str) -> Value {
+pub(crate) fn alloc_aot_string(s: &str) -> Value {
     if let Some(inline) = Value::inline_string(s) {
         inline
     } else {
@@ -426,6 +426,11 @@ pub extern "C" fn er_aot_take_exc() -> u64 {
     })
 }
 
+pub use crate::aot_rt_arrays::{
+    er_aot_array_alloc, er_aot_array_get, er_aot_array_len, er_aot_array_pop, er_aot_array_push,
+    er_aot_array_set, er_aot_call_value, er_aot_get_prop, er_aot_make_array, er_aot_set_prop,
+};
+
 /// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
 pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
     let addr = match name {
@@ -460,6 +465,16 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_throw" => er_aot_throw as *const (),
         "er_aot_has_exc" => er_aot_has_exc as *const (),
         "er_aot_take_exc" => er_aot_take_exc as *const (),
+        "er_aot_make_array" => er_aot_make_array as *const (),
+        "er_aot_array_alloc" => er_aot_array_alloc as *const (),
+        "er_aot_array_push" => er_aot_array_push as *const (),
+        "er_aot_array_pop" => er_aot_array_pop as *const (),
+        "er_aot_array_len" => er_aot_array_len as *const (),
+        "er_aot_array_get" => er_aot_array_get as *const (),
+        "er_aot_array_set" => er_aot_array_set as *const (),
+        "er_aot_get_prop" => er_aot_get_prop as *const (),
+        "er_aot_set_prop" => er_aot_set_prop as *const (),
+        "er_aot_call_value" => er_aot_call_value as *const (),
         _ => return None,
     };
     Some(addr)
