@@ -6,6 +6,7 @@ rust-version = "1.100.0"
 
 [dependencies]
 eronom = { path = "../.." }
+eronom-core = { path = "../eronom-core" }
 eronom-clap = { path = "../eronom-clap" }
 anyhow = "1.0.102"
 target-lexicon = "0.13.5"

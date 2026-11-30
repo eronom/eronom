@@ -6,6 +6,7 @@ members = [
     "crates/eronom-net",
     "crates/eronom-vm",
     "crates/eronom-runner",
+    "crates/eronom-gc-stub",
     "crates/eronom-cranelift",
     "crates/eronom-clap",
     "crates/eronom-clap-macros",

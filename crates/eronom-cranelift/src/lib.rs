@@ -19,6 +19,7 @@ use eronom::frontend::parse_and_resolve_imports;
 use eronom::vm::Compiler;
 
 pub mod jit;
+pub mod payload;
 
 pub fn map_eir_type_to_clif(ty: EirType) -> types::Type {
     match ty {
@@ -1283,6 +1284,133 @@ fn find_msvc_linker() -> std::path::PathBuf {
     std::path::PathBuf::from("link.exe")
 }
 
+/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `eronom-gc-stub`.
+pub fn gc_stub_filenames(target: &Triple) -> anyhow::Result<(&'static str, &'static str)> {
+    use target_lexicon::{Architecture, OperatingSystem};
+    match (target.operating_system, target.architecture) {
+        (OperatingSystem::Linux, Architecture::X86_64) => {
+            Ok(("eronom-gc-stub-linux-x86_64", "eronom-gc-stub"))
+        }
+        (OperatingSystem::Linux, Architecture::Aarch64(_)) => {
+            Ok(("eronom-gc-stub-linux-aarch64", "eronom-gc-stub"))
+        }
+        (OperatingSystem::Windows, Architecture::X86_64) => {
+            Ok(("eronom-gc-stub-windows-x86_64.exe", "eronom-gc-stub.exe"))
+        }
+        (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::Aarch64(_)) => {
+            Ok(("eronom-gc-stub-macos-aarch64", "eronom-gc-stub"))
+        }
+        (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::X86_64) => {
+            Ok(("eronom-gc-stub-macos-x86_64", "eronom-gc-stub"))
+        }
+        _ => anyhow::bail!("No eronom-gc-stub target mapping for '{}'", target),
+    }
+}
+
+/// Locates a prebuilt `eronom-gc-stub` executable matching `target`.
+pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("ERONOM_GC_STUB_PATH") {
+        let p = std::path::PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let (target_name, host_name) = gc_stub_filenames(target).ok()?;
+    let host = Triple::host();
+    let is_host_target = target.operating_system == host.operating_system
+        && target.architecture == host.architecture;
+
+    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.join("stubs"));
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.join("stubs"));
+                search_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd.join("stubs"));
+        search_dirs.push(cwd.join("target").join("release"));
+        search_dirs.push(cwd.join("target").join("debug"));
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let root = std::path::Path::new(manifest_dir).join("..").join("..");
+        search_dirs.push(root.join("stubs"));
+        search_dirs.push(root.join("target").join("release"));
+        search_dirs.push(root.join("target").join("debug"));
+    }
+
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let base = std::path::PathBuf::from(home).join(".eronom");
+        search_dirs.push(base.join("stubs"));
+        search_dirs.push(base.join("bin"));
+    }
+
+    for dir in &search_dirs {
+        let target_candidate = dir.join(target_name);
+        if target_candidate.is_file() {
+            return Some(target_candidate);
+        }
+    }
+
+    if is_host_target {
+        for dir in &search_dirs {
+            let host_candidate = dir.join(host_name);
+            if host_candidate.is_file() {
+                return Some(host_candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Serializes an AOT object module and attaches it to `stub_path` to produce a standalone executable.
+pub fn package_object_with_gc_stub(
+    obj_bytes: &[u8],
+    target: &Triple,
+    stub_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    let payload = payload::object_bytes_to_aot_payload(obj_bytes, target)?;
+    let stub_bytes = std::fs::read(stub_path).map_err(|e| {
+        anyhow::anyhow!("Failed to read runtime stub '{}': {}", stub_path.display(), e)
+    })?;
+    let final_bytes = payload.append_to_stub(&stub_bytes);
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    std::fs::write(output_path, &final_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(output_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if matches!(target.operating_system, target_lexicon::OperatingSystem::Windows) {
+        let exe_path = if output_path.extension().map(|e| e == "exe").unwrap_or(false) {
+            output_path.to_path_buf()
+        } else {
+            output_path.with_extension("exe")
+        };
+        if exe_path != output_path {
+            std::fs::write(&exe_path, &final_bytes)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Compiles an Eronom source script ahead-of-time directly using Cranelift.
 pub fn build_cranelift_binary(
     script_path: &Path,
@@ -2012,5 +2140,108 @@ serve({
         assert!(actual_bin.exists(), "Server binary should exist on disk");
         let _ = std::fs::remove_file(&out_path);
         let _ = std::fs::remove_file(out_path.with_extension("exe"));
+    }
+
+    #[test]
+    fn test_gc_stub_end_to_end_payload_and_self_contained_exe() {
+        let host = Triple::host();
+        let mut backend = CraneliftBackend::new("test_gc_stub_e2e", None).unwrap();
+
+        let ptr_t = types::I64;
+        let intern_fid = backend
+            .declare_runtime_fn("er_aot_intern_str", &[ptr_t, types::I64], Some(types::I64))
+            .unwrap();
+        let println_fid = backend
+            .declare_runtime_fn("er_aot_println_val", &[types::I64], None)
+            .unwrap();
+
+        let greeting = b"hello gc stub world";
+        let mut data_desc = DataDescription::new();
+        data_desc.define(greeting.to_vec().into_boxed_slice());
+        let data_id = backend
+            .module
+            .declare_data("str_greeting", Linkage::Local, false, false)
+            .unwrap();
+        backend.module.define_data(data_id, &data_desc).unwrap();
+
+        let mut sig = backend.module.make_signature();
+        sig.returns.push(AbiParam::new(types::I64));
+        let main_fid = backend
+            .module
+            .declare_function("main", Linkage::Export, &sig)
+            .unwrap();
+
+        let mut ctx = backend.module.make_context();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::User(UserExternalName::new(main_fid.as_u32(), 0));
+        let mut fb_ctx = FunctionBuilderContext::new();
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+
+            let gv = backend.module.declare_data_in_func(data_id, builder.func);
+            let str_ptr = builder.ins().symbol_value(types::I64, gv);
+            let str_len = builder.ins().iconst(types::I64, greeting.len() as i64);
+            let intern_ref = backend.module.declare_func_in_func(intern_fid, builder.func);
+            let call_intern = builder.ins().call(intern_ref, &[str_ptr, str_len]);
+            let str_val = builder.inst_results(call_intern)[0];
+
+            let println_ref = backend.module.declare_func_in_func(println_fid, builder.func);
+            builder.ins().call(println_ref, &[str_val]);
+
+            let num_42_bits = 42.0f64.to_bits() as i64;
+            let num_val = builder.ins().iconst(types::I64, num_42_bits);
+            builder.ins().call(println_ref, &[num_val]);
+
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[zero]);
+            builder.finalize(backend.module.isa().frontend_config());
+        }
+        backend.module.define_function(main_fid, &mut ctx).unwrap();
+        let obj_bytes = backend.module.finish().emit().unwrap();
+
+        let stub_path = find_gc_stub(&host)
+            .expect("eronom-gc-stub binary must be built (run `cargo build -p eronom-gc-stub`)");
+
+        let payload = payload::object_bytes_to_aot_payload(&obj_bytes, &host).unwrap();
+        let payload_bytes = payload.encode();
+
+        let temp_dir = std::env::temp_dir();
+        let payload_file = temp_dir.join(format!("test_gc_stub_payload_{}.bin", std::process::id()));
+        let exe_file = temp_dir.join(format!("test_gc_stub_exe_{}", std::process::id()));
+
+        std::fs::write(&payload_file, &payload_bytes).unwrap();
+        let out_direct = Command::new(&stub_path)
+            .arg("--run-payload")
+            .arg(&payload_file)
+            .output()
+            .expect("Failed to run eronom-gc-stub --run-payload");
+        let _ = std::fs::remove_file(&payload_file);
+        assert!(
+            out_direct.status.success(),
+            "stub --run-payload failed: {}",
+            String::from_utf8_lossy(&out_direct.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_direct.stdout),
+            "hello gc stub world\n42\n"
+        );
+
+        package_object_with_gc_stub(&obj_bytes, &host, &stub_path, &exe_file).unwrap();
+        let out_exe = Command::new(&exe_file)
+            .output()
+            .expect("Failed to execute self-contained GC stub binary");
+        let _ = std::fs::remove_file(&exe_file);
+        assert!(
+            out_exe.status.success(),
+            "self-contained binary failed: {}",
+            String::from_utf8_lossy(&out_exe.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_exe.stdout),
+            "hello gc stub world\n42\n"
+        );
     }
 }

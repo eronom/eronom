@@ -1,0 +1,12 @@
+[package]
+name = "eronom-gc-stub"
+version = "0.9.4"
+edition = "2024"
+rust-version = "1.100.0"
+
+[dependencies]
+eronom-core = { path = "../eronom-core" }
+
+[[bin]]
+name = "eronom-gc-stub"
+path = "src/main.rs"
