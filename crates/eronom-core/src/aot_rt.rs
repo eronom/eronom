@@ -8,7 +8,7 @@ use fnv::FnvHashMap;
 
 use crate::alloc::{collect_allocator_memory, init_allocator_options};
 use crate::gc::{
-    gc_clear_string_cache, gc_collect_aot, gc_free_all, gc_mark_value, gc_trigger_aot,
+    ShapePtr, gc_clear_string_cache, gc_collect_aot, gc_free_all, gc_mark_value, gc_trigger_aot,
     intern_string,
 };
 use crate::json::{json_parse, json_stringify};
@@ -18,6 +18,8 @@ struct AotRuntimeState {
     shadow_frames: Vec<(*const u64, usize)>,
     globals: FnvHashMap<MapKey, Value>,
     interned_literals: FnvHashMap<(usize, usize), Value>,
+    structs: FnvHashMap<String, ShapePtr>,
+    struct_shapes: Vec<ShapePtr>,
     exc_pending: bool,
     exc_value: Value,
 }
@@ -28,6 +30,8 @@ impl AotRuntimeState {
             shadow_frames: Vec::with_capacity(64),
             globals: FnvHashMap::default(),
             interned_literals: FnvHashMap::default(),
+            structs: FnvHashMap::default(),
+            struct_shapes: Vec::new(),
             exc_pending: false,
             exc_value: Value::null(),
         }
@@ -43,7 +47,40 @@ fn with_aot_state<R>(f: impl FnOnce(&mut AotRuntimeState) -> R) -> R {
     AOT_STATE.with(|cell| unsafe { f(&mut *cell.get()) })
 }
 
-/// Marks all active AOT shadow-stack frames, globals, interned literals, and pending exceptions.
+pub(crate) fn register_aot_struct_shape(name: &str, descriptor: ShapePtr) {
+    with_aot_state(|state| {
+        if !state.structs.contains_key(name) {
+            state.struct_shapes.push(descriptor);
+        }
+        state.structs.insert(name.to_string(), descriptor);
+    });
+}
+
+pub(crate) fn find_matching_aot_struct(keys: &[Value]) -> Option<(ShapePtr, Vec<usize>)> {
+    with_aot_state(|state| {
+        for &desc in state.struct_shapes.iter().rev() {
+            if desc.field_indices.len() != keys.len() {
+                continue;
+            }
+            let mut offsets = Vec::with_capacity(keys.len());
+            let mut matched = true;
+            for &key in keys {
+                if let Some(&idx) = desc.field_indices.get(&MapKey(key)) {
+                    offsets.push(idx);
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return Some((desc, offsets));
+            }
+        }
+        None
+    })
+}
+
+/// Marks all active AOT shadow-stack frames, globals, interned literals, structs, and pending exceptions.
 pub fn mark_aot_roots() {
     with_aot_state(|state| {
         for &(ptr, len) in &state.shadow_frames {
@@ -62,18 +99,29 @@ pub fn mark_aot_roots() {
         for val in state.interned_literals.values() {
             gc_mark_value(val);
         }
+        for &desc in &state.struct_shapes {
+            for key in desc.field_indices.keys() {
+                gc_mark_value(&key.0);
+            }
+            for (key, mval) in &desc.methods {
+                gc_mark_value(&key.0);
+                gc_mark_value(mval);
+            }
+        }
         if state.exc_pending {
             gc_mark_value(&state.exc_value);
         }
     });
 }
 
-/// Clears AOT shadow stack, globals, cached literal strings, and exception state.
+/// Clears AOT shadow stack, globals, cached literal strings, registered structs, and exception state.
 pub fn reset_aot_rt() {
     with_aot_state(|state| {
         state.shadow_frames.clear();
         state.globals.clear();
         state.interned_literals.clear();
+        state.structs.clear();
+        state.struct_shapes.clear();
         state.exc_pending = false;
         state.exc_value = Value::null();
     });
@@ -158,7 +206,18 @@ pub extern "C" fn er_aot_gc_collect() {
     gc_collect_aot();
 }
 
-/// Interns a constant UTF-8 slice into a rooted NaN-boxed `Value` string.
+/// Allocates or content-interns a transient UTF-8 slice into a rooted NaN-boxed `Value` string
+/// without pointer-address caching (safe for stack/heap temporary buffers).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_alloc_str(ptr: *const u8, len: usize) -> u64 {
+    if ptr.is_null() || len == 0 {
+        return Value::inline_string("").unwrap().0;
+    }
+    let s = unsafe { bytes_to_str(ptr, len) };
+    alloc_aot_string(s).0
+}
+
+/// Interns a constant static UTF-8 slice into a rooted NaN-boxed `Value` string.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_intern_str(ptr: *const u8, len: usize) -> u64 {
     if ptr.is_null() || len == 0 {
@@ -179,7 +238,7 @@ pub extern "C" fn er_aot_intern_str(ptr: *const u8, len: usize) -> u64 {
 /// Defines or updates an AOT global variable keyed by name bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_set_global(name_ptr: *const u8, name_len: usize, val: u64) {
-    let name_val = Value(er_aot_intern_str(name_ptr, name_len));
+    let name_val = Value(er_aot_alloc_str(name_ptr, name_len));
     with_aot_state(|state| {
         state.globals.insert(MapKey(name_val), Value(val));
     });
@@ -188,7 +247,7 @@ pub extern "C" fn er_aot_set_global(name_ptr: *const u8, name_len: usize, val: u
 /// Reads an AOT global variable by name bytes, returning `TAG_NULL` when undefined.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_get_global(name_ptr: *const u8, name_len: usize) -> u64 {
-    let key = Value(er_aot_intern_str(name_ptr, name_len));
+    let key = Value(er_aot_alloc_str(name_ptr, name_len));
     with_aot_state(|state| {
         state
             .globals
@@ -430,6 +489,10 @@ pub use crate::aot_rt_arrays::{
     er_aot_array_alloc, er_aot_array_get, er_aot_array_len, er_aot_array_pop, er_aot_array_push,
     er_aot_array_set, er_aot_call_value, er_aot_get_prop, er_aot_make_array, er_aot_set_prop,
 };
+pub use crate::aot_rt_objects::{
+    er_aot_make_closure_raw, er_aot_make_object, er_aot_struct_add_field,
+    er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
+};
 
 /// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
 pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
@@ -440,6 +503,7 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_pop_roots" => er_aot_pop_roots as *const (),
         "er_aot_gc_safepoint" => er_aot_gc_safepoint as *const (),
         "er_aot_gc_collect" => er_aot_gc_collect as *const (),
+        "er_aot_alloc_str" => er_aot_alloc_str as *const (),
         "er_aot_intern_str" => er_aot_intern_str as *const (),
         "er_aot_set_global" => er_aot_set_global as *const (),
         "er_aot_get_global" => er_aot_get_global as *const (),
@@ -475,6 +539,12 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_get_prop" => er_aot_get_prop as *const (),
         "er_aot_set_prop" => er_aot_set_prop as *const (),
         "er_aot_call_value" => er_aot_call_value as *const (),
+        "er_aot_make_object" => er_aot_make_object as *const (),
+        "er_aot_make_closure_raw" => er_aot_make_closure_raw as *const (),
+        "er_aot_struct_begin" => er_aot_struct_begin as *const (),
+        "er_aot_struct_add_field" => er_aot_struct_add_field as *const (),
+        "er_aot_struct_add_method" => er_aot_struct_add_method as *const (),
+        "er_aot_struct_finish" => er_aot_struct_finish as *const (),
         _ => return None,
     };
     Some(addr)

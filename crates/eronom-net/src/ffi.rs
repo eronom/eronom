@@ -100,4 +100,38 @@ unsafe extern "C" {
     pub fn RAND_bytes(buf: *mut u8, len: usize) -> i32;
 
     pub fn CRYPTO_memcmp(a: *const c_void, b: *const c_void, len: usize) -> i32;
+
+    // Unified AOT HTTP server helpers backed by uWebSockets
+    pub fn er_clif_aot_write_response(
+        token_ptr: *mut c_void,
+        status: i32,
+        header_keys: *const *const c_char,
+        header_key_lens: *const usize,
+        header_vals: *const *const c_char,
+        header_val_lens: *const usize,
+        header_count: usize,
+        body: *const c_char,
+        body_len: usize,
+    );
+
+    pub fn er_clif_aot_serve(
+        port: i32,
+        handler: extern "C" fn(
+            user_data: *mut c_void,
+            res_token: *mut c_void,
+            method_ptr: *const c_char,
+            method_len: usize,
+            path_ptr: *const c_char,
+            path_len: usize,
+            url_ptr: *const c_char,
+            url_len: usize,
+            query_ptr: *const c_char,
+            query_len: usize,
+            headers_ptr: *const c_char,
+            headers_len: usize,
+            body_ptr: *const c_char,
+            body_len: usize,
+        ),
+        user_data: *mut c_void,
+    );
 }

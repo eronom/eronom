@@ -1,6 +1,9 @@
 //! C-ABI array and collection builtin helpers for standalone AOT executables.
 
 use crate::aot_rt::{alloc_aot_string, bytes_to_str, er_aot_throw};
+use crate::aot_rt_objects::{
+    aot_call_object_or_closure, aot_get_object_prop, aot_set_object_prop, execute_object_builtin,
+};
 use crate::gc::{
     BuiltinMethodId, GcData, gc_alloc_array, gc_alloc_builtin_method, gc_allocate,
     gc_write_barrier, get_pooled_vec,
@@ -126,11 +129,15 @@ pub extern "C" fn er_aot_array_get(container: u64, index: u64) -> u64 {
                 return alloc_aot_string(ch_str).0;
             }
         }
+    } else if vc.is_object() {
+        if let Some(key) = vi.as_str() {
+            return aot_get_object_prop(vc, key).0;
+        }
     }
     Value::null().0
 }
 
-/// Sets `container[index] = val` on an array, upholding `gc_write_barrier`.
+/// Sets `container[index] = val` on an array or object, upholding `gc_write_barrier`.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_array_set(container: u64, index: u64, val: u64) {
     let vc = Value(container);
@@ -161,6 +168,8 @@ pub extern "C" fn er_aot_array_set(container: u64, index: u64, val: u64) {
                 }
             }
         }
+    } else if vc.is_object() && vi.is_string() {
+        aot_set_object_prop(vc, vi, vv);
     }
 }
 
@@ -219,10 +228,14 @@ pub extern "C" fn er_aot_get_prop(obj: u64, key_ptr: *const u8, key_len: usize) 
         return Value::null().0;
     }
 
+    if vo.is_object() {
+        return aot_get_object_prop(vo, key).0;
+    }
+
     Value::null().0
 }
 
-/// Mutates a property on an array or collection.
+/// Mutates a property on an array, object, or struct.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_set_prop(obj: u64, key_ptr: *const u8, key_len: usize, val: u64) {
     let vo = Value(obj);
@@ -231,6 +244,9 @@ pub extern "C" fn er_aot_set_prop(obj: u64, key_ptr: *const u8, key_len: usize, 
         if let Ok(idx) = key.parse::<usize>() {
             er_aot_array_set(obj, Value::number(idx as f64).0, val);
         }
+    } else if vo.is_object() {
+        let key_val = alloc_aot_string(key);
+        aot_set_object_prop(vo, key_val, Value(val));
     }
 }
 
@@ -492,16 +508,19 @@ impl IntoValue for u64 {
     }
 }
 
-/// Calls a boxed AOT callee (`TAG_METHOD_PUSH`, `TAG_METHOD_POP`, `GcData::BuiltinMethod`).
+/// Calls a boxed AOT callee (`TAG_METHOD_PUSH`, `TAG_METHOD_POP`, `GcData::BuiltinMethod`,
+/// `GcData::NativeClosure`, `GcData::BoundMethod`, `GcData::StructConstructor`).
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count: usize) -> u64 {
     let vc = Value(callee);
-    let mut args = Vec::with_capacity(arg_count);
-    if !args_ptr.is_null() && arg_count > 0 {
-        let raw_slice = unsafe { std::slice::from_raw_parts(args_ptr, arg_count) };
-        for &raw in raw_slice {
-            args.push(Value(raw));
-        }
+    let raw_args: &[u64] = if !args_ptr.is_null() && arg_count > 0 {
+        unsafe { std::slice::from_raw_parts(args_ptr, arg_count) }
+    } else {
+        &[]
+    };
+    let mut args = Vec::with_capacity(raw_args.len());
+    for &raw in raw_args {
+        args.push(Value(raw));
     }
 
     if vc.is_array_method_push() {
@@ -515,11 +534,24 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
         return er_aot_array_pop(Value::array(ptr).0);
     }
 
+    if let Some(res) = aot_call_object_or_closure(vc, raw_args, &args) {
+        return res;
+    }
+
     if vc.is_function() {
         let ptr = vc.as_gc_ptr();
         if !ptr.is_null() {
             unsafe {
                 if let GcData::BuiltinMethod(ref bm) = (*ptr).data {
+                    if matches!(
+                        bm.method,
+                        BuiltinMethodId::ObjectKeys
+                            | BuiltinMethodId::ObjectValues
+                            | BuiltinMethodId::ObjectEntries
+                            | BuiltinMethodId::ObjectHasOwnProperty
+                    ) {
+                        return execute_object_builtin(bm.receiver, bm.method, &args).0;
+                    }
                     return execute_array_builtin(bm.receiver, bm.method, &args).0;
                 }
             }

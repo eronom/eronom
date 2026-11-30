@@ -95,6 +95,7 @@ pub struct CraneliftBackend {
     pub is_server: bool,
     pub uses_gc_stub: bool,
     declared_funcs: HashMap<String, (FuncId, Signature)>,
+    declared_thunks: HashMap<String, (FuncId, usize)>,
     #[allow(dead_code)]
     runtime_funcs: HashMap<String, FuncId>,
     aot_rt_funcs: HashMap<String, FuncId>,
@@ -167,6 +168,7 @@ impl CraneliftBackend {
             is_server: false,
             uses_gc_stub: false,
             declared_funcs: HashMap::new(),
+            declared_thunks: HashMap::new(),
             runtime_funcs: HashMap::new(),
             aot_rt_funcs: HashMap::new(),
             sys_exit_fid: None,
@@ -494,6 +496,78 @@ impl CraneliftBackend {
         Ok(())
     }
 
+    fn emit_aot_thunk(
+        &mut self,
+        func_name: &str,
+        fid: FuncId,
+        arity: usize,
+    ) -> anyhow::Result<FuncId> {
+        let mut thunk_sig = self.module.make_signature();
+        thunk_sig.params.push(AbiParam::new(types::I64)); // closure/env ptr
+        thunk_sig.params.push(AbiParam::new(types::I64)); // args ptr
+        thunk_sig.params.push(AbiParam::new(types::I64)); // arg_count
+        thunk_sig.returns.push(AbiParam::new(types::I64));
+
+        let thunk_fid = self.module.declare_function(
+            &format!("er_thunk_{}", func_name),
+            Linkage::Local,
+            &thunk_sig,
+        )?;
+
+        let mut ctx = self.module.make_context();
+        let mut fb_ctx = FunctionBuilderContext::new();
+        ctx.func.signature = thunk_sig;
+        ctx.func.name = UserFuncName::User(UserExternalName::new(thunk_fid.as_u32(), 0));
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+
+            let params = builder.block_params(entry).to_vec();
+            let args_ptr = params[1];
+            let arg_count = params[2];
+
+            let mut call_args = Vec::with_capacity(arity);
+            for i in 0..arity {
+                let idx_c = builder.ins().iconst(types::I64, i as i64);
+                let has_arg = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, arg_count);
+                let then_blk = builder.create_block();
+                let else_blk = builder.create_block();
+                let join_blk = builder.create_block();
+                builder.append_block_param(join_blk, types::I64);
+
+                builder.ins().brif(has_arg, then_blk, &[], else_blk, &[]);
+
+                builder.switch_to_block(then_blk);
+                let loaded = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i * 8) as i32);
+                builder.ins().jump(join_blk, &[loaded.into()]);
+
+                builder.switch_to_block(else_blk);
+                let null_v = builder.ins().iconst(types::I64, eronom_core::value::TAG_NULL as i64);
+                builder.ins().jump(join_blk, &[null_v.into()]);
+
+                builder.switch_to_block(join_blk);
+                call_args.push(builder.block_params(join_blk)[0]);
+            }
+
+            let target_ref = self.module.declare_func_in_func(fid, builder.func);
+            let call_inst = builder.ins().call(target_ref, &call_args);
+            let results = builder.inst_results(call_inst);
+            let ret_v = if !results.is_empty() {
+                results[0]
+            } else {
+                builder.ins().iconst(types::I64, eronom_core::value::TAG_NULL as i64)
+            };
+            builder.ins().return_(&[ret_v]);
+            builder.seal_all_blocks();
+            builder.finalize(self.module.isa().frontend_config());
+        }
+        self.module.define_function(thunk_fid, &mut ctx)?;
+        self.module.clear_context(&mut ctx);
+        Ok(thunk_fid)
+    }
+
     pub fn compile_module(mut self, eir: &EirModule) -> anyhow::Result<Vec<u8>> {
         // 1. Define platform runtime routines when targeting bare standalone micro-binaries (non-GC-stub)
         let is_windows = self.target_triple.operating_system == target_lexicon::OperatingSystem::Windows;
@@ -539,8 +613,8 @@ impl CraneliftBackend {
             }
         }
 
-        // Declare native runtime imports for HTTP and object operations
-        if self.is_server {
+        // Declare native runtime imports only for legacy non-stub server builds
+        if self.is_server && !self.uses_gc_stub {
             let serve_config_fid = self.declare_runtime_fn("er_clif_serve_config", &[types::I64], None)?;
             self.serve_config_fid = Some(serve_config_fid);
 
@@ -593,12 +667,21 @@ impl CraneliftBackend {
                     EirInst::ConstString { val, .. } | EirInst::GetProperty { key: val, .. } | EirInst::SetProperty { key: val, .. } => {
                         self.intern_literal_data(val)?;
                     }
+                    EirInst::DefineStruct { name, fields, methods } => {
+                        self.intern_literal_data(name)?;
+                        for f in fields {
+                            self.intern_literal_data(f)?;
+                        }
+                        for (m_name, _, _) in methods {
+                            self.intern_literal_data(m_name)?;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
 
-        // 3. Declare all E-IR functions
+        // 3. Declare all E-IR functions (and companion AOT thunks when targeting GC stubs)
         for func in &eir.functions {
             let mut sig = self.module.make_signature();
             for pty in &func.param_types {
@@ -614,6 +697,19 @@ impl CraneliftBackend {
             }
             let fid = self.module.declare_function(&func.name, Linkage::Export, &sig)?;
             self.declared_funcs.insert(func.name.clone(), (fid, sig));
+        }
+
+        if self.uses_gc_stub {
+            let to_thunk: Vec<(String, FuncId, usize)> = eir
+                .functions
+                .iter()
+                .filter(|f| f.name != "main")
+                .filter_map(|f| self.declared_funcs.get(&f.name).map(|&(fid, _)| (f.name.clone(), fid, f.arity)))
+                .collect();
+            for (fname, fid, arity) in to_thunk {
+                let thunk_fid = self.emit_aot_thunk(&fname, fid, arity)?;
+                self.declared_thunks.insert(fname, (thunk_fid, arity));
+            }
         }
 
         // 4. Compile each function body
@@ -1135,11 +1231,17 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::Call { dest, func_name, args, ret_ty } => {
-                    if let Some(&(target_fid, _)) = self.declared_funcs.get(func_name) {
+                    if let Some(&(target_fid, ref target_sig)) = self.declared_funcs.get(func_name) {
+                        let expected_arity = target_sig.params.len();
                         let target_ref = self.module.declare_func_in_func(target_fid, builder.func);
-                        let mut arg_vals = Vec::new();
-                        for &arg_reg in args {
-                            arg_vals.push(builder.use_var(int_vars[arg_reg]));
+                        let mut arg_vals = Vec::with_capacity(expected_arity);
+                        for i in 0..expected_arity {
+                            if let Some(&arg_reg) = args.get(i) {
+                                arg_vals.push(builder.use_var(int_vars[arg_reg]));
+                            } else {
+                                let fill = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
+                                arg_vals.push(builder.ins().iconst(types::I64, fill));
+                            }
                         }
                         let call_inst = builder.ins().call(target_ref, &arg_vals);
                         let results = builder.inst_results(call_inst);
@@ -1237,7 +1339,31 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::ConstFuncPtr { dest, symbol } | EirInst::MakeClosure { dest, symbol, .. } => {
-                    if let Some(&(fid, _)) = self.declared_funcs.get(symbol) {
+                    if self.uses_gc_stub {
+                        if let (Some(&(fid, _)), Some(&(thunk_fid, arity))) = (
+                            self.declared_funcs.get(symbol),
+                            self.declared_thunks.get(symbol),
+                        ) {
+                            let fn_ref = self.module.declare_func_in_func(fid, builder.func);
+                            let fn_addr = builder.ins().func_addr(types::I64, fn_ref);
+                            let thunk_ref = self.module.declare_func_in_func(thunk_fid, builder.func);
+                            let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                            let arity_v = builder.ins().iconst(types::I64, arity as i64);
+                            let zero_ptr = builder.ins().iconst(types::I64, 0);
+                            let zero_cnt = builder.ins().iconst(types::I64, 0);
+                            let closure_val = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_make_closure_raw",
+                                    &[types::I64, types::I64, types::I64, types::I64, types::I64],
+                                    Some(types::I64),
+                                    &[fn_addr, thunk_addr, arity_v, zero_ptr, zero_cnt],
+                                )?
+                                .unwrap();
+                            builder.def_var(int_vars[*dest], closure_val);
+                            store_shadow_slot(builder, shadow_slot, *dest, closure_val);
+                        }
+                    } else if let Some(&(fid, _)) = self.declared_funcs.get(symbol) {
                         let fn_ref = self.module.declare_func_in_func(fid, builder.func);
                         let fn_addr = builder.ins().func_addr(types::I64, fn_ref);
                         builder.def_var(int_vars[*dest], fn_addr);
@@ -1341,7 +1467,16 @@ impl CraneliftBackend {
 
                     // serve_block
                     builder.switch_to_block(serve_block);
-                    if let Some(serve_fid) = self.serve_config_fid {
+                    if self.uses_gc_stub {
+                        if self.is_server {
+                            let cfg_val = if !args.is_empty() {
+                                builder.use_var(int_vars[args[0]])
+                            } else {
+                                builder.ins().iconst(types::I64, TAG_NULL as i64)
+                            };
+                            self.call_aot_rt(builder, "er_aot_serve", &[types::I64], None, &[cfg_val])?;
+                        }
+                    } else if let Some(serve_fid) = self.serve_config_fid {
                         let serve_ref = self.module.declare_func_in_func(serve_fid, builder.func);
                         let cfg_val = if !args.is_empty() {
                             builder.use_var(int_vars[args[0]])
@@ -1652,7 +1787,30 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::MakeObject { dest, start_reg, pair_count } => {
-                    if let (Some(alloc_fid), Some(set_fid)) = (self.alloc_object_fid, self.object_set_fid) {
+                    if self.uses_gc_stub {
+                        let kv_ptr = if let (Some(slot), true) = (shadow_slot, *pair_count > 0) {
+                            for i in 0..(*pair_count * 2) {
+                                let r = start_reg + i;
+                                let v = builder.use_var(int_vars[r]);
+                                store_shadow_slot(builder, shadow_slot, r, v);
+                            }
+                            builder.ins().stack_addr(types::I64, slot, (*start_reg * 8) as i32)
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        let cnt_val = builder.ins().iconst(types::I64, *pair_count as i64);
+                        let obj_val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_make_object",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[kv_ptr, cnt_val],
+                            )?
+                            .unwrap();
+                        builder.def_var(int_vars[*dest], obj_val);
+                        store_shadow_slot(builder, shadow_slot, *dest, obj_val);
+                    } else if let (Some(alloc_fid), Some(set_fid)) = (self.alloc_object_fid, self.object_set_fid) {
                         let alloc_ref = self.module.declare_func_in_func(alloc_fid, builder.func);
                         let set_ref = self.module.declare_func_in_func(set_fid, builder.func);
                         let call_alloc = builder.ins().call(alloc_ref, &[]);
@@ -1665,6 +1823,56 @@ impl CraneliftBackend {
                             builder.ins().call(set_ref, &[obj_val, k_val, v_val]);
                         }
                         builder.def_var(int_vars[*dest], obj_val);
+                    }
+                }
+                EirInst::DefineStruct { name, fields, methods } => {
+                    if self.uses_gc_stub {
+                        let (name_ptr, name_len) = self.emit_literal_ptr_and_len(builder, name)?;
+                        let f_cnt = builder.ins().iconst(types::I64, fields.len() as i64);
+                        let m_cnt = builder.ins().iconst(types::I64, methods.len() as i64);
+                        let handle = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_struct_begin",
+                                &[types::I64, types::I64, types::I64, types::I64],
+                                Some(types::I64),
+                                &[name_ptr, name_len, f_cnt, m_cnt],
+                            )?
+                            .unwrap();
+
+                        for f in fields {
+                            let (fptr, flen) = self.emit_literal_ptr_and_len(builder, f)?;
+                            self.call_aot_rt(
+                                builder,
+                                "er_aot_struct_add_field",
+                                &[types::I64, types::I64, types::I64],
+                                None,
+                                &[handle, fptr, flen],
+                            )?;
+                        }
+
+                        for (m_name, m_sym, m_arity) in methods {
+                            if let (Some(&(fid, _)), Some(&(thunk_fid, _))) = (
+                                self.declared_funcs.get(m_sym),
+                                self.declared_thunks.get(m_sym),
+                            ) {
+                                let (mptr, mlen) = self.emit_literal_ptr_and_len(builder, m_name)?;
+                                let fn_ref = self.module.declare_func_in_func(fid, builder.func);
+                                let fn_addr = builder.ins().func_addr(types::I64, fn_ref);
+                                let thunk_ref = self.module.declare_func_in_func(thunk_fid, builder.func);
+                                let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                                let arity_v = builder.ins().iconst(types::I64, *m_arity as i64);
+                                self.call_aot_rt(
+                                    builder,
+                                    "er_aot_struct_add_method",
+                                    &[types::I64, types::I64, types::I64, types::I64, types::I64, types::I64],
+                                    None,
+                                    &[handle, mptr, mlen, fn_addr, thunk_addr, arity_v],
+                                )?;
+                            }
+                        }
+
+                        self.call_aot_rt(builder, "er_aot_struct_finish", &[types::I64], None, &[handle])?;
                     }
                 }
                 EirInst::GetProperty { dest, obj, key } => {
@@ -1947,39 +2155,41 @@ fn find_msvc_linker() -> std::path::PathBuf {
     std::path::PathBuf::from("link.exe")
 }
 
-/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `eronom-gc-stub`.
-pub fn gc_stub_filenames(target: &Triple) -> anyhow::Result<(&'static str, &'static str)> {
+/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `stub_base`.
+pub fn stub_filenames(target: &Triple, stub_base: &str) -> anyhow::Result<(String, String)> {
     use target_lexicon::{Architecture, OperatingSystem};
-    match (target.operating_system, target.architecture) {
-        (OperatingSystem::Linux, Architecture::X86_64) => {
-            Ok(("eronom-gc-stub-linux-x86_64", "eronom-gc-stub"))
-        }
-        (OperatingSystem::Linux, Architecture::Aarch64(_)) => {
-            Ok(("eronom-gc-stub-linux-aarch64", "eronom-gc-stub"))
-        }
-        (OperatingSystem::Windows, Architecture::X86_64) => {
-            Ok(("eronom-gc-stub-windows-x86_64.exe", "eronom-gc-stub.exe"))
-        }
+    let (suffix, ext) = match (target.operating_system, target.architecture) {
+        (OperatingSystem::Linux, Architecture::X86_64) => ("linux-x86_64", ""),
+        (OperatingSystem::Linux, Architecture::Aarch64(_)) => ("linux-aarch64", ""),
+        (OperatingSystem::Windows, Architecture::X86_64) => ("windows-x86_64", ".exe"),
         (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::Aarch64(_)) => {
-            Ok(("eronom-gc-stub-macos-aarch64", "eronom-gc-stub"))
+            ("macos-aarch64", "")
         }
         (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::X86_64) => {
-            Ok(("eronom-gc-stub-macos-x86_64", "eronom-gc-stub"))
+            ("macos-x86_64", "")
         }
-        _ => anyhow::bail!("No eronom-gc-stub target mapping for '{}'", target),
-    }
+        _ => anyhow::bail!("No {} target mapping for '{}'", stub_base, target),
+    };
+    Ok((
+        format!("{}-{}{}", stub_base, suffix, ext),
+        format!("{}{}", stub_base, ext),
+    ))
 }
 
-/// Locates a prebuilt `eronom-gc-stub` executable matching `target`.
-pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
-    if let Ok(explicit) = std::env::var("ERONOM_GC_STUB_PATH") {
+/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `eronom-gc-stub`.
+pub fn gc_stub_filenames(target: &Triple) -> anyhow::Result<(String, String)> {
+    stub_filenames(target, "eronom-gc-stub")
+}
+
+fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var(env_override) {
         let p = std::path::PathBuf::from(explicit);
         if p.is_file() {
             return Some(p);
         }
     }
 
-    let (target_name, host_name) = gc_stub_filenames(target).ok()?;
+    let (target_name, host_name) = stub_filenames(target, stub_base).ok()?;
     let host = Triple::host();
     let is_host_target = target.operating_system == host.operating_system
         && target.architecture == host.architecture;
@@ -2016,7 +2226,7 @@ pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
     }
 
     for dir in &search_dirs {
-        let target_candidate = dir.join(target_name);
+        let target_candidate = dir.join(&target_name);
         if target_candidate.is_file() {
             return Some(target_candidate);
         }
@@ -2024,7 +2234,7 @@ pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
 
     if is_host_target {
         for dir in &search_dirs {
-            let host_candidate = dir.join(host_name);
+            let host_candidate = dir.join(&host_name);
             if host_candidate.is_file() {
                 return Some(host_candidate);
             }
@@ -2032,6 +2242,16 @@ pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
     }
 
     None
+}
+
+/// Locates a prebuilt `eronom-gc-stub` executable matching `target`.
+pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
+    find_stub_binary(target, "eronom-gc-stub", "ERONOM_GC_STUB_PATH")
+}
+
+/// Locates a prebuilt `eronom-http-gc-stub` executable matching `target`.
+pub fn find_http_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
+    find_stub_binary(target, "eronom-http-gc-stub", "ERONOM_HTTP_GC_STUB_PATH")
 }
 
 /// Serializes an AOT object module and attaches it to `stub_path` to produce a standalone executable.
@@ -2099,6 +2319,7 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                 | EirInst::SetProperty { .. }
                 | EirInst::GetUpvalue { .. }
                 | EirInst::SetUpvalue { .. }
+                | EirInst::DefineStruct { .. }
                 | EirInst::AllocStruct { .. }
                 | EirInst::StructGetField { .. }
                 | EirInst::StructSetField { .. }
@@ -2248,14 +2469,7 @@ pub fn build_cranelift_binary(
         f.instructions.iter().any(|i| matches!(i, EirInst::GetGlobal { name, .. } if name == "serve" || name == "er_http_create_server"))
     });
 
-    let requires_runtime = !is_server && eir_module.functions.iter().any(|f| {
-        f.instructions.iter().any(|i| matches!(i, EirInst::MakeObject { .. }))
-    });
-    if requires_runtime {
-        anyhow::bail!("Objects in standalone mode require Stage 5 stub support. Use '--sc' to package as a self-contained standalone binary.");
-    }
-
-    let uses_gc_stub = !is_server && eir_requires_gc_stub(&eir_module);
+    let uses_gc_stub = is_server || eir_requires_gc_stub(&eir_module);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2271,12 +2485,21 @@ pub fn build_cranelift_binary(
     let target_triple = backend.target_triple.clone();
 
     if uses_gc_stub {
-        let stub_path = find_gc_stub(&target_triple).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Could not locate prebuilt eronom-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub` or set ERONOM_GC_STUB_PATH.",
-                target_triple
-            )
-        })?;
+        let stub_path = if is_server {
+            find_http_gc_stub(&target_triple).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub` or set ERONOM_HTTP_GC_STUB_PATH.",
+                    target_triple
+                )
+            })?
+        } else {
+            find_gc_stub(&target_triple).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Could not locate prebuilt eronom-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub` or set ERONOM_GC_STUB_PATH.",
+                    target_triple
+                )
+            })?
+        };
         let obj_bytes = backend.compile_module(&eir_module)?;
         return package_object_with_gc_stub(&obj_bytes, &target_triple, &stub_path, output_path);
     }
@@ -2590,7 +2813,7 @@ print(res);
         let output = loop {
             match Command::new(&actual_bin).output() {
                 Ok(out) => break out,
-                Err(e) if attempts < 15 => {
+                Err(_e) if attempts < 15 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -2637,7 +2860,7 @@ print("Done Cranelift!");
         let output = loop {
             match Command::new(&actual_bin).output() {
                 Ok(out) => break out,
-                Err(e) if attempts < 15 => {
+                Err(_e) if attempts < 15 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -3277,5 +3500,210 @@ e
 anchor_long_string_zero/anchor_long_string_one
 ";
         assert_eq!(stdout, expected, "Unexpected Stage 4 stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_stage5_objects_structs_embed_super_and_builtins() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage5_obj_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage5_obj_bin_{}", std::process::id()));
+
+        let script = r#"
+let user = { name: "Ada", role: "engineer" };
+user.level = 9;
+user["tag"] = "core";
+print(user.name + ":" + user.role + ":" + user.level + ":" + user["tag"]);
+print(user.hasOwnProperty("name"));
+print(user.hasOwnProperty("missing"));
+print(user.keys().sort().join(","));
+print(user.values().length);
+print(user.entries().length);
+
+let fnObj = { inc: (v) => v + 1, greet: (who) => "hi:" + who };
+print(fnObj.inc(41));
+print(fnObj.greet("eronom"));
+
+let items = [{ id: 1, title: "one" }, { id: 2, title: "two" }];
+items.push({ id: 3, title: "three" });
+print(items.length + ":" + items[2].title);
+
+struct Base {
+    x: int,
+    y: int,
+    fn sum() {
+        return this.x + this.y;
+    }
+    fn label() {
+        return "base(" + this.x + "," + this.y + ")";
+    }
+}
+
+struct Holder {
+    origin: Base,
+    name: string,
+}
+
+struct Child embed Base {
+    name: string,
+    fn label() {
+        return this.name + ":" + super.label();
+    }
+}
+
+let b = Base { x: 3, y: 4 };
+print(b.sum());
+print(b.label());
+
+let h = Holder { origin: { x: 5, y: 6 }, name: "comp" };
+print(h.origin.sum() + ":" + h.name);
+
+let c = Child { x: 10, y: 20, name: "kid" };
+print(c.x + ":" + c.y + ":" + c.sum());
+print(c.label());
+
+let anchor = Child { x: 42, y: 58, name: "survivor" };
+let i = 0;
+while (i < 500) {
+    let trash = { idx: i, child: Child { x: i, y: i + 1, name: "tmp_" + i } };
+    trash.child.sum();
+    i = i + 1;
+}
+gc();
+print(anchor.label() + "=" + anchor.sum());
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 5 GC stub build failed: {:?}", res.err());
+
+        let out = Command::new(&out_path)
+            .output()
+            .expect("Failed to execute Stage 5 objects binary");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(
+            out.status.success(),
+            "Stage 5 objects binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+Ada:engineer:9:core
+true
+false
+level,name,role,tag
+4
+4
+42
+hi:eronom
+3:three
+7
+base(3,4)
+11:comp
+10:20:30
+kid:base(10,20)
+survivor:base(42,58)=100
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 5 stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_stage5_http_server_zero_cc_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage5_srv_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage5_srv_bin_{}", std::process::id()));
+        let script = format!(
+            r#"
+import {{ serve, Response }} from "std/http"
+
+serve({{
+    port: {port},
+    fetch: (req) => {{
+        if (req.path == "/health") {{
+            return Response.text("OK", {{ status: 200 }})
+        }}
+        if (req.path == "/echo") {{
+            return Response.text("echo:" + req.method + ":" + req.body, {{ status: 201 }})
+        }}
+        return Response.json({{ status: "running", method: req.method, path: req.path }})
+    }}
+}})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 5 server build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        assert!(actual_bin.exists(), "Server binary must exist on disk");
+
+        let mut child = Command::new(&actual_bin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn native HTTP server");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let health = send_http(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let info = send_http(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let echo = send_http(b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("wait child");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+
+        let srv_stdout = String::from_utf8_lossy(&output.stdout);
+        let srv_stderr = String::from_utf8_lossy(&output.stderr);
+        let health = health.expect("GET /health response");
+        let info = info.expect("GET /status response");
+        let echo = echo.expect("POST /echo response");
+
+        assert!(
+            health.contains("200") && health.contains("OK"),
+            "Unexpected /health: {}\nstdout: {}\nstderr: {}",
+            health, srv_stdout, srv_stderr
+        );
+        assert!(
+            info.contains("200") && info.contains("\"status\":\"running\"") && info.contains("\"path\":\"/status\""),
+            "Unexpected /status: {}\nhealth: {}\necho: {}\nstdout: {}\nstderr: {}",
+            info, health, echo, srv_stdout, srv_stderr
+        );
+        assert!(
+            echo.contains("201") && echo.contains("echo:POST:hello"),
+            "Unexpected POST /echo: {}\nstdout: {}\nstderr: {}",
+            echo, srv_stdout, srv_stderr
+        );
     }
 }

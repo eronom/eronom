@@ -300,6 +300,17 @@ pub fn lower_function_with_symbols(
     child_syms: &[(usize, String)],
     global_funcs: &FnvHashMap<String, String>,
 ) -> EirFunction {
+    let empty_syms = FnvHashMap::default();
+    lower_function_with_all_symbols(func, name_override, child_syms, global_funcs, &empty_syms)
+}
+
+fn lower_function_with_all_symbols(
+    func: &Function,
+    name_override: Option<&str>,
+    child_syms: &[(usize, String)],
+    global_funcs: &FnvHashMap<String, String>,
+    func_symbols: &FnvHashMap<usize, String>,
+) -> EirFunction {
     let name = name_override
         .map(|s| s.to_string())
         .or_else(|| func.name.clone())
@@ -344,22 +355,34 @@ pub fn lower_function_with_symbols(
 
         match inst.op {
             OpCode::LoadConst => {
-                reg_fns.remove(&ra);
                 if let Some(&val) = func.chunk.constants.get(operand) {
-                    if val.is_number() {
-                        let n = val.as_number();
-                        if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-                            emitter.instructions.push(EirInst::ConstI64 { dest: ra, val: n as i64 });
+                    if let Some((fn_key, _)) = extract_function_info(val) {
+                        if let Some(sym) = func_symbols.get(&fn_key) {
+                            reg_fns.insert(ra, sym.clone());
+                            emitter.instructions.push(EirInst::ConstFuncPtr { dest: ra, symbol: sym.clone() });
                         } else {
-                            emitter.instructions.push(EirInst::ConstF64 { dest: ra, val: n });
+                            reg_fns.remove(&ra);
+                            emitter.instructions.push(EirInst::ConstNull { dest: ra });
                         }
-                    } else if val.is_boolean() {
-                        emitter.instructions.push(EirInst::ConstBool { dest: ra, val: val.as_boolean() });
-                    } else if let Some(s) = val.as_str() {
-                        emitter.instructions.push(EirInst::ConstString { dest: ra, val: s.to_string() });
                     } else {
-                        emitter.instructions.push(EirInst::ConstI64 { dest: ra, val: 0 });
+                        reg_fns.remove(&ra);
+                        if val.is_number() {
+                            let n = val.as_number();
+                            if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
+                                emitter.instructions.push(EirInst::ConstI64 { dest: ra, val: n as i64 });
+                            } else {
+                                emitter.instructions.push(EirInst::ConstF64 { dest: ra, val: n });
+                            }
+                        } else if val.is_boolean() {
+                            emitter.instructions.push(EirInst::ConstBool { dest: ra, val: val.as_boolean() });
+                        } else if let Some(s) = val.as_str() {
+                            emitter.instructions.push(EirInst::ConstString { dest: ra, val: s.to_string() });
+                        } else {
+                            emitter.instructions.push(EirInst::ConstNull { dest: ra });
+                        }
                     }
+                } else {
+                    reg_fns.remove(&ra);
                 }
             }
             OpCode::LoadNull => {
@@ -528,8 +551,12 @@ pub fn lower_function_with_symbols(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if let Some(sym) = reg_fns.get(&ra) {
+                if inst.op == OpCode::SetGlobal {
+                    local_globals.remove(&gname);
+                } else if let Some(sym) = reg_fns.get(&ra) {
                     local_globals.insert(gname.clone(), sym.clone());
+                } else {
+                    local_globals.remove(&gname);
                 }
                 let src_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
                 let boxed_src = emitter.ensure_dynamic(ra, src_ty);
@@ -577,17 +604,22 @@ pub fn lower_function_with_symbols(
             }
             OpCode::Closure => {
                 if let Some((_, sym)) = child_syms.iter().find(|(cidx, _)| *cidx == operand) {
-                    let upvalues = if let Some(child_fn) = func.chunk.constants.get(operand).and_then(|v| extract_function(*v)) {
+                    let upvalues: Vec<(bool, usize)> = if let Some(child_fn) = func.chunk.constants.get(operand).and_then(|v| extract_function(*v)) {
                         child_fn.upvalues.iter().map(|uv| (uv.is_local, uv.index as usize)).collect()
                     } else {
                         Vec::new()
                     };
+                    let has_upvals = !upvalues.is_empty();
                     emitter.instructions.push(EirInst::MakeClosure {
                         dest: ra,
                         symbol: sym.clone(),
                         upvalues,
                     });
-                    reg_fns.insert(ra, sym.clone());
+                    if has_upvals {
+                        reg_fns.remove(&ra);
+                    } else {
+                        reg_fns.insert(ra, sym.clone());
+                    }
                 } else {
                     emitter.instructions.push(EirInst::ConstNull { dest: ra });
                     reg_fns.remove(&ra);
@@ -696,6 +728,43 @@ pub fn lower_function_with_symbols(
                     upval_idx: operand,
                 });
             }
+            OpCode::DefineStruct => {
+                let s_name = func
+                    .chunk
+                    .constants
+                    .get(operand)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut field_names = Vec::new();
+                if let Some(&fields_val) = func.chunk.constants.get(ra) {
+                    if fields_val.is_array() {
+                        let ptr = fields_val.as_gc_ptr();
+                        unsafe {
+                            if let crate::vm::gc::GcData::Array(ref items) = (*ptr).data {
+                                for &fv in items {
+                                    if let Some(fname) = fv.as_str() {
+                                        field_names.push(fname.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut methods = Vec::new();
+                if let Some(&methods_val) = func.chunk.constants.get(rb) {
+                    for (m_name, fn_ptr_key, method_fn) in extract_struct_methods(methods_val) {
+                        if let Some(sym) = func_symbols.get(&fn_ptr_key) {
+                            methods.push((m_name, sym.clone(), method_fn.arity));
+                        }
+                    }
+                }
+                emitter.instructions.push(EirInst::DefineStruct {
+                    name: s_name,
+                    fields: field_names,
+                    methods,
+                });
+            }
             OpCode::Jump => {
                 is_branch_or_term = true;
                 let target_bc = idx + 1 + operand;
@@ -768,6 +837,7 @@ pub fn lower_function_with_symbols(
         }
 
         if inst.op != OpCode::Closure
+            && inst.op != OpCode::LoadConst
             && inst.op != OpCode::GetGlobal
             && inst.op != OpCode::Move
             && inst.op != OpCode::DefineGlobal
@@ -855,6 +925,27 @@ fn extract_function(val: crate::vm::Value) -> Option<Function> {
     extract_function_info(val).map(|(_, f)| f)
 }
 
+fn extract_struct_methods(methods_val: crate::vm::Value) -> Vec<(String, usize, Function)> {
+    let mut out = Vec::new();
+    if !methods_val.is_object() {
+        return out;
+    }
+    unsafe {
+        let ptr = methods_val.as_gc_ptr();
+        if ptr.is_null() {
+            return out;
+        }
+        if let crate::vm::gc::GcData::Object(ref map) = (*ptr).data {
+            for (k, &v) in map {
+                if let (Some(m_name), Some((fn_ptr_key, method_fn))) = (k.0.as_str(), extract_function_info(v)) {
+                    out.push((m_name.to_string(), fn_ptr_key, method_fn));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn infer_closure_names(func: &Function) -> FnvHashMap<usize, String> {
     let mut const_to_name: FnvHashMap<usize, String> = FnvHashMap::default();
     let code = &func.chunk.code;
@@ -863,13 +954,17 @@ fn infer_closure_names(func: &Function) -> FnvHashMap<usize, String> {
             let closure_reg = inst.ra;
             let const_idx = inst.operand as usize;
             for next_inst in code.iter().skip(i + 1) {
-                if (next_inst.op == OpCode::DefineGlobal || next_inst.op == OpCode::SetGlobal) && next_inst.ra == closure_reg {
+                if next_inst.op == OpCode::DefineGlobal && next_inst.ra == closure_reg {
                     if let Some(name_str) = func.chunk.constants.get(next_inst.operand as usize).and_then(|v| v.as_str()) {
                         const_to_name.insert(const_idx, name_str.to_string());
                     }
                     break;
                 }
-                if next_inst.ra == closure_reg {
+                let reg_consumed_in_aggregate = matches!(
+                    next_inst.op,
+                    OpCode::MakeObject | OpCode::MakeArray | OpCode::Call | OpCode::SetProperty | OpCode::SetIndex
+                );
+                if next_inst.ra == closure_reg || reg_consumed_in_aggregate {
                     break;
                 }
             }
@@ -890,19 +985,24 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
     let mut func_symbols: FnvHashMap<usize, String> = FnvHashMap::default();
     let mut used_symbols: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
     let mut global_funcs = FnvHashMap::default();
+    let mut tainted_globals: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
     used_symbols.insert("main".to_string());
 
     let mut fn_counter = 0usize;
-    let mut scan_queue = vec![main_func.clone()];
+    let mut scan_queue = vec![(main_func.clone(), true)];
 
-    // Pass 1: Discover all functions and register unique global symbols
-    while let Some(f) = scan_queue.pop() {
+    // Pass 1: Discover all functions (closures, constants, and struct methods) and register unique global symbols
+    while let Some((f, is_root)) = scan_queue.pop() {
         let inferred_names = infer_closure_names(&f);
+        let mut const_to_sym: FnvHashMap<usize, (String, usize)> = FnvHashMap::default();
         for (idx, &val) in f.chunk.constants.iter().enumerate() {
             if let Some((fn_ptr_key, mut child_fn)) = extract_function_info(val) {
-                if !func_symbols.contains_key(&fn_ptr_key) {
-                    if child_fn.name.is_none() {
-                        if let Some(inferred) = inferred_names.get(&idx) {
+                let upval_count = child_fn.upvalues.len();
+                let sym = if let Some(existing) = func_symbols.get(&fn_ptr_key).cloned() {
+                    existing
+                } else {
+                    if let Some(inferred) = inferred_names.get(&idx) {
+                        if child_fn.name.is_none() {
                             child_fn.name = Some(inferred.clone());
                         }
                     }
@@ -919,19 +1019,68 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                     };
                     used_symbols.insert(sym.clone());
                     func_symbols.insert(fn_ptr_key, sym.clone());
-                    if let Some(ref n) = child_fn.name {
-                        if !global_funcs.contains_key(n) {
-                            global_funcs.insert(n.clone(), sym.clone());
+                    global_funcs.insert(sym.clone(), sym.clone());
+                    scan_queue.push((child_fn, false));
+                    sym
+                };
+                const_to_sym.insert(idx, (sym, upval_count));
+            }
+        }
+        if is_root {
+            for (const_idx, gname) in &inferred_names {
+                if let Some((sym, upval_count)) = const_to_sym.get(const_idx) {
+                    if *upval_count == 0 && !global_funcs.contains_key(gname) {
+                        global_funcs.insert(gname.clone(), sym.clone());
+                    }
+                }
+            }
+        }
+        for (i, inst) in f.chunk.code.iter().enumerate() {
+            if inst.op == OpCode::SetGlobal || !is_root && inst.op == OpCode::DefineGlobal {
+                if let Some(gname) = f.chunk.constants.get(inst.operand as usize).and_then(|v| v.as_str()) {
+                    tainted_globals.insert(gname.to_string());
+                }
+            } else if is_root && inst.op == OpCode::DefineGlobal {
+                let is_direct_closure = i > 0
+                    && f.chunk.code[i - 1].op == OpCode::Closure
+                    && f.chunk.code[i - 1].ra == inst.ra;
+                if !is_direct_closure {
+                    if let Some(gname) = f.chunk.constants.get(inst.operand as usize).and_then(|v| v.as_str()) {
+                        tainted_globals.insert(gname.to_string());
+                    }
+                }
+            } else if inst.op == OpCode::DefineStruct {
+                let s_name = f
+                    .chunk
+                    .constants
+                    .get(inst.operand as usize)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("struct");
+                if let Some(&methods_val) = f.chunk.constants.get(inst.rb as usize) {
+                    for (m_name, fn_ptr_key, method_fn) in extract_struct_methods(methods_val) {
+                        if !func_symbols.contains_key(&fn_ptr_key) {
+                            let candidate = format!("er_fn_m_{}_{}", s_name, m_name);
+                            let sym = if !used_symbols.contains(&candidate) {
+                                candidate
+                            } else {
+                                fn_counter += 1;
+                                format!("{}_{}", candidate, fn_counter)
+                            };
+                            used_symbols.insert(sym.clone());
+                            func_symbols.insert(fn_ptr_key, sym.clone());
+                            global_funcs.insert(sym.clone(), sym);
+                            scan_queue.push((method_fn, false));
                         }
                     }
-                    global_funcs.insert(sym.clone(), sym);
-                    scan_queue.push(child_fn);
                 }
             }
         }
     }
+    for bad in &tainted_globals {
+        global_funcs.remove(bad);
+    }
 
-    // Pass 2: Lower each function with global function symbols
+    // Pass 2: Lower each function with global and struct method symbols
     let mut lowered = Vec::new();
     let mut pending = vec![(main_func.clone(), "main".to_string())];
     let mut visited_funcs: fnv::FnvHashSet<usize> = fnv::FnvHashSet::default();
@@ -950,7 +1099,26 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                 }
             }
         }
-        let eir_fn = lower_function_with_symbols(&func, Some(&name), &child_syms, &global_funcs);
+        for inst in &func.chunk.code {
+            if inst.op == OpCode::DefineStruct {
+                if let Some(&methods_val) = func.chunk.constants.get(inst.rb as usize) {
+                    for (_, fn_ptr_key, method_fn) in extract_struct_methods(methods_val) {
+                        if let Some(sym) = func_symbols.get(&fn_ptr_key).cloned() {
+                            if visited_funcs.insert(fn_ptr_key) {
+                                pending.push((method_fn, sym));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let eir_fn = lower_function_with_all_symbols(
+            &func,
+            Some(&name),
+            &child_syms,
+            &global_funcs,
+            &func_symbols,
+        );
         lowered.push(eir_fn);
     }
 

@@ -299,3 +299,4 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn FlushInstructionCache(hProcess: *mut c_void, lpBaseAddress: *const c_void, dwSize: usize) -> i32;
 }
+

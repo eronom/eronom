@@ -219,6 +219,58 @@ pub fn execute_payload(
     Ok(result)
 }
 
+/// Runs the standalone stub executable from `--run-payload <file>` or embedded footer bytes.
+pub fn run_stub_cli(stub_label: &str, extra_resolver: Option<SymbolResolverFn>) -> ! {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--run-payload" {
+        match std::fs::read(&args[2])
+            .map_err(|e| format!("Failed to read AOT payload '{}': {}", args[2], e))
+            .and_then(|bytes| AotNativePayload::decode(&bytes))
+            .and_then(|payload| execute_payload(&payload, extra_resolver))
+        {
+            Ok(code) => std::process::exit(code as i32),
+            Err(err) => {
+                eprintln!("AOT payload execution error: {}", err);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to locate executable: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let exe_bytes = match std::fs::read(&exe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Failed to read executable bytes: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    match AotNativePayload::extract_from_executable_bytes(&exe_bytes) {
+        Ok(Some(payload)) => match execute_payload(&payload, extra_resolver) {
+            Ok(code) => std::process::exit(code as i32),
+            Err(err) => {
+                eprintln!("Runtime execution error: {}", err);
+                std::process::exit(1);
+            }
+        },
+        Ok(None) => {
+            eprintln!("{}: no embedded Eronom AOT payload found.", stub_label);
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("Corrupted Eronom AOT payload: {}", err);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn patch_arm64_bl(code: &mut [u8], offset: usize, curr_vaddr: u64, target_vaddr: u64) {
     if offset + 4 > code.len() {
         return;

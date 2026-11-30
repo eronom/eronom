@@ -129,6 +129,11 @@ pub enum EirInst {
     ArrayGet { dest: usize, arr: usize, index: usize },
     ArraySet { arr: usize, index: usize, val: usize },
     AllocStruct { dest: usize, name: String, fields: usize },
+    DefineStruct {
+        name: String,
+        fields: Vec<String>,
+        methods: Vec<(String, String, usize)>,
+    },
     StructGetField { dest: usize, struct_reg: usize, offset: usize },
     StructSetField { struct_reg: usize, offset: usize, val: usize },
 }

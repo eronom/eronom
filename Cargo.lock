@@ -732,6 +732,7 @@ dependencies = [
  "cranelift-object",
  "eronom",
  "eronom-clap",
+ "eronom-core",
  "object",
  "target-lexicon 0.13.5",
 ]
@@ -739,6 +740,14 @@ dependencies = [
 [[package]]
 name = "eronom-frontend"
 version = "0.9.4"
+
+[[package]]
+name = "eronom-gc-stub"
+version = "0.9.4"
+dependencies = [
+ "eronom-core",
+ "eronom-net",
+]
 
 [[package]]
 name = "eronom-net"
