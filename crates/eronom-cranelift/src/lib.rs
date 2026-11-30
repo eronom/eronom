@@ -14,12 +14,24 @@ use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, L
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use eronom::jit::aot::ir::{EirBinaryOp, EirFunction, EirInst, EirModule, EirType, EirUnaryOp};
+use eronom::jit::aot::ir::{
+    EirBinaryOp, EirExceptionHandler, EirFunction, EirInst, EirModule, EirType, EirUnaryOp,
+};
 use eronom::frontend::parse_and_resolve_imports;
 use eronom::vm::Compiler;
 
 pub mod jit;
 pub mod payload;
+
+fn find_eir_handler<'a>(
+    handlers: &'a [EirExceptionHandler],
+    eir_idx: usize,
+) -> Option<&'a EirExceptionHandler> {
+    handlers
+        .iter()
+        .filter(|h| eir_idx >= h.try_start && eir_idx < h.try_end)
+        .min_by_key(|h| h.try_end - h.try_start)
+}
 
 pub fn map_eir_type_to_clif(ty: EirType) -> types::Type {
     match ty {
@@ -269,6 +281,85 @@ impl CraneliftBackend {
                 &[cell, val],
             )?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_throw_dispatch(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        func: &EirFunction,
+        eir_idx: usize,
+        block_map: &HashMap<usize, Block>,
+        int_vars: &[Variable],
+        promoted_cells: &HashMap<usize, Variable>,
+        shadow_slot: Option<cranelift_codegen::ir::StackSlot>,
+    ) -> anyhow::Result<()> {
+        if let Some(handler) = find_eir_handler(&func.handlers, eir_idx) {
+            let caught = self
+                .call_aot_rt(builder, "er_aot_take_exc", &[], Some(types::I64), &[])?
+                .unwrap();
+            self.write_int_reg(
+                builder,
+                int_vars,
+                promoted_cells,
+                shadow_slot,
+                handler.err_reg,
+                caught,
+                true,
+            )?;
+            let catch_blk = block_map[&handler.catch_ip];
+            builder.ins().jump(catch_blk, &[]);
+        } else {
+            if shadow_slot.is_some() {
+                self.call_aot_rt(builder, "er_aot_pop_roots", &[], None, &[])?;
+            }
+            if func.name == "main" {
+                self.call_aot_rt(builder, "er_aot_report_uncaught", &[], None, &[])?;
+                let err_code = builder.ins().iconst(types::I64, 1);
+                builder.ins().return_(&[err_code]);
+            } else {
+                let null_ret = builder.ins().iconst(types::I64, eronom_core::value::TAG_NULL as i64);
+                builder.ins().return_(&[null_ret]);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_exc_check(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        func: &EirFunction,
+        eir_idx: usize,
+        block_map: &HashMap<usize, Block>,
+        int_vars: &[Variable],
+        promoted_cells: &HashMap<usize, Variable>,
+        shadow_slot: Option<cranelift_codegen::ir::StackSlot>,
+    ) -> anyhow::Result<()> {
+        if !self.uses_gc_stub {
+            return Ok(());
+        }
+        let has_exc = self
+            .call_aot_rt(builder, "er_aot_has_exc", &[], Some(types::I64), &[])?
+            .unwrap();
+        let is_exc = builder.ins().icmp_imm_s(IntCC::NotEqual, has_exc, 0);
+        let exc_blk = builder.create_block();
+        let ok_blk = builder.create_block();
+        builder.ins().brif(is_exc, exc_blk, &[], ok_blk, &[]);
+
+        builder.switch_to_block(exc_blk);
+        self.emit_throw_dispatch(
+            builder,
+            func,
+            eir_idx,
+            block_map,
+            int_vars,
+            promoted_cells,
+            shadow_slot,
+        )?;
+
+        builder.switch_to_block(ok_blk);
         Ok(())
     }
 
@@ -897,8 +988,10 @@ impl CraneliftBackend {
             None
         };
         let mut promoted_cells: HashMap<usize, Variable> = HashMap::new();
-        for &reg in &captured_local_slots {
+        let mut promoted_shadow_slots: HashMap<usize, usize> = HashMap::new();
+        for (idx, &reg) in captured_local_slots.iter().enumerate() {
             promoted_cells.insert(reg, builder.declare_var(types::I64));
+            promoted_shadow_slots.insert(reg, shadow_promoted_base + idx);
         }
 
         // Allocate shadow-stack GC root frame and scratch dynamic call / upvalue buffers
@@ -941,7 +1034,7 @@ impl CraneliftBackend {
             None
         };
 
-        // Identify branch targets to create Cranelift basic blocks
+        // Identify branch and exception-handler catch targets to create Cranelift basic blocks
         let mut block_map: HashMap<usize, Block> = HashMap::new();
         for inst in &func.instructions {
             match inst {
@@ -953,6 +1046,11 @@ impl CraneliftBackend {
                 }
                 _ => {}
             }
+        }
+        for handler in &func.handlers {
+            block_map
+                .entry(handler.catch_ip)
+                .or_insert_with(|| builder.create_block());
         }
 
         let entry_block = builder.create_block();
@@ -1411,6 +1509,15 @@ impl CraneliftBackend {
                                 )?;
                             }
                         }
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
                     }
                 }
                 EirInst::Jump { target } => {
@@ -1927,6 +2034,15 @@ impl CraneliftBackend {
 
                     // merge_block
                     builder.switch_to_block(merge_block);
+                    self.emit_exc_check(
+                        builder,
+                        func,
+                        idx,
+                        &block_map,
+                        &int_vars,
+                        &promoted_cells,
+                        shadow_slot,
+                    )?;
                 }
                 EirInst::MakeArray { dest, start_reg, count } => {
                     if self.uses_gc_stub {
@@ -1995,6 +2111,15 @@ impl CraneliftBackend {
                             )?
                             .unwrap();
                         self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
                     }
                 }
                 EirInst::ArraySet { arr, index, val } => {
@@ -2008,6 +2133,15 @@ impl CraneliftBackend {
                             &[types::I64, types::I64, types::I64],
                             None,
                             &[arr_v, idx_v, val_v],
+                        )?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
                         )?;
                     }
                 }
@@ -2034,6 +2168,15 @@ impl CraneliftBackend {
                             )?
                             .unwrap();
                         self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, obj_val, true)?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
                     } else if let (Some(alloc_fid), Some(set_fid)) = (self.alloc_object_fid, self.object_set_fid) {
                         let alloc_ref = self.module.declare_func_in_func(alloc_fid, builder.func);
                         let set_ref = self.module.declare_func_in_func(set_fid, builder.func);
@@ -2185,6 +2328,15 @@ impl CraneliftBackend {
                             None,
                             &[obj_val, key_ptr, key_len, val_val],
                         )?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
                     } else if let Some(set_fid) = self.object_set_fid {
                         let set_ref = self.module.declare_func_in_func(set_fid, builder.func);
                         let key_ptr = if let Some(&id) = self.string_literals.get(key) {
@@ -2196,8 +2348,169 @@ impl CraneliftBackend {
                         builder.ins().call(set_ref, &[obj_val, key_ptr, val_val]);
                     }
                 }
-                _ => {}
+                EirInst::CloseUpvalue { slot } => {
+                    if self.uses_gc_stub {
+                        if let Some(&cell_var) = promoted_cells.get(slot) {
+                            let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                            let fresh_cell = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_alloc_upvalue",
+                                    &[types::I64],
+                                    Some(types::I64),
+                                    &[null_val],
+                                )?
+                                .unwrap();
+                            builder.def_var(cell_var, fresh_cell);
+                            if let Some(&s_idx) = promoted_shadow_slots.get(slot) {
+                                let fn_tag = builder.ins().iconst(types::I64, TAG_FUNCTION as i64);
+                                let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                                let masked = builder.ins().band(fresh_cell, ptr_mask);
+                                let tagged = builder.ins().bor(masked, fn_tag);
+                                store_shadow_slot(builder, shadow_slot, s_idx, tagged);
+                            }
+                        }
+                    }
+                }
+                EirInst::TypeOf { dest, src } => {
+                    if self.uses_gc_stub {
+                        let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_typeof",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[v],
+                            )?
+                            .unwrap();
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                    }
+                }
+                EirInst::ToIter { dest, src } => {
+                    if self.uses_gc_stub {
+                        let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_to_iter",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[v],
+                            )?
+                            .unwrap();
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
+                    }
+                }
+                EirInst::ArrayLen { dest, src } => {
+                    if self.uses_gc_stub {
+                        let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_array_len_val",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[v],
+                            )?
+                            .unwrap();
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                        self.emit_exc_check(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
+                    }
+                }
+                EirInst::Await { dest, src } => {
+                    let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                    self.write_int_reg(
+                        builder,
+                        &int_vars,
+                        &promoted_cells,
+                        shadow_slot,
+                        *dest,
+                        v,
+                        self.uses_gc_stub,
+                    )?;
+                }
+                EirInst::Throw { val } => {
+                    if self.uses_gc_stub {
+                        let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
+                        self.call_aot_rt(builder, "er_aot_throw", &[types::I64], None, &[v])?;
+                        self.emit_throw_dispatch(
+                            builder,
+                            func,
+                            idx,
+                            &block_map,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                        )?;
+                        terminated = true;
+                    }
+                }
+                EirInst::CallNative { dest, symbol, args, ret_ty } => {
+                    let clif_ret = if *ret_ty == EirType::Void {
+                        None
+                    } else {
+                        Some(map_eir_type_to_clif(*ret_ty))
+                    };
+                    let param_tys = vec![types::I64; args.len()];
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for &arg_reg in args {
+                        arg_vals.push(self.read_int_reg(builder, &int_vars, &promoted_cells, arg_reg)?);
+                    }
+                    if let Some(res) = self.call_aot_rt(builder, symbol, &param_tys, clif_ret, &arg_vals)? {
+                        if *ret_ty == EirType::F64 {
+                            builder.def_var(float_vars[*dest], res);
+                        } else {
+                            self.write_int_reg(
+                                builder,
+                                &int_vars,
+                                &promoted_cells,
+                                shadow_slot,
+                                *dest,
+                                res,
+                                *ret_ty == EirType::Dynamic,
+                            )?;
+                        }
+                    }
+                    self.emit_exc_check(
+                        builder,
+                        func,
+                        idx,
+                        &block_map,
+                        &int_vars,
+                        &promoted_cells,
+                        shadow_slot,
+                    )?;
+                }
+                other => {
+                    anyhow::bail!("Unsupported E-IR instruction in Cranelift backend: {:?}", other);
+                }
             }
+        }
+
+        if let Some(&end_blk) = block_map.get(&func.instructions.len()) {
+            if !terminated {
+                builder.ins().jump(end_blk, &[]);
+            }
+            builder.switch_to_block(end_blk);
+            terminated = false;
         }
 
         if !terminated {
@@ -2526,6 +2839,9 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
     let mut global_has_non_str: HashMap<&str, bool> = HashMap::new();
 
     for func in &eir.functions {
+        if !func.handlers.is_empty() {
+            return true;
+        }
         let mut str_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut null_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
@@ -2541,6 +2857,12 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                 | EirInst::SetProperty { .. }
                 | EirInst::GetUpvalue { .. }
                 | EirInst::SetUpvalue { .. }
+                | EirInst::CloseUpvalue { .. }
+                | EirInst::TypeOf { .. }
+                | EirInst::ToIter { .. }
+                | EirInst::ArrayLen { .. }
+                | EirInst::Await { .. }
+                | EirInst::Throw { .. }
                 | EirInst::DefineStruct { .. }
                 | EirInst::AllocStruct { .. }
                 | EirInst::StructGetField { .. }
@@ -4152,5 +4474,243 @@ serve({{
         let r2 = r2.expect("second response");
         assert!(r1.contains("\"hits\":1") && r1.contains("\"path\":\"/a\""), "r1={}", r1);
         assert!(r2.contains("\"hits\":2") && r2.contains("\"path\":\"/b\""), "r2={}", r2);
+    }
+
+    #[test]
+    fn test_gc_stub_stage7_callbacks_string_methods_and_opcodes() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage7_ops_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage7_ops_bin_{}", std::process::id()));
+
+        let script = r#"
+let nums = [1, 2, 3, 4, 5];
+print(nums.map((x) => { gc(); return x * 2; }).join(","));
+print(nums.filter((x) => x % 2 == 0).join(","));
+print(nums.reduce((acc, x) => acc + x, 0));
+print(nums.reduce((acc, x) => acc * x));
+print(nums.find((x) => x > 3));
+print(nums.findIndex((x) => x == 4));
+print(nums.some((x) => x > 4));
+print(nums.every((x) => x > 0));
+print(nums.flatMap((x) => [x, x * 10]).slice(0, 6).join(","));
+
+let touched = 0;
+nums.forEach((v, i) => { touched = touched + v + i; });
+print("forEach:" + touched);
+
+let chained = "  apple, banana , cherry , date  "
+    .trim()
+    .split(",")
+    .map((x) => x.trim().toUpperCase())
+    .filter((x) => x.length > 4)
+    .join(" | ");
+print(chained);
+
+let small = "hello";
+print(small.toUpperCase() + ":" + small.startsWith("hel") + ":" + small.endsWith("llo"));
+print(small.includes("ell") + ":" + small.indexOf("l") + ":" + small.lastIndexOf("l"));
+print(small.replace("l", "r") + ":" + small.replaceAll("l", "r"));
+print("Eronom".slice(-3) + ":" + "Eronom".substring(4, 1));
+print("ha".repeat(3) + ":" + "42".padStart(5, "0") + ":" + "42".padEnd(4, "!"));
+print("A".charAt(0) + ":" + "A".charCodeAt(0) + ":" + "a".concat("b", "c"));
+
+print(typeof 42 + ":" + typeof 3.14 + ":" + typeof "hi" + ":" + typeof true + ":" + typeof null + ":" + typeof nums + ":" + typeof { a: 1 } + ":" + typeof (() => 1));
+print(~12);
+
+let iterSum = 0;
+for n in [10, 20, 30, 40] {
+    if (n == 20) { continue; }
+    if (n == 40) { break; }
+    iterSum = iterSum + n;
+}
+let person = { a: 1, b: 2 };
+let keyCount = 0;
+for k in person {
+    keyCount = keyCount + person[k];
+}
+let charsJoined = "";
+for ch in "ab" {
+    charsJoined = charsJoined + ch + "-";
+}
+print(iterSum + ":" + keyCount + ":" + charsJoined);
+
+fn getSync(v) { return v + 5; }
+let aw1 = await 42;
+let aw2 = await getSync(10);
+print("await:" + aw1 + ":" + aw2);
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 7 ops binary build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute Stage 7 ops binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Stage 7 ops binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+2,4,6,8,10
+2,4
+15
+120
+4
+3
+true
+true
+1,10,2,20,3,30
+forEach:25
+APPLE | BANANA | CHERRY
+HELLO:true:true
+true:2:3
+herlo:herro
+nom:ron
+hahaha:00042:42!!
+A:65:abc
+number:number:string:boolean:null:array:object:function
+-13
+40:3:a-b-
+await:42:15
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 7 ops stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_stage7_exceptions_and_unwinding() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage7_exc_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage7_exc_bin_{}", std::process::id()));
+
+        let script = r#"
+let caught_msg = "";
+try {
+    throw "An intentional error!";
+} catch (err) {
+    caught_msg = err;
+}
+print("Catch1:" + caught_msg);
+
+let finally_ran = false;
+let result = "";
+try {
+    throw "Fatal";
+} catch (e) {
+    result = "Handled:" + e;
+} finally {
+    finally_ran = true;
+}
+print("Catch2:" + result + ":" + finally_ran);
+
+let clean_finally = false;
+try {
+    let x = 10 + 20;
+} catch (e) {
+    print("UNEXPECTED");
+} finally {
+    clean_finally = true;
+}
+print("CleanFinally:" + clean_finally);
+
+fn dangerous(level) {
+    if (level > 0) {
+        throw "Depth:" + level;
+    }
+    return 42;
+}
+fn wrapper(level) {
+    return dangerous(level);
+}
+let unwound = "";
+try {
+    wrapper(3);
+} catch (err) {
+    unwound = err;
+}
+print("Unwound:" + unwound);
+
+let obj_code = 0;
+try {
+    throw { code: 404, msg: "Not Found" };
+} catch (err) {
+    obj_code = err.code;
+}
+print("ObjErr:" + obj_code);
+
+let outer_caught = "";
+let inner_finally = false;
+try {
+    try {
+        throw "Inner";
+    } finally {
+        inner_finally = true;
+    }
+} catch (e) {
+    outer_caught = e;
+}
+print("NestedFinally:" + inner_finally + ":" + outer_caught);
+
+let cb_caught = "";
+try {
+    [1, 2, 3].map((v) => {
+        if (v == 2) { throw "cb-boom"; }
+        return v;
+    });
+} catch (e) {
+    cb_caught = e;
+}
+print("CallbackErr:" + cb_caught);
+
+let oob_caught = false;
+try {
+    let a = [1, 2];
+    a[10] = 99;
+} catch (e) {
+    oob_caught = true;
+}
+print("RuntimeErr:" + oob_caught);
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 7 exceptions binary build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute Stage 7 exceptions binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Stage 7 exceptions binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+Catch1:An intentional error!
+Catch2:Handled:Fatal:true
+CleanFinally:true
+Unwound:Depth:3
+ObjErr:404
+NestedFinally:true:Inner
+CallbackErr:cb-boom
+RuntimeErr:true
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 7 exc stdout:\n{}", stdout);
     }
 }

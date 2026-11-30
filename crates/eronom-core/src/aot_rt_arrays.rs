@@ -1,6 +1,9 @@
 //! C-ABI array and collection builtin helpers for standalone AOT executables.
 
-use crate::aot_rt::{alloc_aot_string, bytes_to_str, er_aot_pop_roots, er_aot_push_roots, er_aot_throw};
+use crate::aot_rt::{
+    alloc_aot_string, bytes_to_str, er_aot_has_exc, er_aot_is_truthy, er_aot_pop_roots,
+    er_aot_push_roots, er_aot_throw,
+};
 use crate::aot_rt_objects::{
     aot_call_object_or_closure, aot_get_object_prop, aot_set_object_prop, execute_object_builtin,
 };
@@ -9,6 +12,31 @@ use crate::gc::{
     gc_write_barrier, get_pooled_vec,
 };
 use crate::value::Value;
+
+struct AotRootGuard;
+
+impl Drop for AotRootGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        er_aot_pop_roots();
+    }
+}
+
+#[inline]
+fn with_aot_roots<R>(roots: &[u64], f: impl FnOnce() -> R) -> R {
+    er_aot_push_roots(roots.as_ptr(), roots.len());
+    let _guard = AotRootGuard;
+    f()
+}
+
+#[inline]
+fn with_value_roots<R>(roots: &[Value], f: impl FnOnce() -> R) -> R {
+    const _: () = assert!(std::mem::size_of::<Value>() == std::mem::size_of::<u64>());
+    const _: () = assert!(std::mem::align_of::<Value>() == std::mem::align_of::<u64>());
+    er_aot_push_roots(roots.as_ptr() as *const u64, roots.len());
+    let _guard = AotRootGuard;
+    f()
+}
 
 /// Allocates a GC-managed array populated from `count` raw NaN-boxed `Value`s.
 #[unsafe(no_mangle)]
@@ -84,6 +112,68 @@ pub extern "C" fn er_aot_array_len(val: u64) -> i64 {
         }
     }
     0
+}
+
+/// Returns the array length as a NaN-boxed `Value::number` (throws if non-array).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_array_len_val(val: u64) -> u64 {
+    let v = Value(val);
+    if v.is_array() {
+        let ptr = v.as_gc_ptr();
+        unsafe {
+            if let GcData::Array(ref items) = (*ptr).data {
+                return Value::number(items.len() as f64).0;
+            }
+        }
+    }
+    er_aot_throw(alloc_aot_string("Expected array for length").0);
+    Value::null().0
+}
+
+/// Converts an array, object/struct, or UTF-8 string into an iterable array `Value` for `for..in`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_to_iter(val: u64) -> u64 {
+    let v = Value(val);
+    if v.is_array() {
+        return val;
+    }
+    if v.is_object() {
+        let obj_ptr = v.as_gc_ptr();
+        if obj_ptr.is_null() {
+            return Value::array(gc_alloc_array(&[])).0;
+        }
+        let mut keys = get_pooled_vec(8);
+        keys.clear();
+        unsafe {
+            match &(*obj_ptr).data {
+                GcData::Object(map) => {
+                    for k in map.keys() {
+                        keys.push(k.0);
+                    }
+                }
+                GcData::Struct(s) => {
+                    for k in s.descriptor.field_indices.keys() {
+                        keys.push(k.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Value::array(gc_allocate(GcData::Array(keys))).0;
+    }
+    if v.is_string() {
+        let s = v.as_str().unwrap_or("");
+        let mut chars = get_pooled_vec(s.chars().count());
+        chars.clear();
+        let mut buf = [0u8; 4];
+        for ch in s.chars() {
+            let ch_s = ch.encode_utf8(&mut buf);
+            chars.push(alloc_aot_string(ch_s));
+        }
+        return Value::array(gc_allocate(GcData::Array(chars))).0;
+    }
+    er_aot_throw(alloc_aot_string("Cannot iterate over non-iterable value").0);
+    Value::null().0
 }
 
 #[inline]
@@ -180,6 +270,14 @@ pub(crate) fn array_method_from_name(name: &str) -> Option<BuiltinMethodId> {
         "pop" => Some(ArrayPop),
         "shift" => Some(ArrayShift),
         "unshift" => Some(ArrayUnshift),
+        "map" => Some(ArrayMap),
+        "filter" => Some(ArrayFilter),
+        "reduce" => Some(ArrayReduce),
+        "forEach" => Some(ArrayForEach),
+        "find" => Some(ArrayFind),
+        "findIndex" => Some(ArrayFindIndex),
+        "some" => Some(ArraySome),
+        "every" => Some(ArrayEvery),
         "includes" => Some(ArrayIncludes),
         "indexOf" => Some(ArrayIndexOf),
         "lastIndexOf" => Some(ArrayLastIndexOf),
@@ -189,12 +287,69 @@ pub(crate) fn array_method_from_name(name: &str) -> Option<BuiltinMethodId> {
         "reverse" => Some(ArrayReverse),
         "sort" => Some(ArraySort),
         "flat" => Some(ArrayFlat),
+        "flatMap" => Some(ArrayFlatMap),
         "fill" => Some(ArrayFill),
         _ => None,
     }
 }
 
-/// Looks up a property or builtin method on arrays and strings.
+pub(crate) fn string_method_from_name(name: &str) -> Option<BuiltinMethodId> {
+    use BuiltinMethodId::*;
+    match name {
+        "toUpperCase" => Some(StringToUpperCase),
+        "toLowerCase" => Some(StringToLowerCase),
+        "trim" => Some(StringTrim),
+        "trimStart" | "trimLeft" => Some(StringTrimStart),
+        "trimEnd" | "trimRight" => Some(StringTrimEnd),
+        "split" => Some(StringSplit),
+        "slice" => Some(StringSlice),
+        "substring" => Some(StringSubstring),
+        "indexOf" => Some(StringIndexOf),
+        "lastIndexOf" => Some(StringLastIndexOf),
+        "includes" => Some(StringIncludes),
+        "startsWith" => Some(StringStartsWith),
+        "endsWith" => Some(StringEndsWith),
+        "replace" => Some(StringReplace),
+        "replaceAll" => Some(StringReplaceAll),
+        "charAt" => Some(StringCharAt),
+        "charCodeAt" => Some(StringCharCodeAt),
+        "repeat" => Some(StringRepeat),
+        "padStart" => Some(StringPadStart),
+        "padEnd" => Some(StringPadEnd),
+        "concat" => Some(StringConcat),
+        _ => None,
+    }
+}
+
+fn is_string_builtin(method: BuiltinMethodId) -> bool {
+    use BuiltinMethodId::*;
+    matches!(
+        method,
+        StringToUpperCase
+            | StringToLowerCase
+            | StringTrim
+            | StringTrimStart
+            | StringTrimEnd
+            | StringSplit
+            | StringSlice
+            | StringSubstring
+            | StringIndexOf
+            | StringLastIndexOf
+            | StringIncludes
+            | StringStartsWith
+            | StringEndsWith
+            | StringReplace
+            | StringReplaceAll
+            | StringCharAt
+            | StringCharCodeAt
+            | StringRepeat
+            | StringPadStart
+            | StringPadEnd
+            | StringConcat
+    )
+}
+
+/// Looks up a property or builtin method on arrays, strings, objects, and structs.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_get_prop(obj: u64, key_ptr: *const u8, key_len: usize) -> u64 {
     let vo = Value(obj);
@@ -224,6 +379,8 @@ pub extern "C" fn er_aot_get_prop(obj: u64, key_ptr: *const u8, key_len: usize) 
         if key == "length" || key == "len" {
             let s = vo.as_str().unwrap_or("");
             return Value::number(s.chars().count() as f64).0;
+        } else if let Some(m) = string_method_from_name(key) {
+            return Value::function(gc_alloc_builtin_method(vo, m)).0;
         }
         return Value::null().0;
     }
@@ -493,6 +650,319 @@ fn execute_array_builtin(receiver: Value, method: BuiltinMethodId, args: &[Value
             }
             receiver
         }
+        ArrayMap | ArrayFilter | ArrayReduce | ArrayForEach | ArrayFind | ArrayFindIndex
+        | ArraySome | ArrayEvery | ArrayFlatMap => {
+            let cb = args.first().copied().unwrap_or_else(Value::null);
+            if !cb.is_function() && !cb.is_native_function() {
+                er_aot_throw(alloc_aot_string("Array callback must be a function").0);
+                return Value::null();
+            }
+            let items: Vec<Value> = unsafe {
+                if let GcData::Array(ref arr) = (*ptr).data {
+                    arr.clone()
+                } else {
+                    Vec::new()
+                }
+            };
+            with_value_roots(&items, || match method {
+                ArrayMap => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, &item) in items.iter().enumerate() {
+                        let cb_args = [item.0, Value::number(i as f64).0, receiver.0];
+                        let mapped = with_value_roots(&out, || {
+                            Value(er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len()))
+                        });
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                        out.push(mapped);
+                    }
+                    Value::array(gc_alloc_array(&out))
+                }
+                ArrayFilter => {
+                    let mut out = Vec::new();
+                    for (i, &item) in items.iter().enumerate() {
+                        let cb_args = [item.0, Value::number(i as f64).0, receiver.0];
+                        let keep = with_value_roots(&out, || {
+                            er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len())
+                        });
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                        if er_aot_is_truthy(keep) != 0 {
+                            out.push(item);
+                        }
+                    }
+                    Value::array(gc_alloc_array(&out))
+                }
+                ArrayReduce => {
+                    if items.is_empty() && args.len() < 2 {
+                        er_aot_throw(
+                            alloc_aot_string("Reduce of empty array with no initial value").0,
+                        );
+                        return Value::null();
+                    }
+                    let mut acc = if args.len() >= 2 { args[1] } else { items[0] };
+                    let start = if args.len() >= 2 { 0 } else { 1 };
+                    for (i, &item) in items.iter().enumerate().skip(start) {
+                        let cb_args = [acc.0, item.0, Value::number(i as f64).0, receiver.0];
+                        acc = with_aot_roots(&[acc.0], || {
+                            Value(er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len()))
+                        });
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                    }
+                    acc
+                }
+                ArrayForEach => {
+                    for (i, &item) in items.iter().enumerate() {
+                        let cb_args = [item.0, Value::number(i as f64).0, receiver.0];
+                        er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len());
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                    }
+                    Value::null()
+                }
+                ArrayFind | ArrayFindIndex | ArraySome | ArrayEvery => {
+                    for (i, &item) in items.iter().enumerate() {
+                        let cb_args = [item.0, Value::number(i as f64).0, receiver.0];
+                        let res = er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len());
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                        let matched = er_aot_is_truthy(res) != 0;
+                        match method {
+                            ArrayFind if matched => return item,
+                            ArrayFindIndex if matched => return Value::number(i as f64),
+                            ArraySome if matched => return Value::boolean(true),
+                            ArrayEvery if !matched => return Value::boolean(false),
+                            _ => {}
+                        }
+                    }
+                    match method {
+                        ArrayFind => Value::null(),
+                        ArrayFindIndex => Value::number(-1.0),
+                        ArraySome => Value::boolean(false),
+                        ArrayEvery => Value::boolean(true),
+                        _ => Value::null(),
+                    }
+                }
+                ArrayFlatMap => {
+                    let mut mapped = Vec::with_capacity(items.len());
+                    for (i, &item) in items.iter().enumerate() {
+                        let cb_args = [item.0, Value::number(i as f64).0, receiver.0];
+                        let res = with_value_roots(&mapped, || {
+                            Value(er_aot_call_value(cb.0, cb_args.as_ptr(), cb_args.len()))
+                        });
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                        mapped.push(res);
+                    }
+                    let mut out = get_pooled_vec(mapped.len());
+                    out.clear();
+                    for val in mapped {
+                        if val.is_array() {
+                            unsafe {
+                                if let GcData::Array(ref sub) = (*val.as_gc_ptr()).data {
+                                    out.extend_from_slice(sub);
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(val);
+                    }
+                    Value::array(gc_allocate(GcData::Array(out)))
+                }
+                _ => Value::null(),
+            })
+        }
+        _ => Value::null(),
+    }
+}
+
+#[inline]
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn build_pad_prefix(pad_str: &str, needed_chars: usize) -> String {
+    let mut pad = String::new();
+    while pad.chars().count() < needed_chars {
+        pad.push_str(pad_str);
+    }
+    pad.chars().take(needed_chars).collect()
+}
+
+fn execute_string_builtin(receiver: Value, method: BuiltinMethodId, args: &[Value]) -> Value {
+    use BuiltinMethodId::*;
+    let s = receiver.as_str().unwrap_or("");
+    let arg_str = |idx: usize| args.get(idx).and_then(|v| v.as_str()).unwrap_or("");
+    let arg_usize = |idx: usize, default: usize| -> usize {
+        args.get(idx)
+            .map(|v| {
+                if v.is_number() {
+                    (v.as_number() as isize).max(0) as usize
+                } else {
+                    default
+                }
+            })
+            .unwrap_or(default)
+    };
+
+    match method {
+        StringToUpperCase => alloc_aot_string(&s.to_uppercase()),
+        StringToLowerCase => alloc_aot_string(&s.to_lowercase()),
+        StringTrim => alloc_aot_string(s.trim()),
+        StringTrimStart => alloc_aot_string(s.trim_start()),
+        StringTrimEnd => alloc_aot_string(s.trim_end()),
+        StringSplit => {
+            if args.is_empty() {
+                return Value::array(gc_alloc_array(&[receiver]));
+            }
+            let sep = arg_str(0);
+            let limit = args.get(1).and_then(|v| {
+                if v.is_number() {
+                    Some((v.as_number() as isize).max(0) as usize)
+                } else {
+                    None
+                }
+            });
+            let mut parts = Vec::new();
+            if sep.is_empty() {
+                let mut buf = [0u8; 4];
+                for ch in s.chars() {
+                    if limit.is_some_and(|l| parts.len() >= l) {
+                        break;
+                    }
+                    let ch_s = ch.encode_utf8(&mut buf);
+                    parts.push(alloc_aot_string(ch_s));
+                }
+            } else {
+                for part in s.split(sep) {
+                    if limit.is_some_and(|l| parts.len() >= l) {
+                        break;
+                    }
+                    parts.push(alloc_aot_string(part));
+                }
+            }
+            Value::array(gc_alloc_array(&parts))
+        }
+        StringSlice => {
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as isize;
+            let start = slice_bound(args.first().copied(), len, 0);
+            let end = slice_bound(args.get(1).copied(), len, len);
+            if start >= end {
+                alloc_aot_string("")
+            } else {
+                let sub: String = chars[start..end].iter().collect();
+                alloc_aot_string(&sub)
+            }
+        }
+        StringSubstring => {
+            let chars: Vec<char> = s.chars().collect();
+            let mut start = arg_usize(0, 0).min(chars.len());
+            let mut end = arg_usize(1, chars.len()).min(chars.len());
+            if start > end {
+                std::mem::swap(&mut start, &mut end);
+            }
+            let sub: String = chars[start..end].iter().collect();
+            alloc_aot_string(&sub)
+        }
+        StringIndexOf => {
+            let search = arg_str(0);
+            let from_idx = clamp_char_boundary(s, arg_usize(1, 0));
+            let pos = s[from_idx..]
+                .find(search)
+                .map(|p| (from_idx + p) as f64)
+                .unwrap_or(-1.0);
+            Value::number(pos)
+        }
+        StringLastIndexOf => {
+            let search = arg_str(0);
+            let from_idx = args
+                .get(1)
+                .map(|v| if v.is_number() { (v.as_number() as isize).max(0) as usize } else { s.len() })
+                .unwrap_or(s.len());
+            let slice = if from_idx < s.len() {
+                let mut end = from_idx + 1;
+                while end < s.len() && !s.is_char_boundary(end) {
+                    end += 1;
+                }
+                &s[..end]
+            } else {
+                s
+            };
+            let pos = slice.rfind(search).map(|p| p as f64).unwrap_or(-1.0);
+            Value::number(pos)
+        }
+        StringIncludes => {
+            let from_idx = clamp_char_boundary(s, arg_usize(1, 0));
+            Value::boolean(s[from_idx..].contains(arg_str(0)))
+        }
+        StringStartsWith => {
+            let from_idx = clamp_char_boundary(s, arg_usize(1, 0));
+            Value::boolean(s[from_idx..].starts_with(arg_str(0)))
+        }
+        StringEndsWith => {
+            let end_idx = clamp_char_boundary(s, arg_usize(1, s.len()));
+            Value::boolean(s[..end_idx].ends_with(arg_str(0)))
+        }
+        StringReplace => alloc_aot_string(&s.replacen(arg_str(0), arg_str(1), 1)),
+        StringReplaceAll => alloc_aot_string(&s.replace(arg_str(0), arg_str(1))),
+        StringCharAt => {
+            let idx = arg_usize(0, 0);
+            let mut buf = [0u8; 4];
+            if let Some(ch) = s.chars().nth(idx) {
+                alloc_aot_string(ch.encode_utf8(&mut buf))
+            } else {
+                alloc_aot_string("")
+            }
+        }
+        StringCharCodeAt => {
+            let idx = arg_usize(0, 0);
+            match s.chars().nth(idx) {
+                Some(ch) => Value::number(ch as u32 as f64),
+                None => Value::null(),
+            }
+        }
+        StringRepeat => {
+            let count = arg_usize(0, 0);
+            alloc_aot_string(&s.repeat(count))
+        }
+        StringPadStart | StringPadEnd => {
+            let target_len = arg_usize(0, 0);
+            let pad_str = args.get(1).and_then(|v| v.as_str()).unwrap_or(" ");
+            let curr_len = s.chars().count();
+            if curr_len >= target_len || pad_str.is_empty() {
+                return receiver;
+            }
+            let pad = build_pad_prefix(pad_str, target_len - curr_len);
+            let res = if matches!(method, StringPadStart) {
+                format!("{}{}", pad, s)
+            } else {
+                format!("{}{}", s, pad)
+            };
+            alloc_aot_string(&res)
+        }
+        StringConcat => {
+            let mut out = String::from(s);
+            for arg in args {
+                if let Some(part) = arg.as_str() {
+                    out.push_str(part);
+                } else {
+                    out.push_str(&arg.to_string());
+                }
+            }
+            alloc_aot_string(&out)
+        }
         _ => Value::null(),
     }
 }
@@ -512,14 +982,6 @@ impl IntoValue for u64 {
 /// `GcData::NativeClosure`, `GcData::BoundMethod`, `GcData::StructConstructor`).
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count: usize) -> u64 {
-    struct AotCallRootGuard;
-    impl Drop for AotCallRootGuard {
-        #[inline(always)]
-        fn drop(&mut self) {
-            er_aot_pop_roots();
-        }
-    }
-
     let vc = Value(callee);
     let raw_args: &[u64] = if !args_ptr.is_null() && arg_count > 0 {
         unsafe { std::slice::from_raw_parts(args_ptr, arg_count) }
@@ -538,48 +1000,50 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
         heap_roots.extend_from_slice(raw_args);
         &heap_roots
     };
-    er_aot_push_roots(root_slice.as_ptr(), root_slice.len());
-    let _guard = AotCallRootGuard;
+    with_aot_roots(root_slice, || {
+        let mut args = Vec::with_capacity(raw_args.len());
+        for &raw in raw_args {
+            args.push(Value(raw));
+        }
 
-    let mut args = Vec::with_capacity(raw_args.len());
-    for &raw in raw_args {
-        args.push(Value(raw));
-    }
+        if vc.is_array_method_push() {
+            let ptr = vc.as_gc_ptr();
+            let arr_val = Value::array(ptr);
+            return execute_array_builtin(arr_val, BuiltinMethodId::ArrayPush, &args).0;
+        }
 
-    if vc.is_array_method_push() {
-        let ptr = vc.as_gc_ptr();
-        let arr_val = Value::array(ptr);
-        return execute_array_builtin(arr_val, BuiltinMethodId::ArrayPush, &args).0;
-    }
+        if vc.is_array_method_pop() {
+            let ptr = vc.as_gc_ptr();
+            return er_aot_array_pop(Value::array(ptr).0);
+        }
 
-    if vc.is_array_method_pop() {
-        let ptr = vc.as_gc_ptr();
-        return er_aot_array_pop(Value::array(ptr).0);
-    }
+        if let Some(res) = aot_call_object_or_closure(vc, raw_args, &args) {
+            return res;
+        }
 
-    if let Some(res) = aot_call_object_or_closure(vc, raw_args, &args) {
-        return res;
-    }
-
-    if vc.is_function() {
-        let ptr = vc.as_gc_ptr();
-        if !ptr.is_null() {
-            unsafe {
-                if let GcData::BuiltinMethod(ref bm) = (*ptr).data {
-                    if matches!(
-                        bm.method,
-                        BuiltinMethodId::ObjectKeys
-                            | BuiltinMethodId::ObjectValues
-                            | BuiltinMethodId::ObjectEntries
-                            | BuiltinMethodId::ObjectHasOwnProperty
-                    ) {
-                        return execute_object_builtin(bm.receiver, bm.method, &args).0;
+        if vc.is_function() {
+            let ptr = vc.as_gc_ptr();
+            if !ptr.is_null() {
+                unsafe {
+                    if let GcData::BuiltinMethod(ref bm) = (*ptr).data {
+                        if is_string_builtin(bm.method) {
+                            return execute_string_builtin(bm.receiver, bm.method, &args).0;
+                        }
+                        if matches!(
+                            bm.method,
+                            BuiltinMethodId::ObjectKeys
+                                | BuiltinMethodId::ObjectValues
+                                | BuiltinMethodId::ObjectEntries
+                                | BuiltinMethodId::ObjectHasOwnProperty
+                        ) {
+                            return execute_object_builtin(bm.receiver, bm.method, &args).0;
+                        }
+                        return execute_array_builtin(bm.receiver, bm.method, &args).0;
                     }
-                    return execute_array_builtin(bm.receiver, bm.method, &args).0;
                 }
             }
         }
-    }
 
-    Value::null().0
+        Value::null().0
+    })
 }

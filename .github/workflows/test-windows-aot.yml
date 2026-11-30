@@ -34,14 +34,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential gcc g++ clang libssl-dev
 
-      - name: Build eronom and eronom-cranelift
+      - name: Build eronom, eronom-cranelift, and GC stubs
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
+          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests
         run: |
-          cargo test -p eronom-cranelift
+          cargo test -p eronom-core
+          cargo test -p eronom-cranelift --lib
           cargo test --lib jit::aot
 
       - name: Cross-compile test script to Windows x86_64
@@ -120,18 +123,24 @@ jobs:
             throw "Unexpected stdout:`n$out`nExpected:`n$expected"
           }
 
-      - name: Build eronom and eronom-cranelift on Windows
+      - name: Build eronom, eronom-cranelift, and GC stubs on Windows
         shell: pwsh
         run: |
           cargo build --bin eronom
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build -p eronom-cranelift
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p eronom-gc-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Cranelift and AOT unit tests on Windows
         shell: pwsh
         run: |
-          cargo test -p eronom-cranelift
+          cargo test -p eronom-core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p eronom-cranelift --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --lib jit::aot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -155,22 +164,29 @@ jobs:
             throw "Unexpected stdout:`n$out`nExpected:`n$expected"
           }
 
-      - name: Verify standalone fallback for objects and arrays on Windows
+      - name: Verify GC-stub AOT objects, closures, builtins, and exceptions on Windows
         shell: pwsh
         run: |
           @(
             'let obj = { x: 10 }',
             'let arr = [20, 30]',
             'print(obj.x)',
-            'print(arr[1])'
-          ) | Set-Content -Path ci-windows-out\win_obj_test.er -Encoding UTF8
+            'print(arr.map((n) => n + 1).join(","))',
+            'let n = 0',
+            'let inc = fn() { n = n + 1; return n; }',
+            'print(inc() + ":" + inc())',
+            'print("  hi  ".trim().toUpperCase())',
+            'print(typeof obj)',
+            'try { throw "win-err" } catch (e) { print(e) }'
+          ) | Set-Content -Path ci-windows-out\win_gc_test.er -Encoding UTF8
 
-          .\target\debug\eronom.exe build ci-windows-out\win_obj_test.er --aot -o ci-windows-out\win_obj_bin.exe
-          if ($LASTEXITCODE -ne 0) { throw "Fallback build failed with exit code $LASTEXITCODE" }
-          $out = (& .\ci-windows-out\win_obj_bin.exe | Out-String).Trim() -replace "`r`n", "`n"
+          .\target\debug\eronom.exe build ci-windows-out\win_gc_test.er --aot -o ci-windows-out\win_gc_bin.exe
+          if ($LASTEXITCODE -ne 0) { throw "GC-stub build failed with exit code $LASTEXITCODE" }
+          $out = (& .\ci-windows-out\win_gc_bin.exe | Out-String).Trim() -replace "`r`n", "`n"
           if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
-          Write-Host "=== fallback binary stdout ==="
+          Write-Host "=== GC-stub binary stdout ==="
           Write-Host $out
-          if ($out -ne "10`n30") {
-            throw "Unexpected fallback stdout: $out"
+          $expected = "10`n21,31`n1:2`nHI`nobject`nwin-err"
+          if ($out -ne $expected) {
+            throw "Unexpected GC-stub stdout: $out"
           }

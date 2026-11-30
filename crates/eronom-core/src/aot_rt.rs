@@ -485,9 +485,45 @@ pub extern "C" fn er_aot_take_exc() -> u64 {
     })
 }
 
+/// Prints a pending uncaught AOT exception to stderr and clears exception state.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_report_uncaught() {
+    let raw = er_aot_take_exc();
+    eprintln!("Uncaught exception: {}", Value(raw));
+}
+
+/// Returns the Eronom type name string `Value` (`"number"`, `"string"`, `"boolean"`, `"null"`, `"array"`, `"object"`, `"function"`).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_typeof(val: u64) -> u64 {
+    let v = Value(val);
+    let type_str = if v.is_number() {
+        "number"
+    } else if v.is_string() {
+        "string"
+    } else if v.is_boolean() {
+        "boolean"
+    } else if v.is_null() {
+        "null"
+    } else if v.is_array() {
+        "array"
+    } else if v.is_object() {
+        "object"
+    } else if v.is_function()
+        || v.is_native_function()
+        || v.is_array_method_push()
+        || v.is_array_method_pop()
+    {
+        "function"
+    } else {
+        "object"
+    };
+    alloc_aot_string(type_str).0
+}
+
 pub use crate::aot_rt_arrays::{
-    er_aot_array_alloc, er_aot_array_get, er_aot_array_len, er_aot_array_pop, er_aot_array_push,
-    er_aot_array_set, er_aot_call_value, er_aot_get_prop, er_aot_make_array, er_aot_set_prop,
+    er_aot_array_alloc, er_aot_array_get, er_aot_array_len, er_aot_array_len_val,
+    er_aot_array_pop, er_aot_array_push, er_aot_array_set, er_aot_call_value, er_aot_get_prop,
+    er_aot_make_array, er_aot_set_prop, er_aot_to_iter,
 };
 pub use crate::aot_rt_objects::{
     er_aot_alloc_upvalue, er_aot_closure_get_upvalue, er_aot_get_upvalue_cell,
@@ -530,11 +566,15 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_throw" => er_aot_throw as *const (),
         "er_aot_has_exc" => er_aot_has_exc as *const (),
         "er_aot_take_exc" => er_aot_take_exc as *const (),
+        "er_aot_report_uncaught" => er_aot_report_uncaught as *const (),
+        "er_aot_typeof" => er_aot_typeof as *const (),
+        "er_aot_to_iter" => er_aot_to_iter as *const (),
         "er_aot_make_array" => er_aot_make_array as *const (),
         "er_aot_array_alloc" => er_aot_array_alloc as *const (),
         "er_aot_array_push" => er_aot_array_push as *const (),
         "er_aot_array_pop" => er_aot_array_pop as *const (),
         "er_aot_array_len" => er_aot_array_len as *const (),
+        "er_aot_array_len_val" => er_aot_array_len_val as *const (),
         "er_aot_array_get" => er_aot_array_get as *const (),
         "er_aot_array_set" => er_aot_array_set as *const (),
         "er_aot_get_prop" => er_aot_get_prop as *const (),

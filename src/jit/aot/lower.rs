@@ -1,6 +1,8 @@
 use fnv::FnvHashMap;
 use crate::vm::bytecode::{Function, OpCode};
-use super::ir::{EirBinaryOp, EirFunction, EirInst, EirModule, EirType, EirUnaryOp};
+use super::ir::{
+    EirBinaryOp, EirExceptionHandler, EirFunction, EirInst, EirModule, EirType, EirUnaryOp,
+};
 
 fn calculate_max_regs(func: &Function) -> usize {
     let mut num_regs = func.arity;
@@ -169,6 +171,15 @@ fn aot_analyze_types(
                     };
                 }
             }
+            OpCode::BitNot => {
+                if ra < num_regs && rb < num_regs {
+                    out[ra] = if cur_in[rb] == EirType::I64 {
+                        EirType::I64
+                    } else {
+                        EirType::Dynamic
+                    };
+                }
+            }
             OpCode::Not | OpCode::Equal | OpCode::Greater | OpCode::Less => {
                 if ra < num_regs {
                     out[ra] = EirType::Bool;
@@ -234,16 +245,16 @@ fn aot_analyze_types(
             }
         }
 
-        for succ in successors {
+        let mut propagate = |target: usize, state: &[EirType]| {
             let mut changed = false;
-            match &mut in_types[succ] {
+            match &mut in_types[target] {
                 None => {
-                    in_types[succ] = Some(out.clone());
+                    in_types[target] = Some(state.to_vec());
                     changed = true;
                 }
                 Some(existing) => {
                     for r in 0..num_regs {
-                        let merged = meet_type(existing[r], out[r]);
+                        let merged = meet_type(existing[r], state[r]);
                         if merged != existing[r] {
                             existing[r] = merged;
                             changed = true;
@@ -251,9 +262,23 @@ fn aot_analyze_types(
                     }
                 }
             }
-            if changed && !in_worklist[succ] {
-                worklist.push(succ);
-                in_worklist[succ] = true;
+            if changed && !in_worklist[target] {
+                worklist.push(target);
+                in_worklist[target] = true;
+            }
+        };
+
+        for succ in successors {
+            propagate(succ, &out);
+        }
+
+        for h in &func.chunk.handlers {
+            if pc >= h.try_start && pc < h.try_end && h.catch_ip < n {
+                let mut catch_state = out.clone();
+                if (h.err_reg as usize) < num_regs {
+                    catch_state[h.err_reg as usize] = EirType::Dynamic;
+                }
+                propagate(h.catch_ip, &catch_state);
             }
         }
     }
@@ -474,6 +499,49 @@ fn lower_function_with_all_symbols(
                 if d != ra {
                     emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: unary_ty });
                 }
+            }
+            OpCode::BitNot => {
+                let unary_ty = if rb_ty == EirType::I64 {
+                    EirType::I64
+                } else {
+                    EirType::Dynamic
+                };
+                let src_reg = if unary_ty == EirType::Dynamic {
+                    emitter.ensure_dynamic(rb, rb_ty)
+                } else {
+                    rb
+                };
+                let d = scalar_dest(&mut emitter, unary_ty);
+                emitter.instructions.push(EirInst::Unary {
+                    dest: d,
+                    op: EirUnaryOp::BitNot,
+                    ty: unary_ty,
+                    src: src_reg,
+                });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: unary_ty });
+                }
+            }
+            OpCode::TypeOf => {
+                let boxed_src = emitter.ensure_dynamic(rb, rb_ty);
+                emitter.instructions.push(EirInst::TypeOf {
+                    dest: ra,
+                    src: boxed_src,
+                });
+            }
+            OpCode::ToIter => {
+                let boxed_src = emitter.ensure_dynamic(rb, rb_ty);
+                emitter.instructions.push(EirInst::ToIter {
+                    dest: ra,
+                    src: boxed_src,
+                });
+            }
+            OpCode::ArrayLen => {
+                let boxed_src = emitter.ensure_dynamic(rb, rb_ty);
+                emitter.instructions.push(EirInst::ArrayLen {
+                    dest: ra,
+                    src: boxed_src,
+                });
             }
             OpCode::Not => {
                 let d = if is_captured_dest { emitter.alloc_temp() } else { ra };
@@ -902,14 +970,22 @@ fn lower_function_with_all_symbols(
                     emitter.instructions.push(EirInst::Return { val: Some((ret_reg, EirType::Dynamic)) });
                 }
             }
-            _ => {
+            OpCode::CloseUpvalue => {
+                emitter.instructions.push(EirInst::CloseUpvalue { slot: operand });
+            }
+            OpCode::Await => {
                 let ra_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
-                emitter.instructions.push(EirInst::CallNative {
+                let boxed_src = emitter.ensure_dynamic(ra, ra_ty);
+                emitter.instructions.push(EirInst::Await {
                     dest: ra,
-                    symbol: format!("er_jit_op_{:?}", inst.op),
-                    args: vec![ra, rb, rc],
-                    ret_ty: ra_ty,
+                    src: boxed_src,
                 });
+            }
+            OpCode::Throw => {
+                is_branch_or_term = true;
+                let ra_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
+                let boxed_val = emitter.ensure_dynamic(ra, ra_ty);
+                emitter.instructions.push(EirInst::Throw { val: boxed_val });
             }
         }
 
@@ -964,6 +1040,28 @@ fn lower_function_with_all_symbols(
         }
     }
 
+    let handlers = func
+        .chunk
+        .handlers
+        .iter()
+        .map(|h| {
+            let map_ip = |ip: usize| -> usize {
+                if ip < code_len {
+                    bc_to_eir_start[ip]
+                } else {
+                    end_len
+                }
+            };
+            EirExceptionHandler {
+                try_start: map_ip(h.try_start),
+                try_end: map_ip(h.try_end),
+                catch_ip: map_ip(h.catch_ip),
+                err_reg: h.err_reg as usize,
+                finally_ip: h.finally_ip.map(map_ip),
+            }
+        })
+        .collect();
+
     let uses_upvalues = !func.upvalues.is_empty();
 
     EirFunction {
@@ -973,6 +1071,7 @@ fn lower_function_with_all_symbols(
         return_type: EirType::Dynamic,
         reg_count: emitter.next_temp,
         uses_upvalues,
+        handlers,
         instructions: emitter.instructions,
     }
 }

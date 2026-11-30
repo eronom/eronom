@@ -34,14 +34,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential gcc g++ clang libssl-dev
 
-      - name: Build eronom and eronom-cranelift
+      - name: Build eronom, eronom-cranelift, and GC stubs
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
+          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests
         run: |
-          cargo test -p eronom-cranelift
+          cargo test -p eronom-core
+          cargo test -p eronom-cranelift --lib
           cargo test --lib jit::aot
 
       - name: Cross-compile test script to macOS arm64 and x86_64
@@ -129,14 +132,17 @@ jobs:
             echo "Rosetta 2 not installed on this runner; skipping x86_64 execution"
           fi
 
-      - name: Build eronom and eronom-cranelift on macOS
+      - name: Build eronom, eronom-cranelift, and GC stubs on macOS
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
+          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests on macOS
         run: |
-          cargo test -p eronom-cranelift
+          cargo test -p eronom-core
+          cargo test -p eronom-cranelift --lib
           cargo test --lib jit::aot
 
       - name: Build and run native macOS AOT binaries via host linker
@@ -163,18 +169,24 @@ jobs:
             echo "Rosetta 2 not installed on this runner; skipping host x86_64 execution"
           fi
 
-      - name: Verify standalone fallback for objects and arrays on macOS
+      - name: Verify GC-stub AOT objects, closures, builtins, and exceptions on macOS
         run: |
-          cat <<'EOF' > ci-macos-out/mac_obj_test.er
+          cat <<'EOF' > ci-macos-out/mac_gc_test.er
           let obj = { x: 10 }
           let arr = [20, 30]
           print(obj.x)
-          print(arr[1])
+          print(arr.map((n) => n + 1).join(","))
+          let n = 0
+          let inc = fn() { n = n + 1; return n; }
+          print(inc() + ":" + inc())
+          print("  hi  ".trim().toUpperCase())
+          print(typeof obj)
+          try { throw "mac-err" } catch (e) { print(e) }
           EOF
-          ./target/debug/eronom build ci-macos-out/mac_obj_test.er --aot -o ci-macos-out/mac_obj_bin
-          OUT_OBJ=$(./ci-macos-out/mac_obj_bin)
-          echo "=== fallback binary stdout ==="
-          echo "$OUT_OBJ"
-          EXPECTED_OBJ=$'10\n30'
-          [ "$OUT_OBJ" = "$EXPECTED_OBJ" ]
+          ./target/debug/eronom build ci-macos-out/mac_gc_test.er --aot -o ci-macos-out/mac_gc_bin
+          OUT_GC=$(./ci-macos-out/mac_gc_bin)
+          echo "=== GC-stub binary stdout ==="
+          echo "$OUT_GC"
+          EXPECTED_GC=$'10\n21,31\n1:2\nHI\nobject\nmac-err'
+          [ "$OUT_GC" = "$EXPECTED_GC" ]
 

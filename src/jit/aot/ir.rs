@@ -58,6 +58,9 @@ pub enum EirInst {
         src: usize,
         upval_idx: usize,
     },
+    CloseUpvalue {
+        slot: usize,
+    },
     Move { dest: usize, src: usize, ty: EirType },
     Box { dest: usize, src: usize, from_ty: EirType },
     IntToFloat { dest: usize, src: usize },
@@ -136,6 +139,20 @@ pub enum EirInst {
     },
     StructGetField { dest: usize, struct_reg: usize, offset: usize },
     StructSetField { struct_reg: usize, offset: usize, val: usize },
+    TypeOf { dest: usize, src: usize },
+    ToIter { dest: usize, src: usize },
+    ArrayLen { dest: usize, src: usize },
+    Await { dest: usize, src: usize },
+    Throw { val: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct EirExceptionHandler {
+    pub try_start: usize,
+    pub try_end: usize,
+    pub catch_ip: usize,
+    pub err_reg: usize,
+    pub finally_ip: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +170,7 @@ pub struct EirFunction {
     pub return_type: EirType,
     pub reg_count: usize,
     pub uses_upvalues: bool,
+    pub handlers: Vec<EirExceptionHandler>,
     pub instructions: Vec<EirInst>,
 }
 
