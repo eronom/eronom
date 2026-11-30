@@ -152,6 +152,7 @@ pub struct EirFunction {
     pub param_types: Vec<EirType>,
     pub return_type: EirType,
     pub reg_count: usize,
+    pub uses_upvalues: bool,
     pub instructions: Vec<EirInst>,
 }
 

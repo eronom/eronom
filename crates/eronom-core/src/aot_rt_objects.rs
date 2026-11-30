@@ -8,9 +8,9 @@ use crate::aot_rt::{
     register_aot_struct_shape,
 };
 use crate::gc::{
-    BuiltinMethodId, GcBoundMethod, GcData, GcNativeClosure, GcObject, GcStruct, ShapePtr,
-    StructDescriptor, StructFields, gc_alloc_array, gc_alloc_builtin_method, gc_allocate,
-    gc_write_barrier, get_pooled_map,
+    BuiltinMethodId, GcBoundMethod, GcData, GcNativeClosure, GcObject, GcStruct, GcUpvalue,
+    ShapePtr, StructDescriptor, StructFields, UpvalueLocation, gc_alloc_array,
+    gc_alloc_builtin_method, gc_allocate, gc_write_barrier, get_pooled_map,
 };
 use crate::shape::{alloc_shape_descriptor, get_or_create_anonymous_shape, transition_shape_add_property};
 use crate::value::{MapKey, Value};
@@ -44,6 +44,62 @@ pub extern "C" fn er_aot_make_closure_raw(
         upvalues,
     }));
     Value::function(ptr).0
+}
+
+/// Allocates a GC-managed `GcData::Upvalue` cell initialized to a closed `Value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_alloc_upvalue(initial: u64) -> *mut GcObject {
+    gc_allocate(GcData::Upvalue(GcUpvalue {
+        location: UpvalueLocation::Closed(Value(initial)),
+    }))
+}
+
+/// Reads the current closed `Value` from a `GcData::Upvalue` cell.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_get_upvalue_cell(cell: *mut GcObject) -> u64 {
+    if cell.is_null() {
+        return Value::null().0;
+    }
+    unsafe {
+        if let GcData::Upvalue(ref uv) = (*cell).data {
+            if let UpvalueLocation::Closed(v) = uv.location {
+                return v.0;
+            }
+        }
+    }
+    Value::null().0
+}
+
+/// Updates a `GcData::Upvalue` cell with a new closed `Value` and invokes the GC write barrier.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_set_upvalue_cell(cell: *mut GcObject, val: u64) {
+    if cell.is_null() {
+        return;
+    }
+    let v = Value(val);
+    unsafe {
+        if let GcData::Upvalue(ref mut uv) = (*cell).data {
+            uv.location = UpvalueLocation::Closed(v);
+            gc_write_barrier(cell, &v);
+        }
+    }
+}
+
+/// Fetches upvalue cell `idx` from a `GcData::NativeClosure` object.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_closure_get_upvalue(
+    closure_obj: *mut GcObject,
+    idx: usize,
+) -> *mut GcObject {
+    if closure_obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        if let GcData::NativeClosure(ref nc) = (*closure_obj).data {
+            return nc.upvalues.get(idx).copied().unwrap_or(std::ptr::null_mut());
+        }
+    }
+    std::ptr::null_mut()
 }
 
 /// Begins incremental registration of a struct definition in the AOT runtime.

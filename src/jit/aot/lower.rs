@@ -41,7 +41,25 @@ fn is_numeric_scalar(ty: EirType) -> bool {
     matches!(ty, EirType::I64 | EirType::F64)
 }
 
-fn aot_analyze_types(func: &Function, num_regs: usize) -> (Vec<Vec<EirType>>, Vec<Vec<EirType>>) {
+fn collect_captured_locals(func: &Function) -> fnv::FnvHashSet<usize> {
+    let mut captured = fnv::FnvHashSet::default();
+    for &val in &func.chunk.constants {
+        if let Some(child_fn) = extract_function(val) {
+            for uv in &child_fn.upvalues {
+                if uv.is_local {
+                    captured.insert(uv.index as usize);
+                }
+            }
+        }
+    }
+    captured
+}
+
+fn aot_analyze_types(
+    func: &Function,
+    num_regs: usize,
+    captured_locals: &fnv::FnvHashSet<usize>,
+) -> (Vec<Vec<EirType>>, Vec<Vec<EirType>>) {
     let code = &func.chunk.code;
     let n = code.len();
     if n == 0 {
@@ -173,6 +191,12 @@ fn aot_analyze_types(func: &Function, num_regs: usize) -> (Vec<Vec<EirType>>, Ve
                 if ra < num_regs {
                     out[ra] = EirType::Dynamic;
                 }
+            }
+        }
+
+        for &cap_reg in captured_locals {
+            if cap_reg < num_regs {
+                out[cap_reg] = EirType::Dynamic;
             }
         }
 
@@ -317,7 +341,8 @@ fn lower_function_with_all_symbols(
         .unwrap_or_else(|| "er_main".to_string());
 
     let num_regs = calculate_max_regs(func).max(32);
-    let (in_types, out_types) = aot_analyze_types(func, num_regs);
+    let captured_locals = collect_captured_locals(func);
+    let (in_types, out_types) = aot_analyze_types(func, num_regs, &captured_locals);
 
     let mut emitter = LowerEmitter {
         next_temp: num_regs,
@@ -350,6 +375,14 @@ fn lower_function_with_all_symbols(
         let cur_out = &out_types[idx];
         let rb_ty = cur_in.get(rb).copied().unwrap_or(EirType::Dynamic);
         let rc_ty = cur_in.get(rc).copied().unwrap_or(EirType::Dynamic);
+        let is_captured_dest = captured_locals.contains(&ra);
+        let scalar_dest = |emitter: &mut LowerEmitter, ty: EirType| {
+            if is_captured_dest && ty != EirType::Dynamic {
+                emitter.alloc_temp()
+            } else {
+                ra
+            }
+        };
 
         let mut is_branch_or_term = false;
 
@@ -369,12 +402,24 @@ fn lower_function_with_all_symbols(
                         if val.is_number() {
                             let n = val.as_number();
                             if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-                                emitter.instructions.push(EirInst::ConstI64 { dest: ra, val: n as i64 });
+                                let d = scalar_dest(&mut emitter, EirType::I64);
+                                emitter.instructions.push(EirInst::ConstI64 { dest: d, val: n as i64 });
+                                if d != ra {
+                                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::I64 });
+                                }
                             } else {
-                                emitter.instructions.push(EirInst::ConstF64 { dest: ra, val: n });
+                                let d = scalar_dest(&mut emitter, EirType::F64);
+                                emitter.instructions.push(EirInst::ConstF64 { dest: d, val: n });
+                                if d != ra {
+                                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::F64 });
+                                }
                             }
                         } else if val.is_boolean() {
-                            emitter.instructions.push(EirInst::ConstBool { dest: ra, val: val.as_boolean() });
+                            let d = scalar_dest(&mut emitter, EirType::Bool);
+                            emitter.instructions.push(EirInst::ConstBool { dest: d, val: val.as_boolean() });
+                            if d != ra {
+                                emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::Bool });
+                            }
                         } else if let Some(s) = val.as_str() {
                             emitter.instructions.push(EirInst::ConstString { dest: ra, val: s.to_string() });
                         } else {
@@ -391,7 +436,11 @@ fn lower_function_with_all_symbols(
             }
             OpCode::LoadBool => {
                 reg_fns.remove(&ra);
-                emitter.instructions.push(EirInst::ConstBool { dest: ra, val: rb != 0 || operand != 0 });
+                let d = scalar_dest(&mut emitter, EirType::Bool);
+                emitter.instructions.push(EirInst::ConstBool { dest: d, val: rb != 0 || operand != 0 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::Bool });
+                }
             }
             OpCode::Move => {
                 if let Some(sym) = reg_fns.get(&rb).cloned() {
@@ -399,7 +448,11 @@ fn lower_function_with_all_symbols(
                 } else {
                     reg_fns.remove(&ra);
                 }
-                emitter.instructions.push(EirInst::Move { dest: ra, src: rb, ty: rb_ty });
+                if is_captured_dest && rb_ty != EirType::Dynamic {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: rb, from_ty: rb_ty });
+                } else {
+                    emitter.instructions.push(EirInst::Move { dest: ra, src: rb, ty: rb_ty });
+                }
             }
             OpCode::Negate => {
                 let unary_ty = match rb_ty {
@@ -411,20 +464,28 @@ fn lower_function_with_all_symbols(
                 } else {
                     rb
                 };
+                let d = scalar_dest(&mut emitter, unary_ty);
                 emitter.instructions.push(EirInst::Unary {
-                    dest: ra,
+                    dest: d,
                     op: EirUnaryOp::Neg,
                     ty: unary_ty,
                     src: src_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: unary_ty });
+                }
             }
             OpCode::Not => {
+                let d = if is_captured_dest { emitter.alloc_temp() } else { ra };
                 emitter.instructions.push(EirInst::Unary {
-                    dest: ra,
+                    dest: d,
                     op: EirUnaryOp::Not,
                     ty: rb_ty,
                     src: rb,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::Bool });
+                }
             }
             OpCode::Add | OpCode::Sub | OpCode::Mul => {
                 let op = match inst.op {
@@ -443,13 +504,17 @@ fn lower_function_with_all_symbols(
                     let r = emitter.ensure_dynamic(rc, rc_ty);
                     (EirType::Dynamic, l, r)
                 };
+                let d = scalar_dest(&mut emitter, bin_ty);
                 emitter.instructions.push(EirInst::Binary {
-                    dest: ra,
+                    dest: d,
                     op,
                     ty: bin_ty,
                     left: l_reg,
                     right: r_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: bin_ty });
+                }
             }
             OpCode::Div => {
                 let (bin_ty, l_reg, r_reg) = if is_numeric_scalar(rb_ty) && is_numeric_scalar(rc_ty) {
@@ -461,13 +526,17 @@ fn lower_function_with_all_symbols(
                     let r = emitter.ensure_dynamic(rc, rc_ty);
                     (EirType::Dynamic, l, r)
                 };
+                let d = scalar_dest(&mut emitter, bin_ty);
                 emitter.instructions.push(EirInst::Binary {
-                    dest: ra,
+                    dest: d,
                     op: EirBinaryOp::Div,
                     ty: bin_ty,
                     left: l_reg,
                     right: r_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: bin_ty });
+                }
             }
             OpCode::Mod
             | OpCode::BitAnd
@@ -490,13 +559,17 @@ fn lower_function_with_all_symbols(
                     let r = emitter.ensure_dynamic(rc, rc_ty);
                     (EirType::Dynamic, l, r)
                 };
+                let d = scalar_dest(&mut emitter, bin_ty);
                 emitter.instructions.push(EirInst::Binary {
-                    dest: ra,
+                    dest: d,
                     op,
                     ty: bin_ty,
                     left: l_reg,
                     right: r_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: bin_ty });
+                }
             }
             OpCode::Equal => {
                 let (cmp_ty, l_reg, r_reg) = if rb_ty == rc_ty && matches!(rb_ty, EirType::I64 | EirType::F64 | EirType::Bool) {
@@ -510,13 +583,17 @@ fn lower_function_with_all_symbols(
                     let r = emitter.ensure_dynamic(rc, rc_ty);
                     (EirType::Dynamic, l, r)
                 };
+                let d = if is_captured_dest { emitter.alloc_temp() } else { ra };
                 emitter.instructions.push(EirInst::Binary {
-                    dest: ra,
+                    dest: d,
                     op: EirBinaryOp::Eq,
                     ty: cmp_ty,
                     left: l_reg,
                     right: r_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::Bool });
+                }
             }
             OpCode::Greater | OpCode::Less => {
                 let op = if inst.op == OpCode::Greater {
@@ -535,13 +612,17 @@ fn lower_function_with_all_symbols(
                     let r = emitter.ensure_dynamic(rc, rc_ty);
                     (EirType::Dynamic, l, r)
                 };
+                let d = if is_captured_dest { emitter.alloc_temp() } else { ra };
                 emitter.instructions.push(EirInst::Binary {
-                    dest: ra,
+                    dest: d,
                     op,
                     ty: cmp_ty,
                     left: l_reg,
                     right: r_reg,
                 });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box { dest: ra, src: d, from_ty: EirType::Bool });
+                }
             }
             OpCode::DefineGlobal | OpCode::SetGlobal => {
                 let gname = func
@@ -883,12 +964,15 @@ fn lower_function_with_all_symbols(
         }
     }
 
+    let uses_upvalues = !func.upvalues.is_empty();
+
     EirFunction {
         name,
         arity: func.arity,
         param_types,
         return_type: EirType::Dynamic,
         reg_count: emitter.next_temp,
+        uses_upvalues,
         instructions: emitter.instructions,
     }
 }

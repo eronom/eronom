@@ -1,6 +1,6 @@
 //! C-ABI array and collection builtin helpers for standalone AOT executables.
 
-use crate::aot_rt::{alloc_aot_string, bytes_to_str, er_aot_throw};
+use crate::aot_rt::{alloc_aot_string, bytes_to_str, er_aot_pop_roots, er_aot_push_roots, er_aot_throw};
 use crate::aot_rt_objects::{
     aot_call_object_or_closure, aot_get_object_prop, aot_set_object_prop, execute_object_builtin,
 };
@@ -512,12 +512,35 @@ impl IntoValue for u64 {
 /// `GcData::NativeClosure`, `GcData::BoundMethod`, `GcData::StructConstructor`).
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count: usize) -> u64 {
+    struct AotCallRootGuard;
+    impl Drop for AotCallRootGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            er_aot_pop_roots();
+        }
+    }
+
     let vc = Value(callee);
     let raw_args: &[u64] = if !args_ptr.is_null() && arg_count > 0 {
         unsafe { std::slice::from_raw_parts(args_ptr, arg_count) }
     } else {
         &[]
     };
+
+    let mut stack_roots = [callee; 8];
+    let mut heap_roots = Vec::new();
+    let root_slice: &[u64] = if raw_args.len() < stack_roots.len() {
+        stack_roots[1..1 + raw_args.len()].copy_from_slice(raw_args);
+        &stack_roots[..1 + raw_args.len()]
+    } else {
+        heap_roots.reserve(1 + raw_args.len());
+        heap_roots.push(callee);
+        heap_roots.extend_from_slice(raw_args);
+        &heap_roots
+    };
+    er_aot_push_roots(root_slice.as_ptr(), root_slice.len());
+    let _guard = AotCallRootGuard;
+
     let mut args = Vec::with_capacity(raw_args.len());
     for &raw in raw_args {
         args.push(Value(raw));

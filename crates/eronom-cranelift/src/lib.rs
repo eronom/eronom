@@ -9,7 +9,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa;
 use cranelift_codegen::settings::{self, Configurable, Flags};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
@@ -95,7 +95,7 @@ pub struct CraneliftBackend {
     pub is_server: bool,
     pub uses_gc_stub: bool,
     declared_funcs: HashMap<String, (FuncId, Signature)>,
-    declared_thunks: HashMap<String, (FuncId, usize)>,
+    declared_thunks: HashMap<String, (FuncId, usize, bool)>,
     #[allow(dead_code)]
     runtime_funcs: HashMap<String, FuncId>,
     aot_rt_funcs: HashMap<String, FuncId>,
@@ -213,6 +213,63 @@ impl CraneliftBackend {
         let call_inst = builder.ins().call(f_ref, args);
         let res = builder.inst_results(call_inst);
         Ok(res.first().copied())
+    }
+
+    fn read_int_reg(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        int_vars: &[Variable],
+        promoted_cells: &HashMap<usize, Variable>,
+        reg: usize,
+    ) -> anyhow::Result<cranelift_codegen::ir::Value> {
+        if let Some(&cell_var) = promoted_cells.get(&reg) {
+            let cell = builder.use_var(cell_var);
+            let fresh = self
+                .call_aot_rt(
+                    builder,
+                    "er_aot_get_upvalue_cell",
+                    &[types::I64],
+                    Some(types::I64),
+                    &[cell],
+                )?
+                .unwrap();
+            builder.def_var(int_vars[reg], fresh);
+            Ok(fresh)
+        } else {
+            Ok(builder.use_var(int_vars[reg]))
+        }
+    }
+
+    fn write_int_reg(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        int_vars: &[Variable],
+        promoted_cells: &HashMap<usize, Variable>,
+        shadow_slot: Option<cranelift_codegen::ir::StackSlot>,
+        reg: usize,
+        val: cranelift_codegen::ir::Value,
+        store_shadow: bool,
+    ) -> anyhow::Result<()> {
+        builder.def_var(int_vars[reg], val);
+        let is_promoted = promoted_cells.contains_key(&reg);
+        if store_shadow || is_promoted {
+            if let Some(slot) = shadow_slot {
+                builder
+                    .ins()
+                    .stack_store(types::I64, val, slot, (reg * 8) as i32);
+            }
+        }
+        if let Some(&cell_var) = promoted_cells.get(&reg) {
+            let cell = builder.use_var(cell_var);
+            self.call_aot_rt(
+                builder,
+                "er_aot_set_upvalue_cell",
+                &[types::I64, types::I64],
+                None,
+                &[cell, val],
+            )?;
+        }
+        Ok(())
     }
 
     fn intern_literal_data(&mut self, text: &str) -> anyhow::Result<DataId> {
@@ -501,6 +558,7 @@ impl CraneliftBackend {
         func_name: &str,
         fid: FuncId,
         arity: usize,
+        uses_upvalues: bool,
     ) -> anyhow::Result<FuncId> {
         let mut thunk_sig = self.module.make_signature();
         thunk_sig.params.push(AbiParam::new(types::I64)); // closure/env ptr
@@ -525,10 +583,14 @@ impl CraneliftBackend {
             builder.switch_to_block(entry);
 
             let params = builder.block_params(entry).to_vec();
+            let closure_self = params[0];
             let args_ptr = params[1];
             let arg_count = params[2];
 
-            let mut call_args = Vec::with_capacity(arity);
+            let mut call_args = Vec::with_capacity(arity + usize::from(uses_upvalues));
+            if uses_upvalues {
+                call_args.push(closure_self);
+            }
             for i in 0..arity {
                 let idx_c = builder.ins().iconst(types::I64, i as i64);
                 let has_arg = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, arg_count);
@@ -684,6 +746,9 @@ impl CraneliftBackend {
         // 3. Declare all E-IR functions (and companion AOT thunks when targeting GC stubs)
         for func in &eir.functions {
             let mut sig = self.module.make_signature();
+            if self.uses_gc_stub && func.uses_upvalues {
+                sig.params.push(AbiParam::new(types::I64)); // closure_self *mut GcObject
+            }
             for pty in &func.param_types {
                 sig.params.push(AbiParam::new(map_eir_type_to_clif(*pty)));
             }
@@ -700,15 +765,19 @@ impl CraneliftBackend {
         }
 
         if self.uses_gc_stub {
-            let to_thunk: Vec<(String, FuncId, usize)> = eir
+            let to_thunk: Vec<(String, FuncId, usize, bool)> = eir
                 .functions
                 .iter()
                 .filter(|f| f.name != "main")
-                .filter_map(|f| self.declared_funcs.get(&f.name).map(|&(fid, _)| (f.name.clone(), fid, f.arity)))
+                .filter_map(|f| {
+                    self.declared_funcs
+                        .get(&f.name)
+                        .map(|&(fid, _)| (f.name.clone(), fid, f.arity, f.uses_upvalues))
+                })
                 .collect();
-            for (fname, fid, arity) in to_thunk {
-                let thunk_fid = self.emit_aot_thunk(&fname, fid, arity)?;
-                self.declared_thunks.insert(fname, (thunk_fid, arity));
+            for (fname, fid, arity, uses_upvalues) in to_thunk {
+                let thunk_fid = self.emit_aot_thunk(&fname, fid, arity, uses_upvalues)?;
+                self.declared_thunks.insert(fname, (thunk_fid, arity, uses_upvalues));
             }
         }
 
@@ -775,7 +844,8 @@ impl CraneliftBackend {
         func: &EirFunction,
         _eir: &EirModule,
     ) -> anyhow::Result<()> {
-        use eronom_core::value::{TAG_FALSE, TAG_NULL, TAG_TRUE};
+        use std::collections::BTreeSet;
+        use eronom_core::value::{PTR_MASK, TAG_FALSE, TAG_FUNCTION, TAG_NULL, TAG_TRUE};
 
         #[inline]
         fn store_shadow_slot(
@@ -799,11 +869,53 @@ impl CraneliftBackend {
             float_vars.push(builder.declare_var(types::F64));
         }
 
-        // Allocate shadow-stack GC root frame and scratch dynamic call args buffer
-        let shadow_slot = if self.uses_gc_stub && func.reg_count > 0 {
+        let mut captured_set = BTreeSet::new();
+        let mut max_upvals = 0usize;
+        if self.uses_gc_stub {
+            for inst in &func.instructions {
+                if let EirInst::MakeClosure { upvalues, .. } = inst {
+                    max_upvals = max_upvals.max(upvalues.len());
+                    for &(is_local, slot) in upvalues {
+                        if is_local {
+                            captured_set.insert(slot);
+                        }
+                    }
+                }
+            }
+        }
+        let captured_local_slots: Vec<usize> = captured_set.into_iter().collect();
+
+        let has_self_root = self.uses_gc_stub && func.uses_upvalues;
+        let param_offset = usize::from(has_self_root);
+        let extra_self_slot = usize::from(has_self_root);
+        let shadow_promoted_base = func.reg_count + extra_self_slot;
+        let total_shadow_slots = shadow_promoted_base + captured_local_slots.len();
+
+        let closure_self_var = if has_self_root {
+            Some(builder.declare_var(types::I64))
+        } else {
+            None
+        };
+        let mut promoted_cells: HashMap<usize, Variable> = HashMap::new();
+        for &reg in &captured_local_slots {
+            promoted_cells.insert(reg, builder.declare_var(types::I64));
+        }
+
+        // Allocate shadow-stack GC root frame and scratch dynamic call / upvalue buffers
+        let shadow_slot = if self.uses_gc_stub && total_shadow_slots > 0 {
             Some(builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                (func.reg_count * 8) as u32,
+                (total_shadow_slots * 8) as u32,
+                3,
+            )))
+        } else {
+            None
+        };
+
+        let upval_array_slot = if self.uses_gc_stub && max_upvals > 0 {
+            Some(builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (max_upvals * 8) as u32,
                 3,
             )))
         } else {
@@ -847,10 +959,13 @@ impl CraneliftBackend {
         builder.append_block_params_for_function_params(entry_block);
         builder.switch_to_block(entry_block);
 
-        // Bind incoming arguments to initial register variables
+        // Bind incoming closure_self and user arguments to initial register variables
         let params = builder.block_params(entry_block).to_vec();
-        for (i, &param_val) in params.iter().enumerate() {
-            if i < func.arity {
+        if let Some(self_var) = closure_self_var {
+            builder.def_var(self_var, params[0]);
+        }
+        for i in 0..func.arity {
+            if let Some(&param_val) = params.get(param_offset + i) {
                 if i < func.param_types.len() && func.param_types[i] == EirType::F64 {
                     builder.def_var(float_vars[i], param_val);
                 } else {
@@ -862,15 +977,25 @@ impl CraneliftBackend {
         if let Some(slot) = shadow_slot {
             let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
             for i in 0..func.reg_count {
-                let init_val = if i < func.arity && i < params.len() {
-                    params[i]
+                let init_val = if i < func.arity {
+                    params.get(param_offset + i).copied().unwrap_or(null_val)
                 } else {
                     null_val
                 };
                 builder.ins().stack_store(types::I64, init_val, slot, (i * 8) as i32);
             }
+            if has_self_root {
+                let fn_tag = builder.ins().iconst(types::I64, TAG_FUNCTION as i64);
+                let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                let masked = builder.ins().band(params[0], ptr_mask);
+                let tagged_self = builder.ins().bor(masked, fn_tag);
+                builder.ins().stack_store(types::I64, tagged_self, slot, (func.reg_count * 8) as i32);
+            }
+            for idx in shadow_promoted_base..total_shadow_slots {
+                builder.ins().stack_store(types::I64, null_val, slot, (idx * 8) as i32);
+            }
             let slot_addr = builder.ins().stack_addr(types::I64, slot, 0);
-            let slot_cnt = builder.ins().iconst(types::I64, func.reg_count as i64);
+            let slot_cnt = builder.ins().iconst(types::I64, total_shadow_slots as i64);
             self.call_aot_rt(
                 builder,
                 "er_aot_push_roots",
@@ -878,6 +1003,31 @@ impl CraneliftBackend {
                 None,
                 &[slot_addr, slot_cnt],
             )?;
+
+            if !captured_local_slots.is_empty() {
+                let fn_tag = builder.ins().iconst(types::I64, TAG_FUNCTION as i64);
+                let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                for (idx, &reg) in captured_local_slots.iter().enumerate() {
+                    let init_val = if reg < func.arity {
+                        params.get(param_offset + reg).copied().unwrap_or(null_val)
+                    } else {
+                        null_val
+                    };
+                    let cell_ptr = self
+                        .call_aot_rt(
+                            builder,
+                            "er_aot_alloc_upvalue",
+                            &[types::I64],
+                            Some(types::I64),
+                            &[init_val],
+                        )?
+                        .unwrap();
+                    builder.def_var(promoted_cells[&reg], cell_ptr);
+                    let masked = builder.ins().band(cell_ptr, ptr_mask);
+                    let tagged = builder.ins().bor(masked, fn_tag);
+                    store_shadow_slot(builder, shadow_slot, shadow_promoted_base + idx, tagged);
+                }
+            }
         }
 
         let mut terminated = false;
@@ -898,7 +1048,7 @@ impl CraneliftBackend {
             match inst {
                 EirInst::ConstI64 { dest, val } => {
                     let v = builder.ins().iconst(types::I64, *val);
-                    builder.def_var(int_vars[*dest], v);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, v, false)?;
                 }
                 EirInst::ConstF64 { dest, val } => {
                     let v = builder.ins().f64const(*val);
@@ -906,28 +1056,32 @@ impl CraneliftBackend {
                 }
                 EirInst::ConstBool { dest, val } => {
                     let v = builder.ins().iconst(types::I64, if *val { 1 } else { 0 });
-                    builder.def_var(int_vars[*dest], v);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, v, false)?;
                 }
                 EirInst::ConstNull { dest } => {
                     let raw = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
                     let v = builder.ins().iconst(types::I64, raw);
-                    builder.def_var(int_vars[*dest], v);
-                    store_shadow_slot(builder, shadow_slot, *dest, v);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, v, true)?;
                 }
                 EirInst::Move { dest, src, ty } => {
                     if *ty == EirType::F64 {
                         let v = builder.use_var(float_vars[*src]);
                         builder.def_var(float_vars[*dest], v);
                     } else {
-                        let v = builder.use_var(int_vars[*src]);
-                        builder.def_var(int_vars[*dest], v);
-                        if *ty == EirType::Dynamic {
-                            store_shadow_slot(builder, shadow_slot, *dest, v);
-                        }
+                        let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                        self.write_int_reg(
+                            builder,
+                            &int_vars,
+                            &promoted_cells,
+                            shadow_slot,
+                            *dest,
+                            v,
+                            *ty == EirType::Dynamic,
+                        )?;
                     }
                 }
                 EirInst::IntToFloat { dest, src } => {
-                    let iv = builder.use_var(int_vars[*src]);
+                    let iv = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                     let fv = builder.ins().fcvt_from_sint(types::F64, iv);
                     builder.def_var(float_vars[*dest], fv);
                 }
@@ -935,7 +1089,7 @@ impl CraneliftBackend {
                     let boxed = if self.uses_gc_stub {
                         match *from_ty {
                             EirType::I64 => {
-                                let iv = builder.use_var(int_vars[*src]);
+                                let iv = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let fv = builder.ins().fcvt_from_sint(types::F64, iv);
                                 builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
                             }
@@ -944,22 +1098,21 @@ impl CraneliftBackend {
                                 builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
                             }
                             EirType::Bool => {
-                                let bv = builder.use_var(int_vars[*src]);
+                                let bv = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let is_t = builder.ins().icmp_imm_s(IntCC::NotEqual, bv, 0);
                                 let t_val = builder.ins().iconst(types::I64, TAG_TRUE as i64);
                                 let f_val = builder.ins().iconst(types::I64, TAG_FALSE as i64);
                                 builder.ins().select(is_t, t_val, f_val)
                             }
-                            _ => builder.use_var(int_vars[*src]),
+                            _ => self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?,
                         }
                     } else if *from_ty == EirType::F64 {
                         let fv = builder.use_var(float_vars[*src]);
                         builder.ins().bitcast(types::I64, MemFlagsData::new(), fv)
                     } else {
-                        builder.use_var(int_vars[*src])
+                        self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?
                     };
-                    builder.def_var(int_vars[*dest], boxed);
-                    store_shadow_slot(builder, shadow_slot, *dest, boxed);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, boxed, true)?;
                 }
                 EirInst::Binary { dest, op, ty, left, right } => {
                     if *ty == EirType::F64 {
@@ -1012,14 +1165,14 @@ impl CraneliftBackend {
                                 _ => builder.ins().fadd(l, r),
                             };
                             if matches!(op, EirBinaryOp::Lt | EirBinaryOp::Le | EirBinaryOp::Gt | EirBinaryOp::Ge | EirBinaryOp::Eq | EirBinaryOp::Ne) {
-                                builder.def_var(int_vars[*dest], res);
+                                self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                             } else {
                                 builder.def_var(float_vars[*dest], res);
                             }
                         }
                     } else if self.uses_gc_stub && *ty == EirType::Dynamic {
-                        let l = builder.use_var(int_vars[*left]);
-                        let r = builder.use_var(int_vars[*right]);
+                        let l = self.read_int_reg(builder, &int_vars, &promoted_cells, *left)?;
+                        let r = self.read_int_reg(builder, &int_vars, &promoted_cells, *right)?;
                         let (is_cmp, val_res) = match op {
                             EirBinaryOp::Add => (
                                 false,
@@ -1081,14 +1234,13 @@ impl CraneliftBackend {
                             let t_val = builder.ins().iconst(types::I64, TAG_TRUE as i64);
                             let is_true = builder.ins().icmp(IntCC::Equal, val_res, t_val);
                             let b = builder.ins().uextend(types::I64, is_true);
-                            builder.def_var(int_vars[*dest], b);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, b, false)?;
                         } else {
-                            builder.def_var(int_vars[*dest], val_res);
-                            store_shadow_slot(builder, shadow_slot, *dest, val_res);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, val_res, true)?;
                         }
                     } else {
-                        let l = builder.use_var(int_vars[*left]);
-                        let r = builder.use_var(int_vars[*right]);
+                        let l = self.read_int_reg(builder, &int_vars, &promoted_cells, *left)?;
+                        let r = self.read_int_reg(builder, &int_vars, &promoted_cells, *right)?;
                         let res = match op {
                             EirBinaryOp::Add => {
                                 if let Some(concat_fid) = self.str_concat_fid {
@@ -1164,7 +1316,7 @@ impl CraneliftBackend {
                                 builder.ins().uextend(types::I64, c)
                             }
                         };
-                        builder.def_var(int_vars[*dest], res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                     }
                 }
                 EirInst::Unary { dest, op, ty, src } => {
@@ -1175,21 +1327,20 @@ impl CraneliftBackend {
                                 let res = builder.ins().fneg(s);
                                 builder.def_var(float_vars[*dest], res);
                             } else if self.uses_gc_stub && *ty == EirType::Dynamic {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let res = self
                                     .call_aot_rt(builder, "er_aot_val_neg", &[types::I64], Some(types::I64), &[s])?
                                     .unwrap();
-                                builder.def_var(int_vars[*dest], res);
-                                store_shadow_slot(builder, shadow_slot, *dest, res);
+                                self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                             } else {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let res = builder.ins().ineg(s);
-                                builder.def_var(int_vars[*dest], res);
+                                self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                             }
                         }
                         EirUnaryOp::BitNot => {
                             if self.uses_gc_stub && *ty == EirType::Dynamic {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let op_c = builder.ins().iconst(types::I32, 5);
                                 let res = self
                                     .call_aot_rt(
@@ -1200,12 +1351,11 @@ impl CraneliftBackend {
                                         &[s, s, op_c],
                                     )?
                                     .unwrap();
-                                builder.def_var(int_vars[*dest], res);
-                                store_shadow_slot(builder, shadow_slot, *dest, res);
+                                self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                             } else {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let res = builder.ins().bnot(s);
-                                builder.def_var(int_vars[*dest], res);
+                                self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                             }
                         }
                         EirUnaryOp::Not => {
@@ -1215,18 +1365,18 @@ impl CraneliftBackend {
                                 let c = builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, s, zero_f);
                                 builder.ins().uextend(types::I64, c)
                             } else if self.uses_gc_stub && *ty == EirType::Dynamic {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let truthy = self
                                     .call_aot_rt(builder, "er_aot_is_truthy", &[types::I64], Some(types::I64), &[s])?
                                     .unwrap();
                                 let c = builder.ins().icmp_imm_s(IntCC::Equal, truthy, 0);
                                 builder.ins().uextend(types::I64, c)
                             } else {
-                                let s = builder.use_var(int_vars[*src]);
+                                let s = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                                 let c = builder.ins().icmp_imm_s(IntCC::Equal, s, 0);
                                 builder.ins().uextend(types::I64, c)
                             };
-                            builder.def_var(int_vars[*dest], res);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                         }
                     }
                 }
@@ -1237,7 +1387,7 @@ impl CraneliftBackend {
                         let mut arg_vals = Vec::with_capacity(expected_arity);
                         for i in 0..expected_arity {
                             if let Some(&arg_reg) = args.get(i) {
-                                arg_vals.push(builder.use_var(int_vars[arg_reg]));
+                                arg_vals.push(self.read_int_reg(builder, &int_vars, &promoted_cells, arg_reg)?);
                             } else {
                                 let fill = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
                                 arg_vals.push(builder.ins().iconst(types::I64, fill));
@@ -1250,8 +1400,15 @@ impl CraneliftBackend {
                             if *ret_ty == EirType::F64 {
                                 builder.def_var(float_vars[*dest], res_val);
                             } else {
-                                builder.def_var(int_vars[*dest], res_val);
-                                store_shadow_slot(builder, shadow_slot, *dest, res_val);
+                                self.write_int_reg(
+                                    builder,
+                                    &int_vars,
+                                    &promoted_cells,
+                                    shadow_slot,
+                                    *dest,
+                                    res_val,
+                                    true,
+                                )?;
                             }
                         }
                     }
@@ -1270,13 +1427,13 @@ impl CraneliftBackend {
                         let z = builder.ins().f64const(0.0);
                         builder.ins().fcmp(cranelift_codegen::ir::condcodes::FloatCC::Equal, fv, z)
                     } else if self.uses_gc_stub && *cond_ty == EirType::Dynamic {
-                        let dv = builder.use_var(int_vars[*cond]);
+                        let dv = self.read_int_reg(builder, &int_vars, &promoted_cells, *cond)?;
                         let truthy = self
                             .call_aot_rt(builder, "er_aot_is_truthy", &[types::I64], Some(types::I64), &[dv])?
                             .unwrap();
                         builder.ins().icmp_imm_s(IntCC::Equal, truthy, 0)
                     } else {
-                        let iv = builder.use_var(int_vars[*cond]);
+                        let iv = self.read_int_reg(builder, &int_vars, &promoted_cells, *cond)?;
                         builder.ins().icmp_imm_s(IntCC::Equal, iv, 0)
                     };
                     let target_block = block_map[target];
@@ -1289,14 +1446,14 @@ impl CraneliftBackend {
                     let ret_vals: Vec<cranelift_codegen::ir::Value> = if let Some((reg, ty)) = val {
                         if self.uses_gc_stub && func.name == "main" {
                             if *ty == EirType::I64 {
-                                vec![builder.use_var(int_vars[*reg])]
+                                vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
                             } else {
                                 vec![builder.ins().iconst(types::I64, 0)]
                             }
                         } else if *ty == EirType::F64 {
                             vec![builder.use_var(float_vars[*reg])]
                         } else {
-                            vec![builder.use_var(int_vars[*reg])]
+                            vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
                         }
                     } else if func.name == "main" {
                         vec![builder.ins().iconst(types::I64, 0)]
@@ -1312,7 +1469,7 @@ impl CraneliftBackend {
                 }
                 EirInst::Print { reg, .. } | EirInst::Println { reg, .. } => {
                     if self.uses_gc_stub {
-                        let val = builder.use_var(int_vars[*reg]);
+                        let val = self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?;
                         let sym = if matches!(inst, EirInst::Println { .. }) {
                             "er_aot_println_val"
                         } else {
@@ -1321,26 +1478,29 @@ impl CraneliftBackend {
                         self.call_aot_rt(builder, sym, &[types::I64], None, &[val])?;
                     } else if let Some(print_i64_fid) = self.print_i64_fid {
                         let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
-                        let val = builder.use_var(int_vars[*reg]);
+                        let val = self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?;
                         builder.ins().call(print_ref, &[val]);
                     }
                 }
                 EirInst::ConstString { dest, val } => {
                     if self.uses_gc_stub {
                         let s_val = self.emit_interned_string_val(builder, val)?;
-                        builder.def_var(int_vars[*dest], s_val);
-                        store_shadow_slot(builder, shadow_slot, *dest, s_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, s_val, true)?;
                     } else if let Some(&str_id) = self.string_literals.get(val) {
                         let data_ref = self.module.declare_data_in_func(str_id, builder.func);
                         let ptr = builder.ins().symbol_value(types::I64, data_ref);
                         let tag = builder.ins().iconst(types::I64, 0xfff4_0000_0000_0000_u64 as i64);
                         let tagged = builder.ins().bor(ptr, tag);
-                        builder.def_var(int_vars[*dest], tagged);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, tagged, false)?;
                     }
                 }
                 EirInst::ConstFuncPtr { dest, symbol } | EirInst::MakeClosure { dest, symbol, .. } => {
+                    let upvalues: &[(bool, usize)] = match inst {
+                        EirInst::MakeClosure { upvalues, .. } => upvalues.as_slice(),
+                        _ => &[],
+                    };
                     if self.uses_gc_stub {
-                        if let (Some(&(fid, _)), Some(&(thunk_fid, arity))) = (
+                        if let (Some(&(fid, _)), Some(&(thunk_fid, arity, _))) = (
                             self.declared_funcs.get(symbol),
                             self.declared_thunks.get(symbol),
                         ) {
@@ -1349,28 +1509,121 @@ impl CraneliftBackend {
                             let thunk_ref = self.module.declare_func_in_func(thunk_fid, builder.func);
                             let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
                             let arity_v = builder.ins().iconst(types::I64, arity as i64);
-                            let zero_ptr = builder.ins().iconst(types::I64, 0);
-                            let zero_cnt = builder.ins().iconst(types::I64, 0);
+                            let (upvals_ptr, upvals_cnt) = if !upvalues.is_empty() {
+                                let arr_slot = upval_array_slot.expect("upval_array_slot required");
+                                for (i, &(is_local, slot_or_idx)) in upvalues.iter().enumerate() {
+                                    let cell_ptr = if is_local {
+                                        let cv = *promoted_cells.get(&slot_or_idx).ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "Missing promoted cell for local slot {} in {}",
+                                                slot_or_idx,
+                                                func.name
+                                            )
+                                        })?;
+                                        builder.use_var(cv)
+                                    } else {
+                                        let self_var = closure_self_var.ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "Parent closure_self missing when forwarding upvalue {} in {}",
+                                                slot_or_idx,
+                                                func.name
+                                            )
+                                        })?;
+                                        let parent_ptr = builder.use_var(self_var);
+                                        let idx_v = builder.ins().iconst(types::I64, slot_or_idx as i64);
+                                        self.call_aot_rt(
+                                            builder,
+                                            "er_aot_closure_get_upvalue",
+                                            &[types::I64, types::I64],
+                                            Some(types::I64),
+                                            &[parent_ptr, idx_v],
+                                        )?
+                                        .unwrap()
+                                    };
+                                    builder.ins().stack_store(types::I64, cell_ptr, arr_slot, (i * 8) as i32);
+                                }
+                                let ptr_v = builder.ins().stack_addr(types::I64, arr_slot, 0);
+                                let cnt_v = builder.ins().iconst(types::I64, upvalues.len() as i64);
+                                (ptr_v, cnt_v)
+                            } else {
+                                (
+                                    builder.ins().iconst(types::I64, 0),
+                                    builder.ins().iconst(types::I64, 0),
+                                )
+                            };
                             let closure_val = self
                                 .call_aot_rt(
                                     builder,
                                     "er_aot_make_closure_raw",
                                     &[types::I64, types::I64, types::I64, types::I64, types::I64],
                                     Some(types::I64),
-                                    &[fn_addr, thunk_addr, arity_v, zero_ptr, zero_cnt],
+                                    &[fn_addr, thunk_addr, arity_v, upvals_ptr, upvals_cnt],
                                 )?
                                 .unwrap();
-                            builder.def_var(int_vars[*dest], closure_val);
-                            store_shadow_slot(builder, shadow_slot, *dest, closure_val);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, closure_val, true)?;
                         }
                     } else if let Some(&(fid, _)) = self.declared_funcs.get(symbol) {
                         let fn_ref = self.module.declare_func_in_func(fid, builder.func);
                         let fn_addr = builder.ins().func_addr(types::I64, fn_ref);
-                        builder.def_var(int_vars[*dest], fn_addr);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, fn_addr, false)?;
+                    }
+                }
+                EirInst::GetUpvalue { dest, upval_idx } => {
+                    if self.uses_gc_stub {
+                        let self_var = closure_self_var.ok_or_else(|| {
+                            anyhow::anyhow!("GetUpvalue without closure_self in {}", func.name)
+                        })?;
+                        let closure_self = builder.use_var(self_var);
+                        let idx_v = builder.ins().iconst(types::I64, *upval_idx as i64);
+                        let cell_ptr = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_closure_get_upvalue",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[closure_self, idx_v],
+                            )?
+                            .unwrap();
+                        let val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_get_upvalue_cell",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[cell_ptr],
+                            )?
+                            .unwrap();
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, val, true)?;
+                    }
+                }
+                EirInst::SetUpvalue { src, upval_idx } => {
+                    if self.uses_gc_stub {
+                        let val = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                        let self_var = closure_self_var.ok_or_else(|| {
+                            anyhow::anyhow!("SetUpvalue without closure_self in {}", func.name)
+                        })?;
+                        let closure_self = builder.use_var(self_var);
+                        let idx_v = builder.ins().iconst(types::I64, *upval_idx as i64);
+                        let cell_ptr = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_closure_get_upvalue",
+                                &[types::I64, types::I64],
+                                Some(types::I64),
+                                &[closure_self, idx_v],
+                            )?
+                            .unwrap();
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_set_upvalue_cell",
+                            &[types::I64, types::I64],
+                            None,
+                            &[cell_ptr, val],
+                        )?;
                     }
                 }
                 EirInst::DefineGlobal { name, src } => {
-                    let val = builder.use_var(int_vars[*src]);
+                    let val = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
                     if self.uses_gc_stub {
                         let (ptr, len) = self.emit_literal_ptr_and_len(builder, name)?;
                         self.call_aot_rt(
@@ -1389,16 +1642,16 @@ impl CraneliftBackend {
                 EirInst::GetGlobal { dest, name } => {
                     if name == "print" || name == "println" {
                         let print_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0001_u64 as i64);
-                        builder.def_var(int_vars[*dest], print_tag);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, print_tag, false)?;
                     } else if name == "serve" {
                         let serve_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0002_u64 as i64);
-                        builder.def_var(int_vars[*dest], serve_tag);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, serve_tag, false)?;
                     } else if name == "JSON" {
                         let json_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0003_u64 as i64);
-                        builder.def_var(int_vars[*dest], json_tag);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, json_tag, false)?;
                     } else if name == "gc" && self.uses_gc_stub {
                         let gc_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0005_u64 as i64);
-                        builder.def_var(int_vars[*dest], gc_tag);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, gc_tag, false)?;
                     } else if self.uses_gc_stub {
                         let (ptr, len) = self.emit_literal_ptr_and_len(builder, name)?;
                         let val = self
@@ -1410,20 +1663,23 @@ impl CraneliftBackend {
                                 &[ptr, len],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], val);
-                        store_shadow_slot(builder, shadow_slot, *dest, val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, val, true)?;
                     } else if let Some(&data_id) = self.global_data_ids.get(name) {
                         let data_ref = self.module.declare_data_in_func(data_id, builder.func);
                         let ptr = builder.ins().symbol_value(types::I64, data_ref);
                         let val = builder.ins().load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), ptr, 0);
-                        builder.def_var(int_vars[*dest], val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, val, false)?;
                     } else {
                         let zero = builder.ins().iconst(types::I64, 0);
-                        builder.def_var(int_vars[*dest], zero);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, zero, false)?;
                     }
                 }
                 EirInst::CallDynamic { dest, callee, args } => {
-                    let callee_val = builder.use_var(int_vars[*callee]);
+                    let callee_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *callee)?;
+                    let mut preloaded_args = Vec::with_capacity(args.len());
+                    for &arg_reg in args {
+                        preloaded_args.push(self.read_int_reg(builder, &int_vars, &promoted_cells, arg_reg)?);
+                    }
                     let print_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0001_u64 as i64);
                     let is_print = builder.ins().icmp(IntCC::Equal, callee_val, print_tag);
 
@@ -1469,35 +1725,29 @@ impl CraneliftBackend {
                     builder.switch_to_block(serve_block);
                     if self.uses_gc_stub {
                         if self.is_server {
-                            let cfg_val = if !args.is_empty() {
-                                builder.use_var(int_vars[args[0]])
-                            } else {
+                            let cfg_val = preloaded_args.first().copied().unwrap_or_else(|| {
                                 builder.ins().iconst(types::I64, TAG_NULL as i64)
-                            };
+                            });
                             self.call_aot_rt(builder, "er_aot_serve", &[types::I64], None, &[cfg_val])?;
                         }
                     } else if let Some(serve_fid) = self.serve_config_fid {
                         let serve_ref = self.module.declare_func_in_func(serve_fid, builder.func);
-                        let cfg_val = if !args.is_empty() {
-                            builder.use_var(int_vars[args[0]])
-                        } else {
+                        let cfg_val = preloaded_args.first().copied().unwrap_or_else(|| {
                             builder.ins().iconst(types::I64, 0)
-                        };
+                        });
                         builder.ins().call(serve_ref, &[cfg_val]);
                     }
                     let null_raw = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
                     let zero_ret = builder.ins().iconst(types::I64, null_raw);
-                    builder.def_var(int_vars[*dest], zero_ret);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, zero_ret, false)?;
                     builder.ins().jump(merge_block, &[]);
 
                     // stringify_block
                     builder.switch_to_block(stringify_block);
                     if self.uses_gc_stub {
-                        let arg_val = if !args.is_empty() {
-                            builder.use_var(int_vars[args[0]])
-                        } else {
+                        let arg_val = preloaded_args.first().copied().unwrap_or_else(|| {
                             builder.ins().iconst(types::I64, TAG_NULL as i64)
-                        };
+                        });
                         let res = self
                             .call_aot_rt(
                                 builder,
@@ -1507,32 +1757,27 @@ impl CraneliftBackend {
                                 &[arg_val],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], res);
-                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                     } else if let Some(stringify_fid) = self.json_stringify_fid {
                         let stringify_ref = self.module.declare_func_in_func(stringify_fid, builder.func);
-                        let arg_val = if !args.is_empty() {
-                            builder.use_var(int_vars[args[0]])
-                        } else {
+                        let arg_val = preloaded_args.first().copied().unwrap_or_else(|| {
                             builder.ins().iconst(types::I64, 0)
-                        };
+                        });
                         let call_inst = builder.ins().call(stringify_ref, &[arg_val]);
                         let res = builder.inst_results(call_inst)[0];
-                        builder.def_var(int_vars[*dest], res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                     } else {
                         let zero = builder.ins().iconst(types::I64, 0);
-                        builder.def_var(int_vars[*dest], zero);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, zero, false)?;
                     }
                     builder.ins().jump(merge_block, &[]);
 
                     // parse_block
                     builder.switch_to_block(parse_block);
                     if self.uses_gc_stub {
-                        let arg_val = if !args.is_empty() {
-                            builder.use_var(int_vars[args[0]])
-                        } else {
+                        let arg_val = preloaded_args.first().copied().unwrap_or_else(|| {
                             builder.ins().iconst(types::I64, TAG_NULL as i64)
-                        };
+                        });
                         let res = self
                             .call_aot_rt(
                                 builder,
@@ -1542,11 +1787,10 @@ impl CraneliftBackend {
                                 &[arg_val],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], res);
-                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                     } else {
                         let zero = builder.ins().iconst(types::I64, null_raw);
-                        builder.def_var(int_vars[*dest], zero);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, zero, false)?;
                     }
                     builder.ins().jump(merge_block, &[]);
 
@@ -1556,34 +1800,29 @@ impl CraneliftBackend {
                         self.call_aot_rt(builder, "er_aot_gc_collect", &[], None, &[])?;
                     }
                     let gc_ret = builder.ins().iconst(types::I64, null_raw);
-                    builder.def_var(int_vars[*dest], gc_ret);
-                    store_shadow_slot(builder, shadow_slot, *dest, gc_ret);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, gc_ret, true)?;
                     builder.ins().jump(merge_block, &[]);
 
                     // print_block: print all arguments cleanly matching VM formatting
                     builder.switch_to_block(print_block);
                     if self.uses_gc_stub {
-                        if args.is_empty() {
+                        if preloaded_args.is_empty() {
                             self.call_aot_rt(builder, "er_aot_print_newline", &[], None, &[])?;
-                        } else if args.len() == 1 {
-                            let arg_val = builder.use_var(int_vars[args[0]]);
-                            self.call_aot_rt(builder, "er_aot_println_val", &[types::I64], None, &[arg_val])?;
+                        } else if preloaded_args.len() == 1 {
+                            self.call_aot_rt(builder, "er_aot_println_val", &[types::I64], None, &[preloaded_args[0]])?;
                         } else {
-                            for (arg_idx, &arg_reg) in args.iter().enumerate() {
+                            for (arg_idx, &arg_val) in preloaded_args.iter().enumerate() {
                                 if arg_idx > 0 {
                                     self.call_aot_rt(builder, "er_aot_print_space", &[], None, &[])?;
                                 }
-                                let arg_val = builder.use_var(int_vars[arg_reg]);
                                 self.call_aot_rt(builder, "er_aot_print_val", &[types::I64], None, &[arg_val])?;
                             }
                             self.call_aot_rt(builder, "er_aot_print_newline", &[], None, &[])?;
                         }
                         let null_v = builder.ins().iconst(types::I64, TAG_NULL as i64);
-                        builder.def_var(int_vars[*dest], null_v);
-                        store_shadow_slot(builder, shadow_slot, *dest, null_v);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, null_v, true)?;
                     } else {
-                        for &arg_reg in args {
-                            let arg_val = builder.use_var(int_vars[arg_reg]);
+                        for &arg_val in &preloaded_args {
                             let mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000_u64 as i64);
                             let masked = builder.ins().band(arg_val, mask);
                             let str_tag = builder.ins().iconst(types::I64, 0xfff4_0000_0000_0000_u64 as i64);
@@ -1614,7 +1853,7 @@ impl CraneliftBackend {
                             builder.switch_to_block(next_arg_block);
                         }
                         let zero_ret = builder.ins().iconst(types::I64, 0);
-                        builder.def_var(int_vars[*dest], zero_ret);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, zero_ret, false)?;
                     }
                     builder.ins().jump(merge_block, &[]);
 
@@ -1637,32 +1876,26 @@ impl CraneliftBackend {
                         }
                         dyn_sig.returns.push(AbiParam::new(types::I64));
                         let sig_ref = builder.import_signature(dyn_sig);
-                        let mut arg_vals = Vec::new();
-                        for &arg_reg in args {
-                            arg_vals.push(builder.use_var(int_vars[arg_reg]));
-                        }
-                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &arg_vals);
+                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &preloaded_args);
                         let results = builder.inst_results(call_inst);
                         let raw_res = if !results.is_empty() {
                             results[0]
                         } else {
                             builder.ins().iconst(types::I64, null_raw)
                         };
-                        builder.def_var(int_vars[*dest], raw_res);
-                        store_shadow_slot(builder, shadow_slot, *dest, raw_res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, raw_res, true)?;
                         builder.ins().jump(merge_block, &[]);
 
                         builder.switch_to_block(val_call_blk);
-                        let args_ptr = if let (Some(slot), false) = (dyn_args_slot, args.is_empty()) {
-                            for (i, &arg_reg) in args.iter().enumerate() {
-                                let av = builder.use_var(int_vars[arg_reg]);
+                        let args_ptr = if let (Some(slot), false) = (dyn_args_slot, preloaded_args.is_empty()) {
+                            for (i, &av) in preloaded_args.iter().enumerate() {
                                 builder.ins().stack_store(types::I64, av, slot, (i * 8) as i32);
                             }
                             builder.ins().stack_addr(types::I64, slot, 0)
                         } else {
                             builder.ins().iconst(types::I64, 0)
                         };
-                        let arg_cnt = builder.ins().iconst(types::I64, args.len() as i64);
+                        let arg_cnt = builder.ins().iconst(types::I64, preloaded_args.len() as i64);
                         let val_res = self
                             .call_aot_rt(
                                 builder,
@@ -1672,8 +1905,7 @@ impl CraneliftBackend {
                                 &[callee_val, args_ptr, arg_cnt],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], val_res);
-                        store_shadow_slot(builder, shadow_slot, *dest, val_res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, val_res, true)?;
                         builder.ins().jump(merge_block, &[]);
                     } else {
                         let mut dyn_sig = self.module.make_signature();
@@ -1682,18 +1914,14 @@ impl CraneliftBackend {
                         }
                         dyn_sig.returns.push(AbiParam::new(types::I64));
                         let sig_ref = builder.import_signature(dyn_sig);
-                        let mut arg_vals = Vec::new();
-                        for &arg_reg in args {
-                            arg_vals.push(builder.use_var(int_vars[arg_reg]));
-                        }
-                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &arg_vals);
+                        let call_inst = builder.ins().call_indirect(sig_ref, callee_val, &preloaded_args);
                         let results = builder.inst_results(call_inst);
                         let indirect_res = if !results.is_empty() {
                             results[0]
                         } else {
                             builder.ins().iconst(types::I64, 0)
                         };
-                        builder.def_var(int_vars[*dest], indirect_res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, indirect_res, false)?;
                         builder.ins().jump(merge_block, &[]);
                     }
 
@@ -1705,7 +1933,7 @@ impl CraneliftBackend {
                         let elems_ptr = if let (Some(slot), true) = (shadow_slot, *count > 0) {
                             for i in 0..*count {
                                 let r = start_reg + i;
-                                let v = builder.use_var(int_vars[r]);
+                                let v = self.read_int_reg(builder, &int_vars, &promoted_cells, r)?;
                                 store_shadow_slot(builder, shadow_slot, r, v);
                             }
                             builder.ins().stack_addr(types::I64, slot, (*start_reg * 8) as i32)
@@ -1722,8 +1950,7 @@ impl CraneliftBackend {
                                 &[elems_ptr, cnt_val],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], arr_val);
-                        store_shadow_slot(builder, shadow_slot, *dest, arr_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, arr_val, true)?;
                     }
                 }
                 EirInst::AllocArray { dest, cap } => {
@@ -1738,14 +1965,13 @@ impl CraneliftBackend {
                                 &[cap_val],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], arr_val);
-                        store_shadow_slot(builder, shadow_slot, *dest, arr_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, arr_val, true)?;
                     }
                 }
                 EirInst::ArrayPush { arr, val } => {
                     if self.uses_gc_stub {
-                        let arr_v = builder.use_var(int_vars[*arr]);
-                        let val_v = builder.use_var(int_vars[*val]);
+                        let arr_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *arr)?;
+                        let val_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
                         self.call_aot_rt(
                             builder,
                             "er_aot_array_push",
@@ -1757,8 +1983,8 @@ impl CraneliftBackend {
                 }
                 EirInst::ArrayGet { dest, arr, index } => {
                     if self.uses_gc_stub {
-                        let arr_v = builder.use_var(int_vars[*arr]);
-                        let idx_v = builder.use_var(int_vars[*index]);
+                        let arr_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *arr)?;
+                        let idx_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *index)?;
                         let res = self
                             .call_aot_rt(
                                 builder,
@@ -1768,15 +1994,14 @@ impl CraneliftBackend {
                                 &[arr_v, idx_v],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], res);
-                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                     }
                 }
                 EirInst::ArraySet { arr, index, val } => {
                     if self.uses_gc_stub {
-                        let arr_v = builder.use_var(int_vars[*arr]);
-                        let idx_v = builder.use_var(int_vars[*index]);
-                        let val_v = builder.use_var(int_vars[*val]);
+                        let arr_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *arr)?;
+                        let idx_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *index)?;
+                        let val_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
                         self.call_aot_rt(
                             builder,
                             "er_aot_array_set",
@@ -1791,7 +2016,7 @@ impl CraneliftBackend {
                         let kv_ptr = if let (Some(slot), true) = (shadow_slot, *pair_count > 0) {
                             for i in 0..(*pair_count * 2) {
                                 let r = start_reg + i;
-                                let v = builder.use_var(int_vars[r]);
+                                let v = self.read_int_reg(builder, &int_vars, &promoted_cells, r)?;
                                 store_shadow_slot(builder, shadow_slot, r, v);
                             }
                             builder.ins().stack_addr(types::I64, slot, (*start_reg * 8) as i32)
@@ -1808,8 +2033,7 @@ impl CraneliftBackend {
                                 &[kv_ptr, cnt_val],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], obj_val);
-                        store_shadow_slot(builder, shadow_slot, *dest, obj_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, obj_val, true)?;
                     } else if let (Some(alloc_fid), Some(set_fid)) = (self.alloc_object_fid, self.object_set_fid) {
                         let alloc_ref = self.module.declare_func_in_func(alloc_fid, builder.func);
                         let set_ref = self.module.declare_func_in_func(set_fid, builder.func);
@@ -1818,11 +2042,11 @@ impl CraneliftBackend {
                         for i in 0..*pair_count {
                             let k_reg = start_reg + i * 2;
                             let v_reg = start_reg + i * 2 + 1;
-                            let k_val = builder.use_var(int_vars[k_reg]);
-                            let v_val = builder.use_var(int_vars[v_reg]);
+                            let k_val = self.read_int_reg(builder, &int_vars, &promoted_cells, k_reg)?;
+                            let v_val = self.read_int_reg(builder, &int_vars, &promoted_cells, v_reg)?;
                             builder.ins().call(set_ref, &[obj_val, k_val, v_val]);
                         }
-                        builder.def_var(int_vars[*dest], obj_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, obj_val, false)?;
                     }
                 }
                 EirInst::DefineStruct { name, fields, methods } => {
@@ -1852,7 +2076,7 @@ impl CraneliftBackend {
                         }
 
                         for (m_name, m_sym, m_arity) in methods {
-                            if let (Some(&(fid, _)), Some(&(thunk_fid, _))) = (
+                            if let (Some(&(fid, _)), Some(&(thunk_fid, _, _))) = (
                                 self.declared_funcs.get(m_sym),
                                 self.declared_thunks.get(m_sym),
                             ) {
@@ -1876,7 +2100,7 @@ impl CraneliftBackend {
                     }
                 }
                 EirInst::GetProperty { dest, obj, key } => {
-                    let obj_val = builder.use_var(int_vars[*obj]);
+                    let obj_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *obj)?;
                     if key == "stringify" || (self.uses_gc_stub && key == "parse") {
                         let json_tag = builder.ins().iconst(types::I64, 0xfff8_0000_0000_0003_u64 as i64);
                         let is_json = builder.ins().icmp(IntCC::Equal, obj_val, json_tag);
@@ -1893,7 +2117,7 @@ impl CraneliftBackend {
                             0xfff8_0000_0000_0004_u64 as i64
                         };
                         let sentinel_val = builder.ins().iconst(types::I64, sentinel);
-                        builder.def_var(int_vars[*dest], sentinel_val);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, sentinel_val, false)?;
                         builder.ins().jump(merge_prop_block, &[]);
 
                         builder.switch_to_block(normal_prop_block);
@@ -1908,8 +2132,7 @@ impl CraneliftBackend {
                                     &[obj_val, key_ptr, key_len],
                                 )?
                                 .unwrap();
-                            builder.def_var(int_vars[*dest], res);
-                            store_shadow_slot(builder, shadow_slot, *dest, res);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                         } else if let Some(get_fid) = self.object_get_fid {
                             let get_ref = self.module.declare_func_in_func(get_fid, builder.func);
                             let key_ptr = if let Some(&id) = self.string_literals.get(key) {
@@ -1920,7 +2143,7 @@ impl CraneliftBackend {
                             };
                             let call_inst = builder.ins().call(get_ref, &[obj_val, key_ptr]);
                             let res = builder.inst_results(call_inst)[0];
-                            builder.def_var(int_vars[*dest], res);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                         }
                         builder.ins().jump(merge_prop_block, &[]);
 
@@ -1936,8 +2159,7 @@ impl CraneliftBackend {
                                 &[obj_val, key_ptr, key_len],
                             )?
                             .unwrap();
-                        builder.def_var(int_vars[*dest], res);
-                        store_shadow_slot(builder, shadow_slot, *dest, res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
                     } else if let Some(get_fid) = self.object_get_fid {
                         let get_ref = self.module.declare_func_in_func(get_fid, builder.func);
                         let key_ptr = if let Some(&id) = self.string_literals.get(key) {
@@ -1948,12 +2170,12 @@ impl CraneliftBackend {
                         };
                         let call_inst = builder.ins().call(get_ref, &[obj_val, key_ptr]);
                         let res = builder.inst_results(call_inst)[0];
-                        builder.def_var(int_vars[*dest], res);
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
                     }
                 }
                 EirInst::SetProperty { obj, key, val } => {
-                    let obj_val = builder.use_var(int_vars[*obj]);
-                    let val_val = builder.use_var(int_vars[*val]);
+                    let obj_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *obj)?;
+                    let val_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
                     if self.uses_gc_stub {
                         let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, key)?;
                         self.call_aot_rt(
@@ -3705,5 +3927,230 @@ serve({{
             "Unexpected POST /echo: {}\nstdout: {}\nstderr: {}",
             echo, srv_stdout, srv_stderr
         );
+    }
+
+    #[test]
+    fn test_gc_stub_stage6_closures_and_upvalues() {
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage6_closures_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage6_closures_bin_{}", std::process::id()));
+
+        let script = r#"
+fn makeCounter(initial) {
+    let count = initial;
+    return fn() {
+        count = count + 1;
+        return count;
+    };
+}
+
+let c1 = makeCounter(10);
+print("Counter 1 call 1: " + c1());
+print("Counter 1 call 2: " + c1());
+print("Counter 1 call 3: " + c1());
+
+let c2 = makeCounter(100);
+print("Counter 2 call 1: " + c2());
+print("Counter 1 call 4: " + c1());
+
+fn makePair(initial) {
+    let value = initial;
+    let getVal = fn() {
+        return value;
+    };
+    let setVal = fn(newVal) {
+        value = newVal;
+        return value;
+    };
+    return {
+        get: getVal,
+        set: setVal
+    };
+}
+
+let pair = makePair(42);
+print("Pair get initial: " + pair.get());
+pair.set(999);
+print("Pair get updated: " + pair.get());
+
+fn level1(a) {
+    let b = a * 10;
+    return fn(c) {
+        let d = b + c;
+        return fn(e) {
+            return a + b + c + d + e;
+        };
+    };
+}
+
+let l2 = level1(2);
+let l3 = l2(3);
+print("Nested closure result (2 + 20 + 3 + 23 + 5 = 53): " + l3(5));
+
+fn makeIncrementer() {
+    let n = 0;
+    return fn() {
+        n++;
+        return n;
+    };
+}
+
+let inc = makeIncrementer();
+print("Inc 1: " + inc());
+print("Inc 2: " + inc());
+print("Inc 3: " + inc());
+
+fn outerMutateAndBool(flag) {
+    let x = 1;
+    let active = true;
+    let readBoth = fn() {
+        return x + ":" + active + ":" + flag;
+    };
+    x = 7;
+    active = false;
+    return readBoth;
+}
+let mutReader = outerMutateAndBool("ok");
+print("Outer mutated: " + mutReader());
+
+fn conditionalCapture(branch) {
+    let base = 5;
+    let getter = fn() { return base; };
+    if (branch) {
+        getter = fn() { return base * 2; };
+    }
+    base = 12;
+    return getter;
+}
+print("Cond capture: " + conditionalCapture(true)());
+
+let keptBox = makePair({ label: "survive_long_string_upvalue", hits: 0 });
+let k = 0;
+while (k < 400) {
+    let tmpClosure = makeCounter(k);
+    tmpClosure();
+    k = k + 1;
+}
+gc();
+let curObj = keptBox.get();
+curObj.hits = 88;
+print("GC upvalue: " + keptBox.get().label + "=" + keptBox.get().hits);
+print("ALL CLOSURE TESTS PASSED!");
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 6 GC stub build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute Stage 6 closure binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Stage 6 closure binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+Counter 1 call 1: 11
+Counter 1 call 2: 12
+Counter 1 call 3: 13
+Counter 2 call 1: 101
+Counter 1 call 4: 14
+Pair get initial: 42
+Pair get updated: 999
+Nested closure result (2 + 20 + 3 + 23 + 5 = 53): 53
+Inc 1: 1
+Inc 2: 2
+Inc 3: 3
+Outer mutated: 7:false:ok
+Cond capture: 24
+GC upvalue: survive_long_string_upvalue=88
+ALL CLOSURE TESTS PASSED!
+";
+        assert_eq!(stdout, expected, "Unexpected Stage 6 stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_stage6_stateful_http_closure_server() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let temp_dir = std::env::temp_dir();
+        let script_path = temp_dir.join(format!("test_gc_stage6_srv_{}.er", std::process::id()));
+        let out_path = temp_dir.join(format!("test_gc_stage6_srv_bin_{}", std::process::id()));
+        let script = format!(
+            r#"
+import {{ serve, Response }} from "std/http"
+
+let hits = 0
+serve({{
+    port: {port},
+    fetch: (req) => {{
+        hits = hits + 1
+        return Response.json({{ hits: hits, path: req.path }})
+    }}
+}})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Stage 6 server build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let mut child = Command::new(&actual_bin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stateful HTTP closure server");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let r1 = send_http(b"GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let r2 = send_http(b"GET /b HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let _ = child.kill();
+        let _ = child.wait_with_output();
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+
+        let r1 = r1.expect("first response");
+        let r2 = r2.expect("second response");
+        assert!(r1.contains("\"hits\":1") && r1.contains("\"path\":\"/a\""), "r1={}", r1);
+        assert!(r2.contains("\"hits\":2") && r2.contains("\"path\":\"/b\""), "r2={}", r2);
     }
 }

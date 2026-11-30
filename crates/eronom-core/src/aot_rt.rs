@@ -490,8 +490,9 @@ pub use crate::aot_rt_arrays::{
     er_aot_array_set, er_aot_call_value, er_aot_get_prop, er_aot_make_array, er_aot_set_prop,
 };
 pub use crate::aot_rt_objects::{
-    er_aot_make_closure_raw, er_aot_make_object, er_aot_struct_add_field,
-    er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
+    er_aot_alloc_upvalue, er_aot_closure_get_upvalue, er_aot_get_upvalue_cell,
+    er_aot_make_closure_raw, er_aot_make_object, er_aot_set_upvalue_cell,
+    er_aot_struct_add_field, er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
 };
 
 /// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
@@ -541,6 +542,10 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_call_value" => er_aot_call_value as *const (),
         "er_aot_make_object" => er_aot_make_object as *const (),
         "er_aot_make_closure_raw" => er_aot_make_closure_raw as *const (),
+        "er_aot_alloc_upvalue" => er_aot_alloc_upvalue as *const (),
+        "er_aot_get_upvalue_cell" => er_aot_get_upvalue_cell as *const (),
+        "er_aot_set_upvalue_cell" => er_aot_set_upvalue_cell as *const (),
+        "er_aot_closure_get_upvalue" => er_aot_closure_get_upvalue as *const (),
         "er_aot_struct_begin" => er_aot_struct_begin as *const (),
         "er_aot_struct_add_field" => er_aot_struct_add_field as *const (),
         "er_aot_struct_add_method" => er_aot_struct_add_method as *const (),
