@@ -151,6 +151,13 @@ pub enum BuiltinMethodId {
     ObjectValues,
     ObjectEntries,
     ObjectHasOwnProperty,
+
+    // File & HTTP Response methods
+    FileExists,
+    FileText,
+    FileJson,
+    ResponseText,
+    ResponseJson,
 }
 
 #[derive(Clone)]

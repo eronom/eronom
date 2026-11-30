@@ -71,68 +71,8 @@ pub fn native_clear_timeout(args: Vec<Value>) -> Value {
     Value::null()
 }
 
-fn perform_native_fetch(url: &str) -> Result<String, String> {
-    let url_c = std::ffi::CString::new(url).map_err(|e| e.to_string())?;
-    let mut out_body: *mut std::ffi::c_char = std::ptr::null_mut();
-    let mut out_body_len: usize = 0;
-    let mut out_err: *mut std::ffi::c_char = std::ptr::null_mut();
-
-    let rc = unsafe {
-        eronom_net::ffi::er_fetch(
-            url_c.as_ptr(),
-            &mut out_body,
-            &mut out_body_len,
-            &mut out_err,
-        )
-    };
-
-    if rc == 0 && !out_body.is_null() {
-        let slice = unsafe { std::slice::from_raw_parts(out_body as *const u8, out_body_len) };
-        let s = String::from_utf8_lossy(slice).to_string();
-        unsafe { eronom_net::ffi::er_fetch_free(out_body); }
-        Ok(s)
-    } else {
-        let err_msg = if !out_err.is_null() {
-            let c_str = unsafe { std::ffi::CStr::from_ptr(out_err) };
-            let msg = c_str.to_string_lossy().to_string();
-            unsafe { eronom_net::ffi::er_fetch_free(out_err); }
-            msg
-        } else {
-            "fetch failed".to_string()
-        };
-        Err(err_msg)
-    }
-}
-
-pub fn native_fetch_sync(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::null();
-    }
-    let url_val = args[0];
-    if !url_val.is_string() {
-        eprintln!("[FetchSync] Error: URL must be a string");
-        return Value::null();
-    }
-    let url_str = match url_val.as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::null(),
-    };
-
-    match perform_native_fetch(&url_str) {
-        Ok(body_str) => {
-            let mut map = crate::vm::gc::get_pooled_map(2);
-            let body_key = crate::vm::gc::get_or_create_string("_body");
-            let body_val = crate::vm::gc::get_or_create_string(&body_str);
-            map.insert(crate::vm::value::MapKey(Value::string(body_key)), Value::string(body_val));
-            let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Object(map));
-            Value::object(ptr)
-        }
-        Err(e) => {
-            eprintln!("[FetchSync] Error: {}", e);
-            Value::null()
-        }
-    }
-}
+pub use eronom_core::stdlib::arrays_strings::{native_array_len, native_array_push};
+pub use eronom_net::natives::{native_fetch_sync, perform_native_fetch};
 
 pub fn native_fetch_evented(args: Vec<Value>) -> Value {
     if args.is_empty() {
@@ -334,44 +274,6 @@ pub fn native_get_io_mode(_args: Vec<Value>) -> Value {
     } else {
         Value::null()
     }
-}
-
-pub fn native_array_len(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::number(0.0);
-    }
-    let arr_val = args[0];
-    if !arr_val.is_array() {
-        return Value::number(0.0);
-    }
-    let arr_ptr = arr_val.as_gc_ptr();
-    unsafe {
-        match &(*arr_ptr).data {
-            GcData::Array(arr) => Value::number(arr.len() as f64),
-            _ => Value::number(0.0),
-        }
-    }
-}
-
-pub fn native_array_push(args: Vec<Value>) -> Value {
-    if args.len() < 2 {
-        return Value::null();
-    }
-    let arr_val = args[0];
-    let elem = args[1];
-    if !arr_val.is_array() {
-        return Value::null();
-    }
-    let arr_ptr = arr_val.as_gc_ptr();
-    unsafe {
-        match &mut (*arr_ptr).data {
-            GcData::Array(arr) => {
-                arr.push(elem);
-            }
-            _ => {}
-        }
-    }
-    Value::null()
 }
 
 pub fn native_sleep(args: Vec<Value>) -> Value {

@@ -4,8 +4,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::vm::gc::{gc_alloc_string, gc_allocate, get_pooled_vec, GcData};
-use crate::vm::value::Value;
+use crate::gc::{GcData, gc_alloc_string, gc_allocate, get_pooled_vec};
+use crate::value::Value;
 
 struct ReadStreamState {
     file: File,
@@ -20,14 +20,12 @@ pub fn native_fs_open_read_stream(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::null(),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::null();
     };
 
-    let file = match File::open(Path::new(path_str)) {
-        Ok(f) => f,
-        Err(_) => return Value::null(),
+    let Ok(file) = File::open(Path::new(path_str)) else {
+        return Value::null();
     };
 
     let id = NEXT_STREAM_ID.with(|id_cell| {
@@ -128,3 +126,4 @@ pub fn native_fs_close_read_stream(args: Vec<Value>) -> Value {
     let removed = READ_STREAMS.with(|map_cell| map_cell.borrow_mut().remove(&id).is_some());
     Value::boolean(removed)
 }
+

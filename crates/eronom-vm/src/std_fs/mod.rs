@@ -1,8 +1,4 @@
-mod ops;
-mod stream;
-
-pub use ops::*;
-pub use stream::*;
+pub use eronom_core::stdlib::fs::*;
 
 use crate::vm::execute::VM;
 use crate::vm::value::Value;

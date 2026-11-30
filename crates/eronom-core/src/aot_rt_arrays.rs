@@ -590,20 +590,53 @@ fn execute_array_builtin(receiver: Value, method: BuiltinMethodId, args: &[Value
             }
             receiver
         },
-        ArraySort => unsafe {
-            if let GcData::Array(ref mut arr) = (*ptr).data {
-                arr.sort_by(|a, b| {
-                    if a.is_number() && b.is_number() {
-                        a.as_number()
-                            .partial_cmp(&b.as_number())
-                            .unwrap_or(std::cmp::Ordering::Equal)
+        ArraySort => {
+            let cb_opt = args.first().copied();
+            if let Some(cb) = cb_opt.filter(|c| c.is_function() || c.is_native_function()) {
+                let mut items: Vec<Value> = unsafe {
+                    if let GcData::Array(ref arr) = (*ptr).data {
+                        arr.clone()
                     } else {
-                        a.to_string().cmp(&b.to_string())
+                        Vec::new()
                     }
-                });
+                };
+                let len = items.len();
+                for i in 0..len {
+                    for j in 0..len.saturating_sub(1 + i) {
+                        let cmp_args = [items[j].0, items[j + 1].0];
+                        let cmp_res = with_value_roots(&items, || {
+                            Value(er_aot_call_value(cb.0, cmp_args.as_ptr(), 2))
+                        });
+                        if er_aot_has_exc() != 0 {
+                            return Value::null();
+                        }
+                        if cmp_res.is_number() && cmp_res.as_number() > 0.0 {
+                            items.swap(j, j + 1);
+                        }
+                    }
+                }
+                unsafe {
+                    if let GcData::Array(ref mut arr) = (*ptr).data {
+                        *arr = items;
+                    }
+                }
+            } else {
+                unsafe {
+                    if let GcData::Array(ref mut arr) = (*ptr).data {
+                        arr.sort_by(|a, b| {
+                            if a.is_number() && b.is_number() {
+                                a.as_number()
+                                    .partial_cmp(&b.as_number())
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            } else {
+                                a.to_string().cmp(&b.to_string())
+                            }
+                        });
+                    }
+                }
             }
             receiver
-        },
+        }
         ArrayFlat => {
             let depth = args
                 .first()
@@ -1017,6 +1050,25 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
             return er_aot_array_pop(Value::array(ptr).0);
         }
 
+        if vc.is_native_function() {
+            let func = vc.as_native_fn();
+            return func(args).0;
+        }
+
+        if vc.is_method_resolve() {
+            let promise_ptr = vc.as_gc_ptr();
+            let resolved_val = args.first().copied().unwrap_or_else(Value::null);
+            if !promise_ptr.is_null() {
+                unsafe {
+                    if let GcData::Promise(ref mut prom) = (*promise_ptr).data {
+                        prom.state = crate::gc::PromiseState::Fulfilled(resolved_val);
+                        crate::gc::gc_write_barrier(promise_ptr, &resolved_val);
+                    }
+                }
+            }
+            return Value::null().0;
+        }
+
         if let Some(res) = aot_call_object_or_closure(vc, raw_args, &args) {
             return res;
         }
@@ -1037,6 +1089,37 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
                                 | BuiltinMethodId::ObjectHasOwnProperty
                         ) {
                             return execute_object_builtin(bm.receiver, bm.method, &args).0;
+                        }
+                        if matches!(
+                            bm.method,
+                            BuiltinMethodId::FileExists
+                                | BuiltinMethodId::FileText
+                                | BuiltinMethodId::FileJson
+                        ) {
+                            let Some(fname) = crate::stdlib::file::extract_file_name(bm.receiver) else {
+                                return Value::null().0;
+                            };
+                            let arg = [alloc_aot_string(&fname)];
+                            let res = match bm.method {
+                                BuiltinMethodId::FileExists => crate::stdlib::file::native_eronom_file_exists_sync(arg.to_vec()),
+                                BuiltinMethodId::FileText => crate::stdlib::file::native_eronom_file_text_sync(arg.to_vec()),
+                                _ => crate::stdlib::file::native_eronom_file_json_sync(arg.to_vec()),
+                            };
+                            return res.0;
+                        }
+                        if matches!(
+                            bm.method,
+                            BuiltinMethodId::ResponseText | BuiltinMethodId::ResponseJson
+                        ) {
+                            let body_val = aot_get_object_prop(bm.receiver, "_body");
+                            if bm.method == BuiltinMethodId::ResponseText {
+                                return body_val.0;
+                            }
+                            let parsed = body_val
+                                .as_str()
+                                .and_then(|s| crate::json::json_parse(s))
+                                .unwrap_or_else(Value::null);
+                            return parsed.0;
                         }
                         return execute_array_builtin(bm.receiver, bm.method, &args).0;
                     }

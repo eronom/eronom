@@ -37,6 +37,32 @@ impl VM {
             ObjectKeys | ObjectValues | ObjectEntries | ObjectHasOwnProperty => {
                 execute_object_method(receiver, method, args)
             }
+            FileExists | FileText | FileJson => {
+                let name = crate::vm::er_http::get_property_helper(
+                    receiver,
+                    Value::string(crate::vm::gc::get_or_create_string("name")),
+                );
+                let res = match method {
+                    FileExists => crate::vm::er_http::native_eronom_file_exists(vec![name]),
+                    FileText => crate::vm::er_http::native_eronom_file_text(vec![name]),
+                    _ => crate::vm::er_http::native_eronom_file_json(vec![name]),
+                };
+                Ok(res)
+            }
+            ResponseText | ResponseJson => {
+                let body = crate::vm::er_http::get_property_helper(
+                    receiver,
+                    Value::string(crate::vm::gc::get_or_create_string("_body")),
+                );
+                if method == ResponseText {
+                    Ok(body)
+                } else {
+                    Ok(body
+                        .as_str()
+                        .and_then(eronom_core::json::json_parse)
+                        .unwrap_or_else(Value::null))
+                }
+            }
         }
     }
 }

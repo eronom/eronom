@@ -1,64 +1,7 @@
 use crate::vm as backend;
 use backend::Value;
 
-#[repr(C)]
-pub struct Tm {
-    pub tm_sec: std::ffi::c_int,
-    pub tm_min: std::ffi::c_int,
-    pub tm_hour: std::ffi::c_int,
-    pub tm_mday: std::ffi::c_int,
-    pub tm_mon: std::ffi::c_int,
-    pub tm_year: std::ffi::c_int,
-    pub tm_wday: std::ffi::c_int,
-    pub tm_yday: std::ffi::c_int,
-    pub tm_isdst: std::ffi::c_int,
-    #[cfg(unix)]
-    pub tm_gmtoff: std::ffi::c_long,
-    #[cfg(unix)]
-    pub tm_zone: *const std::ffi::c_char,
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    pub fn time(time: *mut std::ffi::c_long) -> std::ffi::c_long;
-    pub fn localtime_r(timep: *const std::ffi::c_long, result: *mut Tm) -> *mut Tm;
-}
-
-#[cfg(windows)]
-unsafe extern "C" {
-    pub fn _time64(time: *mut i64) -> i64;
-    pub fn _localtime64_s(result: *mut Tm, timep: *const i64) -> std::ffi::c_int;
-}
-
-pub fn get_local_time_string() -> String {
-    unsafe {
-        let mut tm_val = std::mem::zeroed::<Tm>();
-        #[cfg(unix)]
-        {
-            let mut t: std::ffi::c_long = 0;
-            time(&mut t);
-            localtime_r(&t, &mut tm_val);
-        }
-        #[cfg(windows)]
-        {
-            let mut t: i64 = 0;
-            _time64(&mut t);
-            _localtime64_s(&mut tm_val, &t);
-        }
-        let hour = tm_val.tm_hour;
-        let min = tm_val.tm_min;
-        let sec = tm_val.tm_sec;
-        let am_pm = if hour >= 12 { "PM" } else { "AM" };
-        let display_hour = if hour == 0 {
-            12
-        } else if hour > 12 {
-            hour - 12
-        } else {
-            hour
-        };
-        format!("{:02}:{:02}:{:02} {}", display_hour, min, sec, am_pm)
-    }
-}
+pub use eronom_core::stdlib::time::{native_local_time_string, native_now};
 
 pub fn native_print(args: Vec<Value>) -> Value {
     let mut outputs = Vec::new();
@@ -67,20 +10,6 @@ pub fn native_print(args: Vec<Value>) -> Value {
     }
     println!("{}", outputs.join(" "));
     Value::null()
-}
-
-pub fn native_now(_args: Vec<Value>) -> Value {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    Value::number(now as f64)
-}
-
-pub fn native_local_time_string(_args: Vec<Value>) -> Value {
-    let time_str = get_local_time_string();
-    let ptr = backend::gc::gc_alloc_string(&time_str);
-    Value::string(ptr)
 }
 
 pub fn value_to_json(val: Value) -> String {

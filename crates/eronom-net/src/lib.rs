@@ -1,2 +1,4 @@
 pub mod ffi;
+pub mod natives;
+
 pub use ffi::*;

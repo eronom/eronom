@@ -236,6 +236,27 @@ pub(crate) fn aot_get_object_prop(obj_val: Value, key_str: &str) -> Value {
             GcData::Object(map) => {
                 if let Some(&val) = map.get(&MapKey(key_val)) {
                     val
+                } else if matches!(key_str, "exists" | "text" | "json")
+                    && map
+                        .get(&MapKey(alloc_aot_string("_isFile")))
+                        .is_some_and(|v| v.as_boolean())
+                {
+                    let m = match key_str {
+                        "exists" => BuiltinMethodId::FileExists,
+                        "text" => BuiltinMethodId::FileText,
+                        _ => BuiltinMethodId::FileJson,
+                    };
+                    Value::function(gc_alloc_builtin_method(obj_val, m))
+                } else if matches!(key_str, "text" | "json")
+                    && map.contains_key(&MapKey(alloc_aot_string("_body")))
+                    && !map.contains_key(&MapKey(alloc_aot_string("req")))
+                {
+                    let m = if key_str == "json" {
+                        BuiltinMethodId::ResponseJson
+                    } else {
+                        BuiltinMethodId::ResponseText
+                    };
+                    Value::function(gc_alloc_builtin_method(obj_val, m))
                 } else if let Some(m) = object_method_from_name(key_str) {
                     Value::function(gc_alloc_builtin_method(obj_val, m))
                 } else {
@@ -251,6 +272,25 @@ pub(crate) fn aot_get_object_prop(obj_val: Value, key_str: &str) -> Value {
                         function: method_val.as_gc_ptr(),
                     }));
                     Value::function(bm_ptr)
+                } else if matches!(key_str, "exists" | "text" | "json")
+                    && s.descriptor.name.as_ref() == "File"
+                {
+                    let m = match key_str {
+                        "exists" => BuiltinMethodId::FileExists,
+                        "text" => BuiltinMethodId::FileText,
+                        _ => BuiltinMethodId::FileJson,
+                    };
+                    Value::function(gc_alloc_builtin_method(obj_val, m))
+                } else if matches!(key_str, "text" | "json")
+                    && s.get_field_by_name("_body").is_some()
+                    && s.get_field_by_name("req").is_none()
+                {
+                    let m = if key_str == "json" {
+                        BuiltinMethodId::ResponseJson
+                    } else {
+                        BuiltinMethodId::ResponseText
+                    };
+                    Value::function(gc_alloc_builtin_method(obj_val, m))
                 } else if let Some(m) = object_method_from_name(key_str) {
                     Value::function(gc_alloc_builtin_method(obj_val, m))
                 } else {

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use crate::vm::value::Value;
 use crate::vm::execute::VM;
-use crate::vm::gc::GcData;
 
 pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
@@ -100,44 +99,10 @@ pub fn parse_multipart(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
 }
 
 pub fn construct_file_object(vm: &mut VM, name: &str, type_str: &str, size: usize) -> Value {
-    let name_val = Value::string(crate::vm::gc::get_or_create_string(name));
-    let type_val = Value::string(crate::vm::gc::get_or_create_string(type_str));
-    let size_val = Value::number(size as f64);
-
-    if let Some(&desc) = vm.shapes.structs.get("File") {
-        let count = desc.field_indices.len();
-        let mut fields = crate::vm::gc::StructFields::with_len_null(count);
-
-        let name_key = crate::vm::gc::get_or_create_string("name");
-        let type_key = crate::vm::gc::get_or_create_string("type");
-        let size_key = crate::vm::gc::get_or_create_string("size");
-
-        if let Some(&idx) = desc.field_indices.get(&crate::vm::value::MapKey(Value::string(name_key))) {
-            fields[idx] = name_val;
-        }
-        if let Some(&idx) = desc.field_indices.get(&crate::vm::value::MapKey(Value::string(type_key))) {
-            fields[idx] = type_val;
-        }
-        if let Some(&idx) = desc.field_indices.get(&crate::vm::value::MapKey(Value::string(size_key))) {
-            fields[idx] = size_val;
-        }
-
-        Value::object(crate::vm::gc::gc_allocate(GcData::Struct(crate::vm::gc::GcStruct {
-            descriptor: desc,
-            fields,
-        })))
-    } else {
-        let mut map = crate::vm::gc::get_pooled_map(4);
-        let name_key = crate::vm::gc::get_or_create_string("name");
-        let type_key = crate::vm::gc::get_or_create_string("type");
-        let size_key = crate::vm::gc::get_or_create_string("size");
-        let is_file_key = crate::vm::gc::get_or_create_string("_isFile");
-
-        map.insert(crate::vm::value::MapKey(Value::string(name_key)), name_val);
-        map.insert(crate::vm::value::MapKey(Value::string(type_key)), type_val);
-        map.insert(crate::vm::value::MapKey(Value::string(size_key)), size_val);
-        map.insert(crate::vm::value::MapKey(Value::string(is_file_key)), Value::boolean(true));
-
-        Value::object(crate::vm::gc::gc_allocate(GcData::Object(map)))
-    }
+    eronom_core::stdlib::file::construct_file_object_by_shape(
+        vm.shapes.structs.get("File").copied(),
+        name,
+        type_str,
+        size,
+    )
 }

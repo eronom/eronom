@@ -1,97 +1,26 @@
-use crate::vm::value::Value;
+pub use eronom_core::stdlib::file::{
+    mime_type_for_path, native_eronom_file_exists_sync, native_eronom_file_json_sync,
+    native_eronom_file_text_sync, native_eronom_get_file_size, native_eronom_get_mime_type,
+    native_eronom_is_file,
+};
 use crate::vm::execute::VM;
+use crate::vm::value::Value;
 use super::types::*;
 pub use super::string_api::*;
 pub use super::file_write::*;
-
-pub fn native_eronom_is_file(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::boolean(false);
-    }
-    let val = args[0];
-    if val.is_object() {
-        let ptr = val.as_gc_ptr();
-        unsafe {
-            match &(*ptr).data {
-                crate::vm::gc::GcData::Struct(s) => {
-                    return Value::boolean(s.descriptor.name.as_ref() == "File");
-                }
-                crate::vm::gc::GcData::Object(map) => {
-                    let is_file_key = crate::vm::gc::get_or_create_string("_isFile");
-                    if let Some(is_file_val) = map.get(&crate::vm::value::MapKey(Value::string(is_file_key))) {
-                        return Value::boolean(is_file_val.as_boolean());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Value::boolean(false)
-}
-
-pub fn native_eronom_get_mime_type(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::null();
-    }
-    let path_val = args[0];
-    let path = match path_val.as_str() {
-        Some(s) => s,
-        None => return Value::null(),
-    };
-    
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-        
-    let mime = match ext.as_str() {
-        "json" => "application/json;charset=utf-8",
-        "html" | "htm" => "text/html;charset=utf-8",
-        "js" | "mjs" => "text/javascript;charset=utf-8",
-        "css" => "text/css;charset=utf-8",
-        "txt" => "text/plain;charset=utf-8",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        _ => "text/plain;charset=utf-8",
-    };
-    
-    let ptr = crate::vm::gc::get_or_create_string(mime);
-    Value::string(ptr)
-}
-
-pub fn native_eronom_get_file_size(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::number(0.0);
-    }
-    let path_val = args[0];
-    let path = match path_val.as_str() {
-        Some(s) => s,
-        None => return Value::number(0.0),
-    };
-    
-    let size = std::fs::metadata(path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-        
-    Value::number(size as f64)
-}
 
 pub fn native_eronom_file_exists(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::boolean(false);
     }
     let path_val = args[0];
-    let path_str = match path_val.as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::boolean(false),
+    let Some(path_str) = path_val.as_str().map(|s| s.to_string()) else {
+        return Value::boolean(false);
     };
 
     let vm_ptr = ACTIVE_VM.with(|active| active.get());
     if vm_ptr.is_null() {
-        return Value::boolean(std::path::Path::new(&path_str).exists());
+        return native_eronom_file_exists_sync(args);
     }
     let vm = unsafe { &mut *vm_ptr };
 
@@ -131,7 +60,7 @@ pub fn native_eronom_file_exists(args: Vec<Value>) -> Value {
 
         Value::null()
     } else {
-        Value::boolean(std::path::Path::new(&path_str).exists())
+        native_eronom_file_exists_sync(args)
     }
 }
 
@@ -140,16 +69,13 @@ pub fn native_eronom_file_text(args: Vec<Value>) -> Value {
         return Value::null();
     }
     let path_val = args[0];
-    let path_str = match path_val.as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::null(),
+    let Some(path_str) = path_val.as_str().map(|s| s.to_string()) else {
+        return Value::null();
     };
 
     let vm_ptr = ACTIVE_VM.with(|active| active.get());
     if vm_ptr.is_null() {
-        let content = std::fs::read_to_string(&path_str).unwrap_or_default();
-        let ptr = crate::vm::gc::get_or_create_string(&content);
-        return Value::string(ptr);
+        return native_eronom_file_text_sync(args);
     }
     let vm = unsafe { &mut *vm_ptr };
 
@@ -188,9 +114,7 @@ pub fn native_eronom_file_text(args: Vec<Value>) -> Value {
 
         Value::null()
     } else {
-        let content = std::fs::read_to_string(&path_str).unwrap_or_default();
-        let ptr = crate::vm::gc::get_or_create_string(&content);
-        Value::string(ptr)
+        native_eronom_file_text_sync(args)
     }
 }
 
@@ -199,15 +123,13 @@ pub fn native_eronom_file_json(args: Vec<Value>) -> Value {
         return Value::null();
     }
     let path_val = args[0];
-    let path_str = match path_val.as_str() {
-        Some(s) => s.to_string(),
-        None => return Value::null(),
+    let Some(path_str) = path_val.as_str().map(|s| s.to_string()) else {
+        return Value::null();
     };
 
     let vm_ptr = ACTIVE_VM.with(|active| active.get());
     if vm_ptr.is_null() {
-        let content = std::fs::read_to_string(&path_str).unwrap_or_default();
-        return crate::vm::json_parse(&content).unwrap_or(Value::null());
+        return native_eronom_file_json_sync(args);
     }
     let vm = unsafe { &mut *vm_ptr };
 
@@ -246,8 +168,7 @@ pub fn native_eronom_file_json(args: Vec<Value>) -> Value {
 
         Value::null()
     } else {
-        let content = std::fs::read_to_string(&path_str).unwrap_or_default();
-        crate::vm::json_parse(&content).unwrap_or(Value::null())
+        native_eronom_file_json_sync(args)
     }
 }
 
@@ -267,28 +188,8 @@ pub fn native_file_global(args: Vec<Value>) -> Value {
     }
     let vm = unsafe { &mut *vm_ptr };
 
-    let ext = std::path::Path::new(&path_str)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-        
-    let mime = match ext.as_str() {
-        "json" => "application/json;charset=utf-8",
-        "html" | "htm" => "text/html;charset=utf-8",
-        "js" | "mjs" => "text/javascript;charset=utf-8",
-        "css" => "text/css;charset=utf-8",
-        "txt" => "text/plain;charset=utf-8",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "svg" => "image/svg+xml",
-        _ => "text/plain;charset=utf-8",
-    };
-
-    let size = std::fs::metadata(&path_str)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let mime = mime_type_for_path(&path_str);
+    let size = std::fs::metadata(&path_str).map(|m| m.len()).unwrap_or(0);
 
     super::multipart::construct_file_object(vm, &path_str, mime, size as usize)
 }

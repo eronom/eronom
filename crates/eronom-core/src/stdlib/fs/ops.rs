@@ -3,18 +3,17 @@ use std::io::Write;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::vm::gc::{
-    gc_alloc_string, gc_allocate, get_or_create_string, get_pooled_map, get_pooled_vec, GcData,
+use crate::gc::{
+    GcData, gc_alloc_string, gc_allocate, get_or_create_string, get_pooled_map, get_pooled_vec,
 };
-use crate::vm::value::{MapKey, Value};
+use crate::value::{MapKey, Value};
 
 pub fn native_fs_read_dir(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::null(),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::null();
     };
 
     let with_types = if args.len() > 1 {
@@ -24,7 +23,8 @@ pub fn native_fs_read_dir(args: Vec<Value>) -> Value {
             unsafe {
                 if let GcData::Object(ref map) = (*args[1].as_gc_ptr()).data {
                     let key = MapKey(Value::string(get_or_create_string("withFileTypes")));
-                    map.get(&key).map_or(false, |v| v.is_boolean() && v.as_boolean())
+                    map.get(&key)
+                        .is_some_and(|v| v.is_boolean() && v.as_boolean())
                 } else {
                     false
                 }
@@ -36,10 +36,8 @@ pub fn native_fs_read_dir(args: Vec<Value>) -> Value {
         false
     };
 
-    let read_res = fs::read_dir(Path::new(path_str));
-    let entries = match read_res {
-        Ok(e) => e,
-        Err(_) => return Value::null(),
+    let Ok(entries) = fs::read_dir(Path::new(path_str)) else {
+        return Value::null();
     };
 
     let mut result_list = get_pooled_vec(16);
@@ -48,9 +46,9 @@ pub fn native_fs_read_dir(args: Vec<Value>) -> Value {
         let name = entry.file_name().to_string_lossy().to_string();
         if with_types {
             let file_type = entry.file_type().ok();
-            let is_dir = file_type.map_or(false, |ft| ft.is_dir());
-            let is_file = file_type.map_or(false, |ft| ft.is_file());
-            let is_symlink = file_type.map_or(false, |ft| ft.is_symlink());
+            let is_dir = file_type.is_some_and(|ft| ft.is_dir());
+            let is_file = file_type.is_some_and(|ft| ft.is_file());
+            let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
 
             let mut obj_map = get_pooled_map(4);
             let name_key = MapKey(Value::string(get_or_create_string("name")));
@@ -82,9 +80,8 @@ pub fn native_fs_make_dir(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
 
     let recursive = if args.len() > 1 {
@@ -94,7 +91,8 @@ pub fn native_fs_make_dir(args: Vec<Value>) -> Value {
             unsafe {
                 if let GcData::Object(ref map) = (*args[1].as_gc_ptr()).data {
                     let key = MapKey(Value::string(get_or_create_string("recursive")));
-                    map.get(&key).map_or(false, |v| v.is_boolean() && v.as_boolean())
+                    map.get(&key)
+                        .is_some_and(|v| v.is_boolean() && v.as_boolean())
                 } else {
                     false
                 }
@@ -120,9 +118,8 @@ pub fn native_fs_remove_dir(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
 
     let recursive = if args.len() > 1 {
@@ -132,7 +129,8 @@ pub fn native_fs_remove_dir(args: Vec<Value>) -> Value {
             unsafe {
                 if let GcData::Object(ref map) = (*args[1].as_gc_ptr()).data {
                     let key = MapKey(Value::string(get_or_create_string("recursive")));
-                    map.get(&key).map_or(false, |v| v.is_boolean() && v.as_boolean())
+                    map.get(&key)
+                        .is_some_and(|v| v.is_boolean() && v.as_boolean())
                 } else {
                     false
                 }
@@ -158,9 +156,8 @@ pub fn native_fs_exists(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
     Value::boolean(Path::new(path_str).exists())
 }
@@ -169,9 +166,8 @@ pub fn native_fs_stat(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::null(),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::null();
     };
 
     if let Ok(meta) = fs::metadata(Path::new(path_str)) {
@@ -229,9 +225,8 @@ pub fn native_fs_read_text(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::null(),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::null();
     };
 
     if let Ok(content) = fs::read_to_string(Path::new(path_str)) {
@@ -246,28 +241,23 @@ pub fn native_fs_write_text(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
     let content = match args[1].as_str() {
         Some(s) => s.to_string(),
         None => args[1].to_string(),
     };
 
-    match fs::write(Path::new(path_str), content) {
-        Ok(_) => Value::boolean(true),
-        Err(_) => Value::boolean(false),
-    }
+    Value::boolean(fs::write(Path::new(path_str), content).is_ok())
 }
 
 pub fn native_fs_append_text(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
     let content = match args[1].as_str() {
         Some(s) => s.to_string(),
@@ -280,10 +270,7 @@ pub fn native_fs_append_text(args: Vec<Value>) -> Value {
         .open(Path::new(path_str));
 
     match file {
-        Ok(mut f) => match f.write_all(content.as_bytes()) {
-            Ok(_) => Value::boolean(true),
-            Err(_) => Value::boolean(false),
-        },
+        Ok(mut f) => Value::boolean(f.write_all(content.as_bytes()).is_ok()),
         Err(_) => Value::boolean(false),
     }
 }
@@ -292,9 +279,8 @@ pub fn native_fs_read_binary(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::null(),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::null();
     };
 
     if let Ok(bytes) = fs::read(Path::new(path_str)) {
@@ -313,9 +299,8 @@ pub fn native_fs_write_binary(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
 
     let mut bytes = Vec::new();
@@ -334,19 +319,15 @@ pub fn native_fs_write_binary(args: Vec<Value>) -> Value {
         return Value::boolean(false);
     }
 
-    match fs::write(Path::new(path_str), bytes) {
-        Ok(_) => Value::boolean(true),
-        Err(_) => Value::boolean(false),
-    }
+    Value::boolean(fs::write(Path::new(path_str), bytes).is_ok())
 }
 
 pub fn native_fs_remove_file(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::boolean(false);
     }
-    let path_str = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(path_str) = args[0].as_str() else {
+        return Value::boolean(false);
     };
     Value::boolean(fs::remove_file(Path::new(path_str)).is_ok())
 }
@@ -355,13 +336,11 @@ pub fn native_fs_copy_file(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
     }
-    let src = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(src) = args[0].as_str() else {
+        return Value::boolean(false);
     };
-    let dest = match args[1].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(dest) = args[1].as_str() else {
+        return Value::boolean(false);
     };
     match fs::copy(Path::new(src), Path::new(dest)) {
         Ok(bytes) => Value::number(bytes as f64),
@@ -373,13 +352,12 @@ pub fn native_fs_rename(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
     }
-    let from = match args[0].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(from) = args[0].as_str() else {
+        return Value::boolean(false);
     };
-    let to = match args[1].as_str() {
-        Some(s) => s,
-        None => return Value::boolean(false),
+    let Some(to) = args[1].as_str() else {
+        return Value::boolean(false);
     };
     Value::boolean(fs::rename(Path::new(from), Path::new(to)).is_ok())
 }
+

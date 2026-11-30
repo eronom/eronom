@@ -2437,13 +2437,25 @@ impl CraneliftBackend {
                 }
                 EirInst::Await { dest, src } => {
                     let v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                    let awaited = if self.uses_gc_stub {
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_unwrap_promise",
+                            &[types::I64],
+                            Some(types::I64),
+                            &[v],
+                        )?
+                        .unwrap()
+                    } else {
+                        v
+                    };
                     self.write_int_reg(
                         builder,
                         &int_vars,
                         &promoted_cells,
                         shadow_slot,
                         *dest,
-                        v,
+                        awaited,
                         self.uses_gc_stub,
                     )?;
                 }
@@ -2743,15 +2755,25 @@ fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Opt
 
     if let Ok(cwd) = std::env::current_dir() {
         search_dirs.push(cwd.join("stubs"));
-        search_dirs.push(cwd.join("target").join("release"));
-        search_dirs.push(cwd.join("target").join("debug"));
+        if cfg!(debug_assertions) {
+            search_dirs.push(cwd.join("target").join("debug"));
+            search_dirs.push(cwd.join("target").join("release"));
+        } else {
+            search_dirs.push(cwd.join("target").join("release"));
+            search_dirs.push(cwd.join("target").join("debug"));
+        }
     }
 
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let root = std::path::Path::new(manifest_dir).join("..").join("..");
         search_dirs.push(root.join("stubs"));
-        search_dirs.push(root.join("target").join("release"));
-        search_dirs.push(root.join("target").join("debug"));
+        if cfg!(debug_assertions) {
+            search_dirs.push(root.join("target").join("debug"));
+            search_dirs.push(root.join("target").join("release"));
+        } else {
+            search_dirs.push(root.join("target").join("release"));
+            search_dirs.push(root.join("target").join("debug"));
+        }
     }
 
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
@@ -2926,7 +2948,12 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                     }
                 }
                 EirInst::DefineGlobal { name, src } => {
-                    if name == "JSON" || name == "gc" || null_regs.contains(src) {
+                    if name == "JSON"
+                        || name == "gc"
+                        || eronom_core::stdlib::is_core_stdlib_global(name)
+                        || eronom::vm::net::natives::is_net_stdlib_global(name)
+                        || null_regs.contains(src)
+                    {
                         return true;
                     }
                     if str_regs.contains(src) {
@@ -2936,7 +2963,11 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                     }
                 }
                 EirInst::GetGlobal { dest, name } => {
-                    if name == "JSON" || name == "gc" {
+                    if name == "JSON"
+                        || name == "gc"
+                        || eronom_core::stdlib::is_core_stdlib_global(name)
+                        || eronom::vm::net::natives::is_net_stdlib_global(name)
+                    {
                         return true;
                     }
                     str_regs.remove(dest);
@@ -3012,8 +3043,14 @@ pub fn build_cranelift_binary(
     let is_server = eir_module.functions.iter().any(|f| {
         f.instructions.iter().any(|i| matches!(i, EirInst::GetGlobal { name, .. } if name == "serve" || name == "er_http_create_server"))
     });
+    let needs_net_stub = is_server
+        || eir_module.functions.iter().any(|f| {
+            f.instructions.iter().any(|i| {
+                matches!(i, EirInst::GetGlobal { name, .. } if eronom::vm::net::natives::is_net_stdlib_global(name))
+            })
+        });
 
-    let uses_gc_stub = is_server || eir_requires_gc_stub(&eir_module);
+    let uses_gc_stub = needs_net_stub || eir_requires_gc_stub(&eir_module);
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -3029,7 +3066,7 @@ pub fn build_cranelift_binary(
     let target_triple = backend.target_triple.clone();
 
     if uses_gc_stub {
-        let stub_path = if is_server {
+        let stub_path = if needs_net_stub {
             find_http_gc_stub(&target_triple).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub` or set ERONOM_HTTP_GC_STUB_PATH.",
@@ -4712,5 +4749,318 @@ CallbackErr:cb-boom
 RuntimeErr:true
 ";
         assert_eq!(stdout, expected, "Unexpected Stage 7 exc stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_shared_core_stdlib_and_test_suite_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_shared_stdlib_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_shared_stdlib_bin_{}", pid));
+        let io_file = temp_dir.join(format!("er_aot_io_file_{}.txt", pid)).to_string_lossy().replace('\\', "/");
+        let copy_file = temp_dir.join(format!("er_aot_io_copy_{}.txt", pid)).to_string_lossy().replace('\\', "/");
+        let fs_file = temp_dir.join(format!("er_aot_fs_file_{}.txt", pid)).to_string_lossy().replace('\\', "/");
+
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let io_import = std_dir.join("io.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let fs_import = std_dir.join("fs.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let path_import = std_dir.join("path.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let json_import = std_dir.join("json.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let env_import = std_dir.join("env.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let proc_import = std_dir.join("process.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        let test_import = std_dir.join("test.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+
+        let script = format!(
+            r#"
+import {{ Io, file, write }} from "{io_import}"
+import {{ writeText, readText, exists, removeFile }} from "{fs_import}"
+import {{ join, basename, extname }} from "{path_import}"
+import {{ parse, stringify }} from "{json_import}"
+import {{ env }} from "{env_import}"
+import {{ process }} from "{proc_import}"
+import {{ describe, test, assertEqual, assertTrue, runTests }} from "{test_import}"
+
+let list = [10, 20]
+arrayPush(list, 30)
+print("arr:" + arrayLen(list) + ":" + stringIncludes("eronom-aot", "aot") + ":" + stringSplit("a,b,c", ",").join("-"))
+print("time_ok:" + (now() > 0) + ":local=" + (localTimeString().length > 0))
+print("mode:" + Io.getMode())
+
+let ioBytes = write("{io_file}", "hello-io")
+let f = file("{io_file}")
+print("io:" + ioBytes + ":" + f.exists() + ":" + f.text())
+let cpBytes = write("{copy_file}", f)
+print("copy:" + cpBytes + ":" + file("{copy_file}").text())
+let fut = Io.spawn(() => "spawn-ok:" + f.text(), [])
+print("spawn:" + Io.wait(fut))
+
+writeText("{fs_file}", stringify({{ v: 99 }}))
+let parsed = parse(readText("{fs_file}"))
+print("fs_json:" + exists("{fs_file}") + ":" + parsed.v + ":" + stringify({{ k: 1 }}))
+removeFile("{fs_file}")
+removeFile("{io_file}")
+removeFile("{copy_file}")
+
+print("path:" + join("alpha", "beta", "../gamma.er") + ":" + basename("/tmp/app.er") + ":" + extname("app.er"))
+env.set("ER_AOT_SHARED_VAR", "val123")
+print("sys:" + env.get("ER_AOT_SHARED_VAR") + ":" + (process.pid > 0) + ":" + process.platform)
+
+describe("Core Stdlib AOT", () => {{
+  test("passes assertions", () => {{
+    assertEqual([1, 2, 3].map(x => x * 2), [2, 4, 6])
+    assertTrue(true)
+  }})
+}})
+let summary = runTests()
+print("tests_summary:" + summary.total + ":" + summary.passed + ":" + summary.failed + ":" + summary.success)
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Shared stdlib AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute shared stdlib binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        let _ = std::fs::remove_file(&io_file);
+        let _ = std::fs::remove_file(&copy_file);
+        let _ = std::fs::remove_file(&fs_file);
+
+        assert!(
+            out.status.success(),
+            "Shared stdlib binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        for expected_line in [
+            "arr:3:true:a-b-c",
+            "time_ok:true:local=true",
+            "mode:threaded",
+            "io:8:true:hello-io",
+            "copy:8:hello-io",
+            "spawn:spawn-ok:hello-io",
+            "fs_json:true:99:{\"k\":1}",
+            "path:alpha/gamma.er:app.er:.er",
+            "tests_summary:1:1:0:true",
+        ] {
+            assert!(
+                stdout.contains(expected_line),
+                "Missing expected line '{}' in stdout:\n{}",
+                expected_line,
+                stdout
+            );
+        }
+        assert!(stdout.contains("sys:val123:true:"), "Unexpected sys line in:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_crypto_selects_http_stub_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_crypto_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_crypto_bin_{}", pid));
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let crypto_import = std_dir.join("crypto.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+
+        let script = format!(
+            r#"
+import {{ sha256, hmacSha256, timingSafeEqual, randomUUID }} from "{crypto_import}"
+
+print("sha:" + sha256("hello"))
+print("hmac:" + hmacSha256("key", "The quick brown fox jumps over the lazy dog"))
+print("eq:" + timingSafeEqual("abc", "abc") + ":" + timingSafeEqual("abc", "abd"))
+let id = randomUUID()
+print("uuid:" + id.length + ":" + id.charAt(14))
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Crypto AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute crypto binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Crypto binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+sha:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+hmac:f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+eq:true:false
+uuid:36:4
+";
+        assert_eq!(stdout, expected, "Unexpected crypto stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_gc_stub_router_and_outbound_fetch_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock outbound port");
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = mock_listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = r#"{"ok":true,"msg":"healthy"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let http_import = std_dir.join("http.er").canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_router_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_router_bin_{}", pid));
+        let script = format!(
+            r#"
+import {{ router }} from "{http_import}"
+
+let app = router()
+
+app.use((c) => {{
+    c.header("X-Framework", "eronom-aot")
+}})
+
+app.get("/health", (c) => {{
+    return c.text("healthy")
+}})
+
+app.get("/users/:id", (c) => {{
+    let tag = c.req.queryParam("tag")
+    let agent = c.req.header("x-test-hdr")
+    c.status(201)
+    return c.json({{ id: c.req.params.id, tag: tag, hdr: agent }})
+}})
+
+app.get("/loopback", (c) => {{
+    let res = fetch("http://127.0.0.1:{mock_port}/remote")
+    let raw = res.text()
+    let parsed = res.json()
+    return c.json({{ raw: raw, ok: parsed.ok, msg: parsed.msg }})
+}})
+
+app.listen({port})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Router AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let mut child = Command::new(&actual_bin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn router HTTP server");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let r_user = send_http(
+            b"GET /users/42?tag=alpha HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Test-Hdr: eronom-client\r\nConnection: close\r\n\r\n",
+        );
+        let r_loopback = send_http(
+            b"GET /loopback HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let r_404 = send_http(
+            b"GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        let _ = child.kill();
+        let _ = child.wait_with_output();
+        let _ = mock_handle.join();
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+
+        let r_user = r_user.expect("GET /users/:id response");
+        let r_loopback = r_loopback.expect("GET /loopback response");
+        let r_404 = r_404.expect("GET /missing response");
+
+        assert!(
+            r_user.contains("201")
+                && r_user.to_ascii_lowercase().contains("x-framework: eronom-aot")
+                && r_user.contains("\"id\":\"42\"")
+                && r_user.contains("\"tag\":\"alpha\"")
+                && r_user.contains("\"hdr\":\"eronom-client\""),
+            "Unexpected /users/:id response:\n{}",
+            r_user
+        );
+        assert!(
+            r_loopback.contains("200")
+                && r_loopback.contains("\"ok\":true")
+                && r_loopback.contains("\"msg\":\"healthy\""),
+            "Unexpected /loopback response:\n{}",
+            r_loopback
+        );
+        assert!(
+            r_404.contains("404") && r_404.contains("Not Found"),
+            "Unexpected /missing response:\n{}",
+            r_404
+        );
     }
 }

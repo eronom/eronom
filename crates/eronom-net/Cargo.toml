@@ -3,5 +3,8 @@ name = "eronom-net"
 version = "0.9.4"
 edition = "2024"
 
+[dependencies]
+eronom-core = { path = "../eronom-core" }
+
 [build-dependencies]
 cc = "1.0"

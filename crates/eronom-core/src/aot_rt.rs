@@ -4,6 +4,7 @@
 
 use std::cell::UnsafeCell;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use fnv::FnvHashMap;
 
 use crate::alloc::{collect_allocator_memory, init_allocator_options};
@@ -13,6 +14,16 @@ use crate::gc::{
 };
 use crate::json::{json_parse, json_stringify};
 use crate::value::{MapKey, Value, ADD_SCRATCH, push_positive_integer};
+
+/// Optional stub-provided resolver for extra stdlib globals (such as networking & crypto).
+pub type AotGlobalResolverFn = fn(&str) -> Option<(Value, bool)>;
+
+static AOT_GLOBAL_RESOLVER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Installs an external host global resolver consulted by `er_aot_get_global`.
+pub fn set_aot_global_resolver(resolver: AotGlobalResolverFn) {
+    AOT_GLOBAL_RESOLVER.store(resolver as *mut (), Ordering::SeqCst);
+}
 
 struct AotRuntimeState {
     shadow_frames: Vec<(*const u64, usize)>,
@@ -54,6 +65,10 @@ pub(crate) fn register_aot_struct_shape(name: &str, descriptor: ShapePtr) {
         }
         state.structs.insert(name.to_string(), descriptor);
     });
+}
+
+pub(crate) fn find_aot_struct_by_name(name: &str) -> Option<ShapePtr> {
+    with_aot_state(|state| state.structs.get(name).copied())
 }
 
 pub(crate) fn find_matching_aot_struct(keys: &[Value]) -> Option<(ShapePtr, Vec<usize>)> {
@@ -244,18 +259,54 @@ pub extern "C" fn er_aot_set_global(name_ptr: *const u8, name_len: usize, val: u
     });
 }
 
-/// Reads an AOT global variable by name bytes, returning `TAG_NULL` when undefined.
+/// Reads an AOT global variable by name bytes, falling back to host/core stdlib natives before `TAG_NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_get_global(name_ptr: *const u8, name_len: usize) -> u64 {
     let key = Value(er_aot_alloc_str(name_ptr, name_len));
-    with_aot_state(|state| {
-        state
-            .globals
-            .get(&MapKey(key))
-            .copied()
-            .unwrap_or_else(Value::null)
-            .0
-    })
+    if let Some(existing) = with_aot_state(|state| state.globals.get(&MapKey(key)).copied()) {
+        return existing.0;
+    }
+
+    let name_str = unsafe { bytes_to_str(name_ptr, name_len) };
+    let host_ptr = AOT_GLOBAL_RESOLVER.load(Ordering::SeqCst);
+    let resolved = if !host_ptr.is_null() {
+        let resolver: AotGlobalResolverFn = unsafe { std::mem::transmute(host_ptr) };
+        resolver(name_str)
+    } else {
+        None
+    }
+    .or_else(|| crate::stdlib::resolve_core_stdlib_global(name_str));
+
+    if let Some((val, should_cache)) = resolved {
+        if should_cache {
+            with_aot_state(|state| {
+                state.globals.insert(MapKey(key), val);
+            });
+        }
+        return val.0;
+    }
+
+    Value::null().0
+}
+
+/// Unwraps a fulfilled `GcData::Promise` value for AOT `await`, passing non-promise values through.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_unwrap_promise(val: u64) -> u64 {
+    let v = Value(val);
+    if v.is_promise() {
+        let ptr = v.as_gc_ptr();
+        if !ptr.is_null() {
+            unsafe {
+                if let crate::gc::GcData::Promise(ref prom) = (*ptr).data {
+                    if let crate::gc::PromiseState::Fulfilled(inner) = prom.state {
+                        return inner.0;
+                    }
+                }
+            }
+        }
+        return Value::null().0;
+    }
+    val
 }
 
 /// Prints a NaN-boxed `Value` to stdout without a trailing newline.
@@ -544,6 +595,7 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_intern_str" => er_aot_intern_str as *const (),
         "er_aot_set_global" => er_aot_set_global as *const (),
         "er_aot_get_global" => er_aot_get_global as *const (),
+        "er_aot_unwrap_promise" => er_aot_unwrap_promise as *const (),
         "er_aot_print_val" => er_aot_print_val as *const (),
         "er_aot_println_val" => er_aot_println_val as *const (),
         "er_aot_print_space" => er_aot_print_space as *const (),
@@ -650,6 +702,40 @@ mod tests {
         }
 
         er_aot_pop_roots();
+        er_aot_cleanup();
+    }
+
+    #[test]
+    fn test_aot_core_stdlib_global_lookup_and_invocation() {
+        use crate::aot_rt_arrays::{er_aot_call_value, er_aot_get_prop, er_aot_make_array};
+        er_aot_init();
+
+        let now_fn = er_aot_get_global(b"now".as_ptr(), 3);
+        let now_val = Value(er_aot_call_value(now_fn, std::ptr::null(), 0));
+        assert!(now_val.is_number() && now_val.as_number() > 0.0);
+
+        let arr = er_aot_make_array(std::ptr::null(), 0);
+        let push_fn = er_aot_get_global(b"arrayPush".as_ptr(), 9);
+        let len_fn = er_aot_get_global(b"arrayLen".as_ptr(), 8);
+        let elem = Value::number(42.0).0;
+        let push_args = [arr, elem];
+        er_aot_call_value(push_fn, push_args.as_ptr(), 2);
+        let len_res = Value(er_aot_call_value(len_fn, &arr as *const u64, 1));
+        assert_eq!(len_res.as_number(), 1.0);
+
+        let env_obj_1 = er_aot_get_global(b"env".as_ptr(), 3);
+        let env_obj_2 = er_aot_get_global(b"env".as_ptr(), 3);
+        assert_eq!(env_obj_1, env_obj_2, "env singleton must stay GC-rooted and cached");
+
+        er_aot_gc_collect();
+        let set_fn = er_aot_get_prop(env_obj_1, b"set".as_ptr(), 3);
+        let get_fn = er_aot_get_prop(env_obj_1, b"get".as_ptr(), 3);
+        let k = alloc_aot_string("ERONOM_AOT_CORE_TEST_KEY").0;
+        let v = alloc_aot_string("shared_value").0;
+        er_aot_call_value(set_fn, [k, v].as_ptr(), 2);
+        let read_back = Value(er_aot_call_value(get_fn, &k as *const u64, 1));
+        assert_eq!(read_back.as_str(), Some("shared_value"));
+
         er_aot_cleanup();
     }
 }

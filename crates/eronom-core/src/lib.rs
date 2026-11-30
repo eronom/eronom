@@ -9,6 +9,7 @@ pub mod gc;
 pub mod hooks;
 pub mod json;
 pub mod shape;
+pub mod stdlib;
 pub mod value;
 
 // Re-export key structures

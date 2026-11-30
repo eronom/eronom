@@ -754,6 +754,7 @@ name = "eronom-net"
 version = "0.9.4"
 dependencies = [
  "cc",
+ "eronom-core",
 ]
 
 [[package]]
