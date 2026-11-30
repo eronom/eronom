@@ -312,6 +312,16 @@ pub struct GcClosure {
     pub upvalues: Vec<*mut GcObject>,
 }
 
+/// Ahead-of-time compiled native closure metadata and captured upvalue cells.
+#[repr(C)]
+#[derive(Clone)]
+pub struct GcNativeClosure {
+    pub fn_ptr: *const std::ffi::c_void,
+    pub thunk_ptr: *const std::ffi::c_void,
+    pub arity: usize,
+    pub upvalues: Vec<*mut GcObject>,
+}
+
 #[repr(C)]
 #[derive(Clone)]
 pub struct GcInlineString {
@@ -350,6 +360,7 @@ pub enum GcData {
     BuiltinMethod(GcBuiltinMethod),
     StructConstructor(ShapePtr),
     Closure(GcClosure),
+    NativeClosure(GcNativeClosure),
     Upvalue(GcUpvalue),
 }
 

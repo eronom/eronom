@@ -1,0 +1,492 @@
+//! Standalone C-ABI runtime helpers for ahead-of-time compiled binaries.
+//! Exposes `eronom-core` GC, MiMalloc pooling, NaN-boxed `Value` operations,
+//! shadow-stack root tracking, and symbol resolution for `eronom-gc-stub`.
+
+use std::cell::UnsafeCell;
+use std::fmt::Write as _;
+use fnv::FnvHashMap;
+
+use crate::alloc::{collect_allocator_memory, init_allocator_options};
+use crate::gc::{
+    gc_clear_string_cache, gc_collect_aot, gc_free_all, gc_mark_value, gc_trigger_aot,
+    intern_string,
+};
+use crate::json::{json_parse, json_stringify};
+use crate::value::{MapKey, Value, ADD_SCRATCH, push_positive_integer};
+
+struct AotRuntimeState {
+    shadow_frames: Vec<(*const u64, usize)>,
+    globals: FnvHashMap<MapKey, Value>,
+    interned_literals: FnvHashMap<(usize, usize), Value>,
+    exc_pending: bool,
+    exc_value: Value,
+}
+
+impl AotRuntimeState {
+    fn new() -> Self {
+        Self {
+            shadow_frames: Vec::with_capacity(64),
+            globals: FnvHashMap::default(),
+            interned_literals: FnvHashMap::default(),
+            exc_pending: false,
+            exc_value: Value::null(),
+        }
+    }
+}
+
+thread_local! {
+    static AOT_STATE: UnsafeCell<AotRuntimeState> = UnsafeCell::new(AotRuntimeState::new());
+}
+
+#[inline(always)]
+fn with_aot_state<R>(f: impl FnOnce(&mut AotRuntimeState) -> R) -> R {
+    AOT_STATE.with(|cell| unsafe { f(&mut *cell.get()) })
+}
+
+/// Marks all active AOT shadow-stack frames, globals, interned literals, and pending exceptions.
+pub fn mark_aot_roots() {
+    with_aot_state(|state| {
+        for &(ptr, len) in &state.shadow_frames {
+            if !ptr.is_null() && len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                for &raw in slice {
+                    let val = Value(raw);
+                    gc_mark_value(&val);
+                }
+            }
+        }
+        for (key, val) in &state.globals {
+            gc_mark_value(&key.0);
+            gc_mark_value(val);
+        }
+        for val in state.interned_literals.values() {
+            gc_mark_value(val);
+        }
+        if state.exc_pending {
+            gc_mark_value(&state.exc_value);
+        }
+    });
+}
+
+/// Clears AOT shadow stack, globals, cached literal strings, and exception state.
+pub fn reset_aot_rt() {
+    with_aot_state(|state| {
+        state.shadow_frames.clear();
+        state.globals.clear();
+        state.interned_literals.clear();
+        state.exc_pending = false;
+        state.exc_value = Value::null();
+    });
+}
+
+#[inline(always)]
+unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
+    if ptr.is_null() || len == 0 {
+        return "";
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(slice).unwrap_or("")
+}
+
+#[inline(always)]
+fn append_formatted_value(buf: &mut String, val: Value) {
+    if val.is_string() {
+        if let Some(s) = val.as_str() {
+            buf.push_str(s);
+        }
+    } else if val.is_number() {
+        let n = val.as_number();
+        if n >= 0.0 && n == n.trunc() && n < 1.8446744073709552e19 {
+            push_positive_integer(buf, n as u64);
+        } else {
+            let _ = write!(buf, "{}", n);
+        }
+    } else {
+        let _ = write!(buf, "{}", val);
+    }
+}
+
+#[inline(always)]
+fn alloc_aot_string(s: &str) -> Value {
+    if let Some(inline) = Value::inline_string(s) {
+        inline
+    } else {
+        Value::string(intern_string(s))
+    }
+}
+
+/// Initializes allocator tuning and resets AOT runtime state.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_init() {
+    init_allocator_options();
+    gc_clear_string_cache();
+    reset_aot_rt();
+}
+
+/// Releases all AOT globals, GC objects, and pooled allocator pages.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_cleanup() {
+    gc_free_all();
+    collect_allocator_memory(true);
+}
+
+/// Pushes a caller shadow-stack slice of NaN-boxed `Value` slots onto the GC root stack.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_push_roots(slots_ptr: *const u64, count: usize) {
+    with_aot_state(|state| {
+        state.shadow_frames.push((slots_ptr, count));
+    });
+}
+
+/// Pops the topmost AOT shadow-stack frame on function exit.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_pop_roots() {
+    with_aot_state(|state| {
+        state.shadow_frames.pop();
+    });
+}
+
+/// Polls `GC_NEEDS_STEP` at safepoints and runs a full GC cycle when threshold is reached.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_gc_safepoint() {
+    gc_trigger_aot();
+}
+
+/// Forces a complete GC collection cycle using active AOT roots.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_gc_collect() {
+    gc_collect_aot();
+}
+
+/// Interns a constant UTF-8 slice into a rooted NaN-boxed `Value` string.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_intern_str(ptr: *const u8, len: usize) -> u64 {
+    if ptr.is_null() || len == 0 {
+        return Value::inline_string("").unwrap().0;
+    }
+    let key = (ptr as usize, len);
+    if let Some(cached) = with_aot_state(|state| state.interned_literals.get(&key).copied()) {
+        return cached.0;
+    }
+    let s = unsafe { bytes_to_str(ptr, len) };
+    let val = alloc_aot_string(s);
+    with_aot_state(|state| {
+        state.interned_literals.insert(key, val);
+    });
+    val.0
+}
+
+/// Defines or updates an AOT global variable keyed by name bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_set_global(name_ptr: *const u8, name_len: usize, val: u64) {
+    let name_val = Value(er_aot_intern_str(name_ptr, name_len));
+    with_aot_state(|state| {
+        state.globals.insert(MapKey(name_val), Value(val));
+    });
+}
+
+/// Reads an AOT global variable by name bytes, returning `TAG_NULL` when undefined.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_get_global(name_ptr: *const u8, name_len: usize) -> u64 {
+    let key = Value(er_aot_intern_str(name_ptr, name_len));
+    with_aot_state(|state| {
+        state
+            .globals
+            .get(&MapKey(key))
+            .copied()
+            .unwrap_or_else(Value::null)
+            .0
+    })
+}
+
+/// Prints a NaN-boxed `Value` to stdout without a trailing newline.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_print_val(val: u64) {
+    print!("{}", Value(val));
+}
+
+/// Prints a NaN-boxed `Value` followed by a newline to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_println_val(val: u64) {
+    println!("{}", Value(val));
+}
+
+/// Prints a single newline to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_print_newline() {
+    println!();
+}
+
+/// Concatenates any two NaN-boxed `Value` operands into a GC-managed string `Value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_str_concat(a: u64, b: u64) -> u64 {
+    let va = Value(a);
+    let vb = Value(b);
+    let out = ADD_SCRATCH.with(|scratch| {
+        let mut s = scratch.borrow_mut();
+        s.clear();
+        append_formatted_value(&mut s, va);
+        append_formatted_value(&mut s, vb);
+        alloc_aot_string(s.as_str())
+    });
+    out.0
+}
+
+/// Performs dynamic `Add` (numeric addition or string concatenation).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_add(a: u64, b: u64) -> u64 {
+    let va = Value(a);
+    let vb = Value(b);
+    if va.is_number() && vb.is_number() {
+        Value::number(va.as_number() + vb.as_number()).0
+    } else if va.is_string() || vb.is_string() {
+        er_aot_str_concat(a, b)
+    } else {
+        Value::null().0
+    }
+}
+
+/// Performs numeric subtraction on NaN-boxed `Value` operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_sub(a: u64, b: u64) -> u64 {
+    let (va, vb) = (Value(a), Value(b));
+    if va.is_number() && vb.is_number() {
+        Value::number(va.as_number() - vb.as_number()).0
+    } else {
+        Value::null().0
+    }
+}
+
+/// Performs numeric multiplication on NaN-boxed `Value` operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_mul(a: u64, b: u64) -> u64 {
+    let (va, vb) = (Value(a), Value(b));
+    if va.is_number() && vb.is_number() {
+        Value::number(va.as_number() * vb.as_number()).0
+    } else {
+        Value::null().0
+    }
+}
+
+/// Performs numeric division on NaN-boxed `Value` operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_div(a: u64, b: u64) -> u64 {
+    let (va, vb) = (Value(a), Value(b));
+    if va.is_number() && vb.is_number() {
+        Value::number(va.as_number() / vb.as_number()).0
+    } else {
+        Value::null().0
+    }
+}
+
+/// Performs numeric modulo on NaN-boxed `Value` operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_mod(a: u64, b: u64) -> u64 {
+    let (va, vb) = (Value(a), Value(b));
+    if va.is_number() && vb.is_number() {
+        Value::number(va.as_number() % vb.as_number()).0
+    } else {
+        Value::null().0
+    }
+}
+
+/// Compares two NaN-boxed `Value` instances for equality and returns `TAG_TRUE` or `TAG_FALSE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_eq(a: u64, b: u64) -> u64 {
+    Value::boolean(Value(a) == Value(b)).0
+}
+
+/// Compares two numeric NaN-boxed values (`0: <`, `1: <=`, `2: >`, `3: >=`) returning `TAG_TRUE`/`TAG_FALSE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_cmp(a: u64, b: u64, op: i32) -> u64 {
+    let (va, vb) = (Value(a), Value(b));
+    if !va.is_number() || !vb.is_number() {
+        return Value::boolean(false).0;
+    }
+    let (na, nb) = (va.as_number(), vb.as_number());
+    let res = match op {
+        0 => na < nb,
+        1 => na <= nb,
+        2 => na > nb,
+        3 => na >= nb,
+        _ => false,
+    };
+    Value::boolean(res).0
+}
+
+/// Executes integer bitwise operators (`0: &`, `1: |`, `2: ^`, `3: <<`, `4: >>`, `5: ~`) on `Value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_val_bitop(a: u64, b: u64, op: i32) -> u64 {
+    let va = Value(a);
+    let vb = Value(b);
+    if !va.is_number() || (op != 5 && !vb.is_number()) {
+        return Value::null().0;
+    }
+    let ia = va.as_number() as i64;
+    let ib = if op == 5 { 0 } else { vb.as_number() as i64 };
+    let res = match op {
+        0 => ia & ib,
+        1 => ia | ib,
+        2 => ia ^ ib,
+        3 => ia.wrapping_shl((ib as u32) & 63),
+        4 => ia.wrapping_shr((ib as u32) & 63),
+        5 => !ia,
+        _ => 0,
+    };
+    Value::number(res as f64).0
+}
+
+/// Returns `1` if `val` is truthy (`val != TAG_FALSE && val != TAG_NULL` and non-zero for numbers), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_is_truthy(val: u64) -> i64 {
+    let v = Value(val);
+    if !v.is_truthy() {
+        return 0;
+    }
+    if v.is_number() {
+        let n = v.as_number();
+        return if n != 0.0 && !n.is_nan() { 1 } else { 0 };
+    }
+    1
+}
+
+/// Serializes any NaN-boxed `Value` to a JSON string `Value` using `eronom-core::json`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_json_stringify(val: u64) -> u64 {
+    let s = json_stringify(Value(val), None);
+    alloc_aot_string(&s).0
+}
+
+/// Parses a JSON string `Value` into an `eronom-core` `Value` (`TAG_NULL` on parse failure).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_json_parse(val: u64) -> u64 {
+    let v = Value(val);
+    let Some(s) = v.as_str() else {
+        return Value::null().0;
+    };
+    json_parse(s).unwrap_or_else(Value::null).0
+}
+
+/// Marks a thrown exception pending for AOT stack unwinding.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_throw(val: u64) {
+    with_aot_state(|state| {
+        state.exc_pending = true;
+        state.exc_value = Value(val);
+    });
+}
+
+/// Returns `1` when an AOT exception is currently pending, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_has_exc() -> i64 {
+    with_aot_state(|state| i64::from(state.exc_pending))
+}
+
+/// Clears and returns the pending AOT exception `Value` (or `TAG_NULL` if none).
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_take_exc() -> u64 {
+    with_aot_state(|state| {
+        if state.exc_pending {
+            state.exc_pending = false;
+            let val = state.exc_value;
+            state.exc_value = Value::null();
+            val.0
+        } else {
+            Value::null().0
+        }
+    })
+}
+
+/// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
+pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
+    let addr = match name {
+        "er_aot_init" => er_aot_init as *const (),
+        "er_aot_cleanup" => er_aot_cleanup as *const (),
+        "er_aot_push_roots" => er_aot_push_roots as *const (),
+        "er_aot_pop_roots" => er_aot_pop_roots as *const (),
+        "er_aot_gc_safepoint" => er_aot_gc_safepoint as *const (),
+        "er_aot_gc_collect" => er_aot_gc_collect as *const (),
+        "er_aot_intern_str" => er_aot_intern_str as *const (),
+        "er_aot_set_global" => er_aot_set_global as *const (),
+        "er_aot_get_global" => er_aot_get_global as *const (),
+        "er_aot_print_val" => er_aot_print_val as *const (),
+        "er_aot_println_val" => er_aot_println_val as *const (),
+        "er_aot_print_newline" => er_aot_print_newline as *const (),
+        "er_aot_str_concat" => er_aot_str_concat as *const (),
+        "er_aot_val_add" => er_aot_val_add as *const (),
+        "er_aot_val_sub" => er_aot_val_sub as *const (),
+        "er_aot_val_mul" => er_aot_val_mul as *const (),
+        "er_aot_val_div" => er_aot_val_div as *const (),
+        "er_aot_val_mod" => er_aot_val_mod as *const (),
+        "er_aot_val_eq" => er_aot_val_eq as *const (),
+        "er_aot_val_cmp" => er_aot_val_cmp as *const (),
+        "er_aot_val_bitop" => er_aot_val_bitop as *const (),
+        "er_aot_is_truthy" => er_aot_is_truthy as *const (),
+        "er_aot_json_stringify" => er_aot_json_stringify as *const (),
+        "er_aot_json_parse" => er_aot_json_parse as *const (),
+        "er_aot_throw" => er_aot_throw as *const (),
+        "er_aot_has_exc" => er_aot_has_exc as *const (),
+        "er_aot_take_exc" => er_aot_take_exc as *const (),
+        _ => return None,
+    };
+    Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::{GcData, gc_allocate, gc_with_state};
+
+    #[test]
+    fn test_aot_shadow_stack_preserves_live_objects_on_collect() {
+        er_aot_init();
+        let kept_str = alloc_aot_string("kept_aot_long_string_value");
+        let _dead_str = Value::string(crate::gc::gc_alloc_string("dead_aot_long_string_value"));
+        let frame = [kept_str.0];
+        er_aot_push_roots(frame.as_ptr(), frame.len());
+        er_aot_gc_collect();
+
+        let live_after = gc_with_state(|s| s.live_count);
+        assert_eq!(live_after, 1, "only shadow-rooted string should survive GC");
+        assert_eq!(Value(frame[0]).as_str(), Some("kept_aot_long_string_value"));
+
+        er_aot_pop_roots();
+        er_aot_cleanup();
+    }
+
+    #[test]
+    fn test_aot_native_closure_gc_tracing() {
+        er_aot_init();
+        let captured = alloc_aot_string("captured_long_upvalue_string_value");
+        let upval_cell = gc_allocate(GcData::Upvalue(crate::gc::GcUpvalue {
+            location: crate::gc::UpvalueLocation::Closed(captured),
+        }));
+        let closure_ptr = gc_allocate(GcData::NativeClosure(crate::gc::GcNativeClosure {
+            fn_ptr: std::ptr::null(),
+            thunk_ptr: std::ptr::null(),
+            arity: 1,
+            upvalues: vec![upval_cell],
+        }));
+        let _garbage = gc_allocate(GcData::Array(vec![Value::number(1.0)]));
+
+        let frame = [Value::function(closure_ptr).0];
+        er_aot_push_roots(frame.as_ptr(), frame.len());
+        er_aot_gc_collect();
+
+        // Only closure_ptr, upval_cell, and captured string should survive collection.
+        let live_after = gc_with_state(|s| s.live_count);
+        assert_eq!(live_after, 3);
+        unsafe {
+            match &(*upval_cell).data {
+                GcData::Upvalue(u) => match u.location {
+                    crate::gc::UpvalueLocation::Closed(v) => assert_eq!(v.0, captured.0),
+                    _ => panic!("expected closed upvalue"),
+                },
+                _ => panic!("expected GcData::Upvalue"),
+            }
+        }
+
+        er_aot_pop_roots();
+        er_aot_cleanup();
+    }
+}

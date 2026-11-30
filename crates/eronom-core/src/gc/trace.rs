@@ -88,6 +88,11 @@ pub fn gc_blacken_object(ptr: *mut GcObject) {
                     gc_mark_object(upval_ptr);
                 }
             }
+            GcData::NativeClosure(nc) => {
+                for &upval_ptr in &nc.upvalues {
+                    gc_mark_object(upval_ptr);
+                }
+            }
             GcData::Upvalue(u) => {
                 if let UpvalueLocation::Closed(ref val) = u.location {
                     gc_mark_value(val);

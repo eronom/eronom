@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::vm::value::Value;
 use crate::vm::gc::{
-    mark_value, gc_with_state, gc_blacken_object,
-    GC_ROOTS, GC_NEEDS_STEP, GcColor, GcPhase, GcObject
+    mark_value, gc_step_with_roots, gc_collect_with_roots, GC_NEEDS_STEP,
 };
 use super::types::VM;
 
@@ -41,97 +40,7 @@ impl VM {
     pub fn gc_step(&mut self) {
         let start_time = Instant::now();
         GC_COUNT.with(|c| c.set(c.get() + 1));
-        let phase = gc_with_state(|state| state.phase);
-        match phase {
-            GcPhase::Pause => {
-                let should_mark = gc_with_state(|state| {
-                    if state.alloc_count >= state.alloc_threshold {
-                        state.phase = GcPhase::Mark;
-                        state.gray_stack.clear();
-                        true
-                    } else {
-                        false
-                    }
-                });
-                if should_mark {
-                    self.mark_roots();
-                }
-            }
-            GcPhase::Mark => {
-                gc_with_state(|state| {
-                    for _ in 0..128 {
-                        if let Some(ptr) = state.gray_stack.pop() {
-                            gc_blacken_object(ptr);
-                        } else {
-                            state.phase = GcPhase::Atomic;
-                            break;
-                        }
-                    }
-                });
-            }
-            GcPhase::Atomic => {
-                gc_with_state(|state| {
-                    state.phase = GcPhase::Sweep;
-                    state.sweep_ptr = state.head;
-                    state.prev_sweep_ptr = std::ptr::null_mut();
-                });
-                
-                self.mark_roots();
-
-                loop {
-                    let gray_opt = gc_with_state(|s| s.gray_stack.pop());
-                    if let Some(ptr) = gray_opt {
-                        gc_blacken_object(ptr);
-                    } else {
-                        break;
-                    }
-                }
-                crate::vm::gc::gc_sweep_string_cache();
-            }
-            GcPhase::Sweep => {
-                gc_with_state(|state| {
-                    for _ in 0..256 {
-                        let curr = state.sweep_ptr;
-                        if curr.is_null() {
-                            let mut live_objects: usize = 0;
-                            let mut curr_count = state.head;
-                            while !curr_count.is_null() {
-                                unsafe {
-                                    live_objects += 1;
-                                    curr_count = (*curr_count).next;
-                                }
-                            }
-                            state.live_count = live_objects;
-                            state.alloc_threshold = (live_objects * 2).clamp(512, 65536);
-                            state.phase = GcPhase::Pause;
-                            state.alloc_count = 0;
-                            state.sweep_ptr = std::ptr::null_mut();
-                            state.prev_sweep_ptr = std::ptr::null_mut();
-                            GC_NEEDS_STEP.store(false, Ordering::Relaxed);
-                            break;
-                        }
-
-                        unsafe {
-                            let next = (*curr).next;
-                            if (*curr).color == GcColor::White {
-                                let prev = state.prev_sweep_ptr;
-                                if prev.is_null() {
-                                    state.head = next;
-                                } else {
-                                    (*prev).next = next;
-                                }
-                                crate::vm::gc::gc_dealloc_object(state, curr);
-                                state.sweep_ptr = next;
-                            } else {
-                                (*curr).color = GcColor::White;
-                                state.prev_sweep_ptr = curr;
-                                state.sweep_ptr = next;
-                            }
-                        }
-                    }
-                });
-            }
-        }
+        gc_step_with_roots(|| self.mark_roots());
         if cfg!(debug_assertions) {
             GC_TIME.with(|t| t.set(t.get() + start_time.elapsed()));
         }
@@ -229,92 +138,11 @@ impl VM {
                 }
             }
         });
-        crate::vm::gc::GC_TEMP_SLICES.with(|slices| {
-            if let Ok(borrowed) = slices.try_borrow() {
-                for &(ptr, len) in borrowed.iter() {
-                    if !ptr.is_null() && len > 0 {
-                        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-                        for val in slice {
-                            mark_value(val);
-                        }
-                    }
-                }
-            }
-        });
-        GC_ROOTS.with(|roots| {
-            if let Ok(borrowed) = roots.try_borrow() {
-                for root_fn in borrowed.iter() {
-                    root_fn();
-                }
-            }
-        });
     }
 
     pub fn collect_garbage(&mut self) {
         let start_time = Instant::now();
-        gc_with_state(|state| {
-            state.gray_stack.clear();
-        });
-
-        // 1. Mark phase: mark roots
-        self.mark_roots();
-
-        // 2. Trace phase: process gray stack until empty
-        loop {
-            let gray_opt = gc_with_state(|state| state.gray_stack.pop());
-            if let Some(ptr) = gray_opt {
-                gc_blacken_object(ptr);
-            } else {
-                break;
-            }
-        }
-
-        // Evict dead entries from STRING_CACHE before sweeping
-        crate::vm::gc::gc_sweep_string_cache();
-
-        // 3. Sweep phase: sweep the entire linked list in one go
-        gc_with_state(|state| {
-            let mut curr = state.head;
-            state.head = std::ptr::null_mut();
-            let mut prev: *mut GcObject = std::ptr::null_mut();
-            
-            while !curr.is_null() {
-                unsafe {
-                    let next = (*curr).next;
-                    if (*curr).color == GcColor::White {
-                        crate::vm::gc::gc_dealloc_object(state, curr);
-                    } else {
-                        (*curr).color = GcColor::White;
-                        (*curr).next = std::ptr::null_mut();
-                        if prev.is_null() {
-                            state.head = curr;
-                        } else {
-                            (*prev).next = curr;
-                        }
-                        prev = curr;
-                    }
-                    curr = next;
-                }
-            }
-
-            // 4. Count live objects for adaptive threshold and reset GC state
-            let mut live_objects: usize = 0;
-            let mut curr_count = state.head;
-            while !curr_count.is_null() {
-                unsafe {
-                    live_objects += 1;
-                    curr_count = (*curr_count).next;
-                }
-            }
-            state.live_count = live_objects;
-            // Adaptive threshold: 2× the live set, scaled dynamically up to 65536
-            state.alloc_threshold = (live_objects * 2).clamp(512, 65536);
-            state.alloc_count = 0;
-            state.phase = GcPhase::Pause;
-            state.sweep_ptr = std::ptr::null_mut();
-            state.prev_sweep_ptr = std::ptr::null_mut();
-        });
-        GC_NEEDS_STEP.store(false, Ordering::Relaxed);
+        gc_collect_with_roots(|| self.mark_roots());
         GC_TIME.with(|t| t.set(t.get() + start_time.elapsed()));
     }
 

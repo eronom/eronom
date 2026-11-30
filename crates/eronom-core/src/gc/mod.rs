@@ -303,5 +303,194 @@ pub fn gc_free_all() {
         crate::shape::reset_shape_state();
         crate::hooks::trigger_jit_reset_ic();
         crate::alloc::scavenge_idle_memory();
+        crate::aot_rt::reset_aot_rt();
+    }
+}
+
+/// Marks built-in thread-local GC roots shared between the VM and standalone AOT binaries.
+pub fn gc_mark_builtin_roots() {
+    GC_TEMP_SLICES.with(|slices| {
+        if let Ok(borrowed) = slices.try_borrow() {
+            for &(ptr, len) in borrowed.iter() {
+                if !ptr.is_null() && len > 0 {
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    for val in slice {
+                        mark_value(val);
+                    }
+                }
+            }
+        }
+    });
+    GC_ROOTS.with(|roots| {
+        if let Ok(borrowed) = roots.try_borrow() {
+            for root_fn in borrowed.iter() {
+                root_fn();
+            }
+        }
+    });
+    crate::aot_rt::mark_aot_roots();
+}
+
+#[inline(always)]
+fn update_gc_live_threshold(state: &mut GcState) {
+    let mut live_objects: usize = 0;
+    let mut curr_count = state.head;
+    while !curr_count.is_null() {
+        unsafe {
+            live_objects += 1;
+            curr_count = (*curr_count).next;
+        }
+    }
+    state.live_count = live_objects;
+    state.alloc_threshold = (live_objects * 2).clamp(512, 65536);
+    state.phase = GcPhase::Pause;
+    state.alloc_count = 0;
+    state.sweep_ptr = std::ptr::null_mut();
+    state.prev_sweep_ptr = std::ptr::null_mut();
+}
+
+/// Advances one incremental tri-color GC step using an optional caller root marker.
+pub fn gc_step_with_roots(mut mark_extra_roots: impl FnMut()) {
+    let phase = gc_with_state(|state| state.phase);
+    match phase {
+        GcPhase::Pause => {
+            let should_mark = gc_with_state(|state| {
+                if state.alloc_count >= state.alloc_threshold {
+                    state.phase = GcPhase::Mark;
+                    state.gray_stack.clear();
+                    true
+                } else {
+                    false
+                }
+            });
+            if should_mark {
+                mark_extra_roots();
+                gc_mark_builtin_roots();
+            }
+        }
+        GcPhase::Mark => {
+            gc_with_state(|state| {
+                for _ in 0..128 {
+                    if let Some(ptr) = state.gray_stack.pop() {
+                        gc_blacken_object(ptr);
+                    } else {
+                        state.phase = GcPhase::Atomic;
+                        break;
+                    }
+                }
+            });
+        }
+        GcPhase::Atomic => {
+            gc_with_state(|state| {
+                state.phase = GcPhase::Sweep;
+                state.sweep_ptr = state.head;
+                state.prev_sweep_ptr = std::ptr::null_mut();
+            });
+
+            mark_extra_roots();
+            gc_mark_builtin_roots();
+
+            loop {
+                let gray_opt = gc_with_state(|s| s.gray_stack.pop());
+                if let Some(ptr) = gray_opt {
+                    gc_blacken_object(ptr);
+                } else {
+                    break;
+                }
+            }
+            gc_sweep_string_cache();
+        }
+        GcPhase::Sweep => {
+            gc_with_state(|state| {
+                for _ in 0..256 {
+                    let curr = state.sweep_ptr;
+                    if curr.is_null() {
+                        update_gc_live_threshold(state);
+                        GC_NEEDS_STEP.store(false, Ordering::Relaxed);
+                        break;
+                    }
+
+                    unsafe {
+                        let next = (*curr).next;
+                        if (*curr).color == GcColor::White {
+                            let prev = state.prev_sweep_ptr;
+                            if prev.is_null() {
+                                state.head = next;
+                            } else {
+                                (*prev).next = next;
+                            }
+                            gc_dealloc_object(state, curr);
+                            state.sweep_ptr = next;
+                        } else {
+                            (*curr).color = GcColor::White;
+                            state.prev_sweep_ptr = curr;
+                            state.sweep_ptr = next;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Runs a complete mark-and-sweep GC cycle with built-in roots and an optional caller root marker.
+pub fn gc_collect_with_roots(mut mark_extra_roots: impl FnMut()) {
+    gc_with_state(|state| {
+        state.gray_stack.clear();
+    });
+
+    mark_extra_roots();
+    gc_mark_builtin_roots();
+
+    loop {
+        let gray_opt = gc_with_state(|state| state.gray_stack.pop());
+        if let Some(ptr) = gray_opt {
+            gc_blacken_object(ptr);
+        } else {
+            break;
+        }
+    }
+
+    gc_sweep_string_cache();
+
+    gc_with_state(|state| {
+        let mut curr = state.head;
+        state.head = std::ptr::null_mut();
+        let mut prev: *mut GcObject = std::ptr::null_mut();
+
+        while !curr.is_null() {
+            unsafe {
+                let next = (*curr).next;
+                if (*curr).color == GcColor::White {
+                    gc_dealloc_object(state, curr);
+                } else {
+                    (*curr).color = GcColor::White;
+                    (*curr).next = std::ptr::null_mut();
+                    if prev.is_null() {
+                        state.head = curr;
+                    } else {
+                        (*prev).next = curr;
+                    }
+                    prev = curr;
+                }
+                curr = next;
+            }
+        }
+
+        update_gc_live_threshold(state);
+    });
+    GC_NEEDS_STEP.store(false, Ordering::Relaxed);
+}
+
+/// Runs a standalone AOT garbage collection cycle without requiring a VM instance.
+pub fn gc_collect_aot() {
+    gc_collect_with_roots(|| {});
+}
+
+/// Triggers an AOT garbage collection cycle if the allocation threshold has been reached.
+#[inline(always)]
+pub fn gc_trigger_aot() {
+    if GC_NEEDS_STEP.load(Ordering::Relaxed) {
+        gc_collect_aot();
     }
 }
