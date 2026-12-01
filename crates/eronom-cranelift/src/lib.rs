@@ -22,6 +22,7 @@ use eronom::vm::Compiler;
 
 pub mod jit;
 pub mod payload;
+pub mod prune;
 
 fn find_eir_handler<'a>(
     handlers: &'a [EirExceptionHandler],
@@ -2889,9 +2890,38 @@ pub fn find_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
     find_stub_binary(target, "eronom-gc-stub", "ERONOM_GC_STUB_PATH")
 }
 
+/// Locates a prebuilt `eronom-http-plain-stub` executable matching `target`.
+pub fn find_http_plain_stub(target: &Triple) -> Option<std::path::PathBuf> {
+    find_stub_binary(
+        target,
+        "eronom-http-plain-stub",
+        "ERONOM_HTTP_PLAIN_STUB_PATH",
+    )
+}
+
 /// Locates a prebuilt `eronom-http-gc-stub` executable matching `target`.
 pub fn find_http_gc_stub(target: &Triple) -> Option<std::path::PathBuf> {
     find_stub_binary(target, "eronom-http-gc-stub", "ERONOM_HTTP_GC_STUB_PATH")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StubTier {
+    None,
+    Core,
+    HttpPlain,
+    HttpTls,
+}
+
+fn select_stub_tier(is_server: bool, needs_tls_or_crypto: bool, eir_needs_gc: bool) -> StubTier {
+    if needs_tls_or_crypto {
+        StubTier::HttpTls
+    } else if is_server {
+        StubTier::HttpPlain
+    } else if eir_needs_gc {
+        StubTier::Core
+    } else {
+        StubTier::None
+    }
 }
 
 /// Serializes an AOT object module and attaches it to `stub_path` to produce a standalone executable.
@@ -3112,6 +3142,8 @@ pub fn build_cranelift_binary(
 ) -> anyhow::Result<()> {
     let stmts = parse_and_resolve_imports(script_path)
         .map_err(|e| anyhow::anyhow!("Compile error in {}: {}", script_path.display(), e))?;
+    let stmts = prune::prune_dead_top_level_stmts(stmts);
+    let needs_serve_tls = prune::ast_uses_serve_tls(&stmts);
     let compiler = Compiler::new();
     let function = compiler.compile(&stmts)
         .map_err(|e| anyhow::anyhow!("Bytecode compilation error: {}", e))?;
@@ -3126,14 +3158,15 @@ pub fn build_cranelift_binary(
     let is_server = eir_module.functions.iter().any(|f| {
         f.instructions.iter().any(|i| matches!(i, EirInst::GetGlobal { name, .. } if name == "serve" || name == "er_http_create_server"))
     });
-    let needs_net_stub = is_server
+    let needs_tls_or_crypto = needs_serve_tls
         || eir_module.functions.iter().any(|f| {
             f.instructions.iter().any(|i| {
                 matches!(i, EirInst::GetGlobal { name, .. } if eronom::vm::net::natives::is_net_stdlib_global(name))
             })
         });
 
-    let uses_gc_stub = needs_net_stub || eir_requires_gc_stub(&eir_module);
+    let stub_tier = select_stub_tier(is_server, needs_tls_or_crypto, eir_requires_gc_stub(&eir_module));
+    let uses_gc_stub = stub_tier != StubTier::None;
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -3149,20 +3182,28 @@ pub fn build_cranelift_binary(
     let target_triple = backend.target_triple.clone();
 
     if uses_gc_stub {
-        let stub_path = if needs_net_stub {
-            find_http_gc_stub(&target_triple).ok_or_else(|| {
+        let stub_path = match stub_tier {
+            StubTier::HttpTls => find_http_gc_stub(&target_triple).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub` or set ERONOM_HTTP_GC_STUB_PATH.",
                     target_triple
                 )
-            })?
-        } else {
-            find_gc_stub(&target_triple).ok_or_else(|| {
+            })?,
+            StubTier::HttpPlain => find_http_plain_stub(&target_triple)
+                .or_else(|| find_http_gc_stub(&target_triple))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Could not locate prebuilt eronom-http-plain-stub or eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub` or set ERONOM_HTTP_PLAIN_STUB_PATH.",
+                        target_triple
+                    )
+                })?,
+            StubTier::Core => find_gc_stub(&target_triple).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Could not locate prebuilt eronom-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub` or set ERONOM_GC_STUB_PATH.",
                     target_triple
                 )
-            })?
+            })?,
+            StubTier::None => unreachable!(),
         };
         let obj_bytes = backend.compile_module(&eir_module)?;
         return package_object_with_gc_stub(&obj_bytes, &target_triple, &stub_path, output_path);
@@ -5279,5 +5320,15 @@ app.listen({port})
         assert!(release_dirs.contains(&expected_home_stubs), "release_dirs={:?}", release_dirs);
         assert!(!release_dirs.contains(&expected_dbg), "debug dir must not be in release_dirs: {:?}", release_dirs);
         assert!(debug_dirs.contains(&expected_dbg), "debug_dirs={:?}", debug_dirs);
+    }
+
+    #[test]
+    fn test_select_stub_tier_routes_plain_http_vs_tls_crypto() {
+        assert_eq!(select_stub_tier(false, false, false), StubTier::None);
+        assert_eq!(select_stub_tier(false, false, true), StubTier::Core);
+        assert_eq!(select_stub_tier(true, false, true), StubTier::HttpPlain);
+        assert_eq!(select_stub_tier(true, false, false), StubTier::HttpPlain);
+        assert_eq!(select_stub_tier(true, true, true), StubTier::HttpTls);
+        assert_eq!(select_stub_tier(false, true, false), StubTier::HttpTls);
     }
 }

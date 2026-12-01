@@ -1307,8 +1307,63 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
 
     // Order child functions first so that forward declarations and caller functions work cleanly
     lowered.reverse();
-    module.functions = lowered;
+    module.functions = prune_unreachable_functions(lowered);
     module
+}
+
+/// Retains only E-IR functions transitively reachable from `"main"`.
+fn prune_unreachable_functions(functions: Vec<EirFunction>) -> Vec<EirFunction> {
+    if !functions.iter().any(|f| f.name == "main") {
+        return functions;
+    }
+
+    let by_name: FnvHashMap<&str, usize> = functions
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.name.as_str(), idx))
+        .collect();
+
+    let mut visited = fnv::FnvHashSet::default();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert("main".to_string());
+    queue.push_back("main".to_string());
+
+    while let Some(name) = queue.pop_front() {
+        let Some(&idx) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        for inst in &functions[idx].instructions {
+            match inst {
+                EirInst::ConstFuncPtr { symbol, .. }
+                | EirInst::MakeClosure { symbol, .. } => {
+                    if by_name.contains_key(symbol.as_str()) && visited.insert(symbol.clone()) {
+                        queue.push_back(symbol.clone());
+                    }
+                }
+                EirInst::Call { func_name, .. } => {
+                    if by_name.contains_key(func_name.as_str()) && visited.insert(func_name.clone())
+                    {
+                        queue.push_back(func_name.clone());
+                    }
+                }
+                EirInst::DefineStruct { methods, .. } => {
+                    for (_, closure_sym, _) in methods {
+                        if by_name.contains_key(closure_sym.as_str())
+                            && visited.insert(closure_sym.clone())
+                        {
+                            queue.push_back(closure_sym.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    functions
+        .into_iter()
+        .filter(|f| visited.contains(&f.name))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1380,6 +1435,55 @@ mod tests {
         let fib_fn = eir_module.functions.iter().find(|f| f.name == "er_fn_fib").expect("fib function should exist");
         let direct_calls: Vec<_> = fib_fn.instructions.iter().filter(|i| matches!(i, EirInst::Call { func_name, .. } if func_name == "er_fn_fib")).collect();
         assert_eq!(direct_calls.len(), 2, "fib should have 2 direct recursive calls");
+    }
+
+    #[test]
+    fn test_prune_unreachable_functions_drops_dead_eir_functions() {
+        let mk_fn = |name: &str, instructions: Vec<EirInst>| EirFunction {
+            name: name.to_string(),
+            arity: 0,
+            param_types: Vec::new(),
+            return_type: EirType::Dynamic,
+            reg_count: 1,
+            uses_upvalues: false,
+            handlers: Vec::new(),
+            instructions,
+        };
+
+        let funcs = vec![
+            mk_fn("dead_leaf", vec![]),
+            mk_fn(
+                "dead_caller",
+                vec![EirInst::Call {
+                    dest: 0,
+                    func_name: "dead_leaf".to_string(),
+                    args: vec![],
+                    ret_ty: EirType::Dynamic,
+                }],
+            ),
+            mk_fn("live_helper", vec![]),
+            mk_fn(
+                "live_closure",
+                vec![EirInst::ConstFuncPtr {
+                    dest: 0,
+                    symbol: "live_helper".to_string(),
+                }],
+            ),
+            mk_fn(
+                "main",
+                vec![EirInst::MakeClosure {
+                    dest: 0,
+                    symbol: "live_closure".to_string(),
+                    upvalues: vec![],
+                }],
+            ),
+        ];
+
+        let kept: Vec<String> = prune_unreachable_functions(funcs)
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(kept, vec!["live_helper", "live_closure", "main"]);
     }
 }
 
