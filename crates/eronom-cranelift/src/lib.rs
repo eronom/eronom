@@ -5146,4 +5146,138 @@ app.listen({port})
             r_404
         );
     }
+
+    #[test]
+    fn test_find_stub_prefers_stubs_and_release_over_debug() {
+        let base = std::env::temp_dir().join(format!("er_stub_prio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stubs_dir = base.join("stubs");
+        let release_dir = base.join("target").join("release");
+        let debug_dir = base.join("target").join("debug");
+        std::fs::create_dir_all(&stubs_dir).unwrap();
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&debug_dir).unwrap();
+
+        let target_name = "eronom-gc-stub-linux-x86_64";
+        let host_name = "eronom-gc-stub";
+
+        let dbg_target = debug_dir.join(target_name);
+        let dbg_host = debug_dir.join(host_name);
+        let rel_host = release_dir.join(host_name);
+        let stubs_target = stubs_dir.join(target_name);
+
+        std::fs::write(&dbg_target, b"dbg-target").unwrap();
+        std::fs::write(&dbg_host, b"dbg-host").unwrap();
+        std::fs::write(&rel_host, b"rel-host").unwrap();
+        std::fs::write(&stubs_target, b"stubs-target").unwrap();
+
+        let release_dirs = vec![stubs_dir.clone(), release_dir.clone()];
+        let debug_dirs = vec![debug_dir.clone()];
+
+        // Prebuilt stubs/<target_name> wins over everything.
+        assert_eq!(
+            resolve_stub_in_dirs(&release_dirs, &debug_dirs, target_name, host_name, true),
+            Some(stubs_target.clone())
+        );
+
+        // Without stubs/<target_name>, target/release/<host_name> still beats target/debug/<target_name>.
+        std::fs::remove_file(&stubs_target).unwrap();
+        assert_eq!(
+            resolve_stub_in_dirs(&release_dirs, &debug_dirs, target_name, host_name, true),
+            Some(rel_host)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_find_stub_falls_back_to_debug_when_no_release_exists() {
+        let base = std::env::temp_dir().join(format!("er_stub_fallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stubs_dir = base.join("stubs");
+        let release_dir = base.join("target").join("release");
+        let debug_dir = base.join("target").join("debug");
+        std::fs::create_dir_all(&stubs_dir).unwrap();
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&debug_dir).unwrap();
+
+        let target_name = "eronom-gc-stub-linux-x86_64";
+        let host_name = "eronom-gc-stub";
+        let dbg_host = debug_dir.join(host_name);
+        std::fs::write(&dbg_host, b"dbg-host").unwrap();
+
+        let release_dirs = vec![stubs_dir, release_dir];
+        let debug_dirs = vec![debug_dir];
+
+        assert_eq!(
+            resolve_stub_in_dirs(&release_dirs, &debug_dirs, target_name, host_name, true),
+            Some(dbg_host)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_find_stub_cross_target_requires_target_name() {
+        let base = std::env::temp_dir().join(format!("er_stub_cross_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stubs_dir = base.join("stubs");
+        let release_dir = base.join("target").join("release");
+        let debug_dir = base.join("target").join("debug");
+        std::fs::create_dir_all(&stubs_dir).unwrap();
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&debug_dir).unwrap();
+
+        let target_name = "eronom-gc-stub-windows-x86_64.exe";
+        let host_name = "eronom-gc-stub.exe";
+
+        // Host-named files must be ignored when cross-compiling (is_host_target = false).
+        std::fs::write(release_dir.join(host_name), b"wrong-host").unwrap();
+        let dbg_target = debug_dir.join(target_name);
+        std::fs::write(&dbg_target, b"dbg-target").unwrap();
+
+        let release_dirs = vec![stubs_dir.clone(), release_dir];
+        let debug_dirs = vec![debug_dir];
+
+        assert_eq!(
+            resolve_stub_in_dirs(&release_dirs, &debug_dirs, target_name, host_name, false),
+            Some(dbg_target)
+        );
+
+        let stubs_target = stubs_dir.join(target_name);
+        std::fs::write(&stubs_target, b"stubs-target").unwrap();
+        assert_eq!(
+            resolve_stub_in_dirs(&release_dirs, &debug_dirs, target_name, host_name, false),
+            Some(stubs_target)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_collect_stub_search_dirs_places_release_before_debug_for_debug_exe() {
+        let repo = Path::new("/tmp/eronom_repo_sim");
+        let exe = repo.join("target").join("debug").join("eronom-cranelift");
+        let cwd = repo.join("example-er").join("testnew");
+        let manifest = repo.join("crates").join("eronom-cranelift");
+        let home = Path::new("/tmp/eronom_home_sim");
+
+        let (release_dirs, debug_dirs) = collect_stub_search_dirs(
+            Some(&exe),
+            Some(&cwd),
+            manifest.to_str(),
+            Some(home),
+        );
+
+        let expected_rel = repo.join("target").join("release");
+        let expected_dbg = repo.join("target").join("debug");
+        let expected_stubs = repo.join("stubs");
+        let expected_home_stubs = home.join(".eronom").join("stubs");
+
+        assert!(release_dirs.contains(&expected_rel), "release_dirs={:?}", release_dirs);
+        assert!(release_dirs.contains(&expected_stubs), "release_dirs={:?}", release_dirs);
+        assert!(release_dirs.contains(&expected_home_stubs), "release_dirs={:?}", release_dirs);
+        assert!(!release_dirs.contains(&expected_dbg), "debug dir must not be in release_dirs: {:?}", release_dirs);
+        assert!(debug_dirs.contains(&expected_dbg), "debug_dirs={:?}", debug_dirs);
+    }
 }

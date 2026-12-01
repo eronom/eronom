@@ -440,3 +440,89 @@ pub fn remove_toolchain(name: &str) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toolchain_bin_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("eronom-{}.exe", name)
+        } else {
+            format!("eronom-{}", name)
+        }
+    }
+
+    #[test]
+    fn test_find_toolchain_prefers_release_over_debug() {
+        let base = std::env::temp_dir().join(format!("er_tc_rel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let rel_dir = base.join("target").join("release");
+        let dbg_dir = base.join("target").join("debug");
+        let sub_cwd = base.join("example-er").join("testnew");
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        std::fs::create_dir_all(&dbg_dir).unwrap();
+        std::fs::create_dir_all(&sub_cwd).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let bin = toolchain_bin_name("cranelift");
+        let dbg_bin = dbg_dir.join(&bin);
+        let rel_bin = rel_dir.join(&bin);
+        let dbg_exe = dbg_dir.join(if cfg!(windows) { "eronom.exe" } else { "eronom" });
+        std::fs::write(&dbg_bin, b"dbg").unwrap();
+        std::fs::write(&rel_bin, b"rel").unwrap();
+        std::fs::write(&dbg_exe, b"exe").unwrap();
+
+        // Even when invoked from target/debug/eronom, target/release/eronom-cranelift wins.
+        let found_from_debug_exe = find_toolchain_in_context(
+            "cranelift",
+            Some(&home_dir),
+            Some(&dbg_exe),
+            None,
+            Some(&sub_cwd),
+        );
+        assert_eq!(found_from_debug_exe, Some(rel_bin.clone()));
+
+        // Ancestor walk from nested project folder also chooses target/release before target/debug.
+        let found_from_cwd = find_toolchain_in_context(
+            "cranelift",
+            Some(&home_dir),
+            None,
+            None,
+            Some(&sub_cwd),
+        );
+        assert_eq!(found_from_cwd, Some(rel_bin));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_find_toolchain_falls_back_to_debug_when_release_missing() {
+        let base = std::env::temp_dir().join(format!("er_tc_dbg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dbg_dir = base.join("target").join("debug");
+        let sub_cwd = base.join("example-er").join("testnew");
+        let home_dir = base.join("home");
+        std::fs::create_dir_all(&dbg_dir).unwrap();
+        std::fs::create_dir_all(&sub_cwd).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let bin = toolchain_bin_name("cranelift");
+        let dbg_bin = dbg_dir.join(&bin);
+        let dbg_exe = dbg_dir.join(if cfg!(windows) { "eronom.exe" } else { "eronom" });
+        std::fs::write(&dbg_bin, b"dbg").unwrap();
+        std::fs::write(&dbg_exe, b"exe").unwrap();
+
+        let found = find_toolchain_in_context(
+            "cranelift",
+            Some(&home_dir),
+            Some(&dbg_exe),
+            None,
+            Some(&sub_cwd),
+        );
+        assert_eq!(found, Some(dbg_bin));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
