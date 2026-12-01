@@ -3,6 +3,10 @@ name = "eronom-net"
 version = "0.9.4"
 edition = "2024"
 
+[features]
+default = ["tls"]
+tls = []
+
 [dependencies]
 eronom-core = { path = "../eronom-core" }
 

@@ -1,4 +1,4 @@
-//! Unified HTTP server AOT runtime stub combining `eronom-core` GC/MiMalloc with `eronom-net`.
+// Unified HTTP server AOT runtime stub combining `eronom-core` GC/MiMalloc with `eronom-net`.
 
 mod loader;
 mod platform;
@@ -739,7 +739,17 @@ fn resolve_http_aot_symbol(name: &str) -> Option<*const ()> {
     }
 }
 
-fn main() {
+pub fn run_http_stub() {
     set_aot_global_resolver(resolve_net_stdlib_global);
-    loader::run_stub_cli("eronom-http-gc-stub", Some(resolve_http_aot_symbol));
+    let stub_name = if cfg!(feature = "http") {
+        "eronom-http-gc-stub"
+    } else {
+        "eronom-http-plain-stub"
+    };
+    loader::run_stub_cli(stub_name, Some(resolve_http_aot_symbol));
+}
+
+#[allow(dead_code)]
+fn main() {
+    run_http_stub();
 }

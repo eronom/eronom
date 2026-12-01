@@ -26,8 +26,12 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let is_windows = target_os == "windows";
 
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TLS");
+    let use_tls = env::var_os("CARGO_FEATURE_TLS").is_some();
+
     let bssl_dir = root_dir.join("deps").join("boringssl");
-    if bssl_dir.exists() {
+    let with_bssl = use_tls && bssl_dir.exists();
+    if with_bssl {
         let mut bssl_sources = Vec::new();
         collect_sources(&bssl_dir.join("crypto"), &mut bssl_sources, !is_windows);
         collect_sources(&bssl_dir.join("ssl"), &mut bssl_sources, !is_windows);
@@ -147,7 +151,7 @@ fn main() {
         .warnings(false)
         .opt_level_str("z");
 
-    if bssl_dir.exists() {
+    if with_bssl {
         u_sockets_build
             .file(u_sockets_dir.join("src").join("crypto").join("openssl.c"))
             .include(bssl_dir.join("include"))
@@ -205,7 +209,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", er_http_cpp.display());
     println!("cargo:rerun-if-changed={}", er_clif_cpp.display());
-    println!("cargo:rerun-if-changed={}", er_fetch_cpp.display());
+    if with_bssl {
+        println!("cargo:rerun-if-changed={}", er_fetch_cpp.display());
+    }
 
     let mut u_websockets_build = cc::Build::new();
     u_websockets_build
@@ -214,7 +220,6 @@ fn main() {
         .std("c++17")
         .file(&er_http_cpp)
         .file(&er_clif_cpp)
-        .file(&er_fetch_cpp)
         .include(u_websockets_dir.join("src"))
         .include(u_sockets_dir.join("src"))
         .define("UWS_NO_ZLIB", None)
@@ -228,8 +233,9 @@ fn main() {
         .warnings(false)
         .opt_level_str("z");
 
-    if bssl_dir.exists() {
+    if with_bssl {
         u_websockets_build
+            .file(&er_fetch_cpp)
             .include(bssl_dir.join("include"))
             .define("LIBUS_USE_OPENSSL", None);
     } else {

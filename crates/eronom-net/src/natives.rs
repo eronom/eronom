@@ -1,12 +1,17 @@
 //! Shared BoringSSL HTTP client and cryptographic stdlib primitives for VM and AOT runtimes.
 
+#[cfg(feature = "tls")]
 use eronom_core::gc::{
     GcData, gc_alloc_string, gc_allocate, get_or_create_string, get_pooled_map, get_pooled_vec,
 };
-use eronom_core::value::{MapKey, Value};
+#[cfg(feature = "tls")]
+use eronom_core::value::MapKey;
+use eronom_core::value::Value;
 
+#[cfg(feature = "tls")]
 use crate::ffi;
 
+#[cfg(feature = "tls")]
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -15,6 +20,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+#[cfg(feature = "tls")]
 fn extract_bytes(val: &Value) -> Vec<u8> {
     if let Some(s) = val.as_str() {
         s.as_bytes().to_vec()
@@ -36,6 +42,7 @@ fn extract_bytes(val: &Value) -> Vec<u8> {
 }
 
 /// Performs a synchronous outbound HTTP/HTTPS request via native BoringSSL `er_fetch`.
+#[cfg(feature = "tls")]
 pub fn perform_native_fetch(url: &str) -> Result<String, String> {
     let url_c = std::ffi::CString::new(url).map_err(|e| e.to_string())?;
     let mut out_body: *mut std::ffi::c_char = std::ptr::null_mut();
@@ -70,6 +77,7 @@ pub fn perform_native_fetch(url: &str) -> Result<String, String> {
 }
 
 /// Executes a synchronous HTTP/HTTPS GET returning an Eronom response object `{ _body }`.
+#[cfg(feature = "tls")]
 pub fn native_fetch_sync(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
@@ -99,6 +107,7 @@ pub fn native_fetch_sync(args: Vec<Value>) -> Value {
     }
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_hash(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
@@ -140,6 +149,7 @@ pub fn native_crypto_hash(args: Vec<Value>) -> Value {
     Value::string(ptr)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_hmac(args: Vec<Value>) -> Value {
     if args.len() < 3 {
         return Value::null();
@@ -178,6 +188,7 @@ pub fn native_crypto_hmac(args: Vec<Value>) -> Value {
     Value::string(ptr)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_timing_safe_equal(args: Vec<Value>) -> Value {
     if args.len() < 2 {
         return Value::boolean(false);
@@ -199,6 +210,7 @@ pub fn native_crypto_timing_safe_equal(args: Vec<Value>) -> Value {
     Value::boolean(rc == 0)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_random_uuid(_args: Vec<Value>) -> Value {
     let mut bytes = [0u8; 16];
     let rc = unsafe { ffi::RAND_bytes(bytes.as_mut_ptr(), bytes.len()) };
@@ -227,6 +239,7 @@ pub fn native_crypto_random_uuid(_args: Vec<Value>) -> Value {
     Value::string(ptr)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_random_bytes(args: Vec<Value>) -> Value {
     let len = if !args.is_empty() && args[0].is_number() {
         args[0].as_number() as usize
@@ -250,6 +263,7 @@ pub fn native_crypto_random_bytes(args: Vec<Value>) -> Value {
     Value::array(ptr)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_random_hex(args: Vec<Value>) -> Value {
     let len = if !args.is_empty() && args[0].is_number() {
         args[0].as_number() as usize
@@ -269,6 +283,7 @@ pub fn native_crypto_random_hex(args: Vec<Value>) -> Value {
     Value::string(ptr)
 }
 
+#[cfg(feature = "tls")]
 pub fn native_crypto_random_int(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::number(0.0);
@@ -294,6 +309,7 @@ pub fn native_crypto_random_int(args: Vec<Value>) -> Value {
     Value::number(val as f64)
 }
 
+#[cfg(feature = "tls")]
 fn resolve_net_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
     let f: fn(Vec<Value>) -> Value = match name {
         "fetch" | "fetchSync" => native_fetch_sync,
@@ -311,15 +327,56 @@ fn resolve_net_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
 
 /// Returns `true` if `name` is provided by `eronom-net` (`fetch` / `std/crypto`).
 pub fn is_net_stdlib_global(name: &str) -> bool {
-    resolve_net_fn(name).is_some()
+    matches!(
+        name,
+        "fetch"
+            | "fetchSync"
+            | "Eronom_nativeCryptoHash"
+            | "Eronom_nativeCryptoHmac"
+            | "Eronom_nativeCryptoTimingSafeEqual"
+            | "Eronom_nativeCryptoRandomUUID"
+            | "Eronom_nativeCryptoRandomBytes"
+            | "Eronom_nativeCryptoRandomHex"
+            | "Eronom_nativeCryptoRandomInt"
+    )
 }
 
 /// Resolves a networking/crypto stdlib global `Value` for AOT HTTP stubs.
+#[cfg(feature = "tls")]
 pub fn resolve_net_stdlib_global(name: &str) -> Option<(Value, bool)> {
     resolve_net_fn(name).map(|f| (Value::native_function(f), false))
 }
 
+#[cfg(not(feature = "tls"))]
+pub fn resolve_net_stdlib_global(_name: &str) -> Option<(Value, bool)> {
+    None
+}
+
 #[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_net_stdlib_global_recognizes_all_symbols() {
+        for name in [
+            "fetch",
+            "fetchSync",
+            "Eronom_nativeCryptoHash",
+            "Eronom_nativeCryptoHmac",
+            "Eronom_nativeCryptoTimingSafeEqual",
+            "Eronom_nativeCryptoRandomUUID",
+            "Eronom_nativeCryptoRandomBytes",
+            "Eronom_nativeCryptoRandomHex",
+            "Eronom_nativeCryptoRandomInt",
+        ] {
+            assert!(is_net_stdlib_global(name), "expected net global: {name}");
+        }
+        assert!(!is_net_stdlib_global("serve"));
+        assert!(!is_net_stdlib_global("print"));
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
 mod tests {
     use super::*;
 

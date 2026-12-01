@@ -73,7 +73,9 @@ struct HttpResponseToken {
     std::atomic<uint32_t> ref_count{2}; // 1 for uWS onAborted wrapper, 1 for Rust context
 
     HttpResponseToken(uWS::HttpResponse<false>* r) : is_ssl(false), res(r) {}
+#ifndef LIBUS_NO_SSL
     HttpResponseToken(uWS::HttpResponse<true>* r) : is_ssl(true), res(r) {}
+#endif
 
     void add_ref() {
         ref_count.fetch_add(1, std::memory_order_relaxed);
@@ -130,11 +132,14 @@ bool dispatch_response(void* token_ptr, F&& fn) {
     if (!token_ptr) return false;
     auto* token = static_cast<HttpResponseToken*>(token_ptr);
     if (token->aborted.load(std::memory_order_acquire)) return false;
+#ifndef LIBUS_NO_SSL
     if (token->is_ssl) {
         auto* http_res = static_cast<uWS::HttpResponse<true>*>(token->res);
         if (!http_res) return false;
         return fn(http_res);
-    } else {
+    } else
+#endif
+    {
         auto* http_res = static_cast<uWS::HttpResponse<false>*>(token->res);
         if (!http_res) return false;
         return fn(http_res);
@@ -149,11 +154,14 @@ struct AsyncSocketAccessor : public uWS::AsyncSocket<SSL> {
 template <typename F>
 auto dispatch_ws(void* ws, F&& fn) {
     auto* non_ssl = static_cast<uWS::WebSocket<false, true, PerSocketData>*>(ws);
+#ifndef LIBUS_NO_SSL
     auto* data = non_ssl->getUserData();
     if (data && data->is_ssl) {
         auto* ssl_ws = static_cast<uWS::WebSocket<true, true, PerSocketData>*>(ws);
         return fn(ssl_ws);
-    } else {
+    } else
+#endif
+    {
         return fn(non_ssl);
     }
 }
@@ -299,18 +307,26 @@ bool er_http_req_get_parameter(void* req_ptr, unsigned short index, const char**
 struct ErServer {
     bool ssl{false};
     uWS::App* app{nullptr};
+#ifndef LIBUS_NO_SSL
     uWS::SSLApp* ssl_app{nullptr};
+#endif
     void* rust_server{nullptr};
     us_listen_socket_t* listen_socket{nullptr};
 
     ErServer(bool is_ssl, void* r_server, const char* cert_path = nullptr, const char* key_path = nullptr, const char* passphrase = nullptr)
         : ssl(is_ssl), rust_server(r_server) {
         if (ssl) {
+#ifndef LIBUS_NO_SSL
             uWS::SocketContextOptions options;
             if (cert_path && strlen(cert_path) > 0) options.cert_file_name = cert_path;
             if (key_path && strlen(key_path) > 0) options.key_file_name = key_path;
             if (passphrase && strlen(passphrase) > 0) options.passphrase = passphrase;
             ssl_app = new uWS::SSLApp(options);
+#else
+            (void)cert_path;
+            (void)key_path;
+            (void)passphrase;
+#endif
         } else {
             app = new uWS::App();
         }
@@ -325,10 +341,12 @@ struct ErServer {
             delete app;
             app = nullptr;
         }
+#ifndef LIBUS_NO_SSL
         if (ssl_app) {
             delete ssl_app;
             ssl_app = nullptr;
         }
+#endif
     }
 };
 
@@ -521,11 +539,22 @@ void register_fallback_impl(TApp* app, void* rust_server) {
 extern "C" {
 
 void* er_server_create(int ssl, void* rust_server) {
+#ifdef LIBUS_NO_SSL
+    if (ssl != 0) return nullptr;
+#endif
     return new ErServer(ssl != 0, rust_server);
 }
 
 void* er_server_create_ssl(const char* cert_path, const char* key_path, const char* passphrase, void* rust_server) {
+#ifdef LIBUS_NO_SSL
+    (void)cert_path;
+    (void)key_path;
+    (void)passphrase;
+    (void)rust_server;
+    return nullptr;
+#else
     return new ErServer(true, rust_server, cert_path, key_path, passphrase);
+#endif
 }
 
 void er_server_destroy(void* server_ptr) {
@@ -537,15 +566,22 @@ void er_server_destroy(void* server_ptr) {
 void er_server_register_route(void* server_ptr, const char* method, const char* path, uint32_t route_id) {
     if (!server_ptr || !method || !path) return;
     auto* server = static_cast<ErServer*>(server_ptr);
+#ifndef LIBUS_NO_SSL
     if (!server->app && !server->ssl_app) return;
+#else
+    if (!server->app) return;
+#endif
 
     std::string method_str(method);
     for (char &c : method_str) c = (char)toupper((unsigned char)c);
     std::string path_str(path);
 
+#ifndef LIBUS_NO_SSL
     if (server->ssl && server->ssl_app) {
         register_route_impl(server->ssl_app, server->rust_server, method_str, path_str, route_id);
-    } else if (server->app) {
+    } else
+#endif
+    if (server->app) {
         register_route_impl(server->app, server->rust_server, method_str, path_str, route_id);
     }
 }
@@ -553,12 +589,19 @@ void er_server_register_route(void* server_ptr, const char* method, const char* 
 void er_server_register_ws_route(void* server_ptr, const char* path, uint32_t route_id) {
     if (!server_ptr || !path) return;
     auto* server = static_cast<ErServer*>(server_ptr);
+#ifndef LIBUS_NO_SSL
     if (!server->app && !server->ssl_app) return;
+#else
+    if (!server->app) return;
+#endif
 
     std::string path_str(path);
+#ifndef LIBUS_NO_SSL
     if (server->ssl && server->ssl_app) {
         register_ws_route_impl<true>(server->ssl_app, server->rust_server, path_str, route_id);
-    } else if (server->app) {
+    } else
+#endif
+    if (server->app) {
         register_ws_route_impl<false>(server->app, server->rust_server, path_str, route_id);
     }
 }
@@ -566,11 +609,18 @@ void er_server_register_ws_route(void* server_ptr, const char* path, uint32_t ro
 bool er_server_listen(void* server_ptr, int port) {
     if (!server_ptr) return false;
     auto* server = static_cast<ErServer*>(server_ptr);
+#ifndef LIBUS_NO_SSL
     if (!server->app && !server->ssl_app) return false;
+#else
+    if (!server->app) return false;
+#endif
 
+#ifndef LIBUS_NO_SSL
     if (server->ssl && server->ssl_app) {
         register_fallback_impl(server->ssl_app, server->rust_server);
-    } else if (server->app) {
+    } else
+#endif
+    if (server->app) {
         register_fallback_impl(server->app, server->rust_server);
     }
 
@@ -587,9 +637,12 @@ bool er_server_listen(void* server_ptr, int port) {
         }
     };
 
+#ifndef LIBUS_NO_SSL
     if (server->ssl && server->ssl_app) {
         server->ssl_app->listen(port, LIBUS_LISTEN_EXCLUSIVE_PORT, listen_cb);
-    } else if (server->app) {
+    } else
+#endif
+    if (server->app) {
         server->app->listen(port, LIBUS_LISTEN_EXCLUSIVE_PORT, listen_cb);
     }
     return success;
@@ -598,9 +651,12 @@ bool er_server_listen(void* server_ptr, int port) {
 void er_server_run(void* server_ptr) {
     if (!server_ptr) return;
     auto* server = static_cast<ErServer*>(server_ptr);
+#ifndef LIBUS_NO_SSL
     if (server->ssl && server->ssl_app) {
         server->ssl_app->run();
-    } else if (server->app) {
+    } else
+#endif
+    if (server->app) {
         server->app->run();
     }
 }
@@ -705,9 +761,12 @@ bool er_ws_publish(void* ws, const char* topic, size_t topic_len, const char* me
 bool er_app_publish(const char* topic, size_t topic_len, const char* message, size_t message_len, int is_binary) {
     if (!g_default_server || !topic || !message) return false;
     uWS::OpCode op = (is_binary != 0) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT;
+#ifndef LIBUS_NO_SSL
     if (g_default_server->ssl && g_default_server->ssl_app) {
         return g_default_server->ssl_app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op);
-    } else if (g_default_server->app) {
+    } else
+#endif
+    if (g_default_server->app) {
         return g_default_server->app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op);
     }
     return false;
@@ -715,9 +774,12 @@ bool er_app_publish(const char* topic, size_t topic_len, const char* message, si
 
 unsigned int er_app_num_subscribers(const char* topic, size_t topic_len) {
     if (!g_default_server || !topic) return 0;
+#ifndef LIBUS_NO_SSL
     if (g_default_server->ssl && g_default_server->ssl_app) {
         return g_default_server->ssl_app->numSubscribers(std::string_view(topic, topic_len));
-    } else if (g_default_server->app) {
+    } else
+#endif
+    if (g_default_server->app) {
         return g_default_server->app->numSubscribers(std::string_view(topic, topic_len));
     }
     return 0;
@@ -824,11 +886,14 @@ size_t er_http_response_get_buffered_amount(void* token_ptr) {
     if (!token_ptr) return 0;
     auto* token = static_cast<HttpResponseToken*>(token_ptr);
     if (token->aborted.load(std::memory_order_acquire)) return 0;
+#ifndef LIBUS_NO_SSL
     if (token->is_ssl) {
         auto* http_res = static_cast<uWS::HttpResponse<true>*>(token->res);
         if (!http_res) return 0;
         return static_cast<AsyncSocketAccessor<true>*>(static_cast<void*>(http_res))->getBufferedAmount();
-    } else {
+    } else
+#endif
+    {
         auto* http_res = static_cast<uWS::HttpResponse<false>*>(token->res);
         if (!http_res) return 0;
         return static_cast<AsyncSocketAccessor<false>*>(static_cast<void*>(http_res))->getBufferedAmount();
