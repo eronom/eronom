@@ -2728,6 +2728,128 @@ pub fn gc_stub_filenames(target: &Triple) -> anyhow::Result<(String, String)> {
     stub_filenames(target, "eronom-gc-stub")
 }
 
+fn push_unique_dir(dirs: &mut Vec<std::path::PathBuf>, dir: std::path::PathBuf) {
+    if !dirs.iter().any(|existing| existing == &dir) {
+        dirs.push(dir);
+    }
+}
+
+fn is_dir_named(path: &Path, name: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some(name)
+}
+
+/// Collects stub search directories partitioned into `(release_dirs, debug_dirs)`
+/// so prebuilt `stubs/` and `target/release/` directories always take precedence over `target/debug/`.
+fn collect_stub_search_dirs(
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+    manifest_dir: Option<&str>,
+    home_dir: Option<&Path>,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut release_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut debug_dirs: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            push_unique_dir(&mut release_dirs, dir.join("stubs"));
+            if is_dir_named(dir, "debug") {
+                if let Some(parent) = dir.parent() {
+                    push_unique_dir(&mut release_dirs, parent.join("stubs"));
+                    push_unique_dir(&mut release_dirs, parent.join("release"));
+                }
+                push_unique_dir(&mut debug_dirs, dir.to_path_buf());
+            } else if is_dir_named(dir, "deps")
+                && dir.parent().is_some_and(|p| is_dir_named(p, "debug"))
+            {
+                let debug_parent = dir.parent().unwrap();
+                if let Some(target_root) = debug_parent.parent() {
+                    push_unique_dir(&mut release_dirs, target_root.join("stubs"));
+                    push_unique_dir(&mut release_dirs, target_root.join("release"));
+                }
+                push_unique_dir(&mut debug_dirs, debug_parent.to_path_buf());
+            } else {
+                push_unique_dir(&mut release_dirs, dir.to_path_buf());
+                if let Some(parent) = dir.parent() {
+                    push_unique_dir(&mut release_dirs, parent.join("stubs"));
+                    if is_dir_named(dir, "release") {
+                        push_unique_dir(&mut debug_dirs, parent.join("debug"));
+                    } else if is_dir_named(dir, "deps") && is_dir_named(parent, "release") {
+                        push_unique_dir(&mut release_dirs, parent.to_path_buf());
+                        if let Some(target_root) = parent.parent() {
+                            push_unique_dir(&mut release_dirs, target_root.join("stubs"));
+                            push_unique_dir(&mut debug_dirs, target_root.join("debug"));
+                        }
+                    } else {
+                        push_unique_dir(&mut release_dirs, parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cwd) = current_dir {
+        push_unique_dir(&mut release_dirs, cwd.join("stubs"));
+        push_unique_dir(&mut release_dirs, cwd.join("target").join("release"));
+        push_unique_dir(&mut debug_dirs, cwd.join("target").join("debug"));
+    }
+
+    if let Some(manifest) = manifest_dir {
+        let manifest_path = Path::new(manifest);
+        let root = manifest_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| manifest_path.join("..").join(".."));
+        push_unique_dir(&mut release_dirs, root.join("stubs"));
+        push_unique_dir(&mut release_dirs, root.join("target").join("release"));
+        push_unique_dir(&mut debug_dirs, root.join("target").join("debug"));
+    }
+
+    if let Some(home) = home_dir {
+        let base = home.join(".eronom");
+        push_unique_dir(&mut release_dirs, base.join("stubs"));
+        push_unique_dir(&mut release_dirs, base.join("bin"));
+    }
+
+    (release_dirs, debug_dirs)
+}
+
+fn find_stub_in_dir_list(
+    dirs: &[std::path::PathBuf],
+    target_name: &str,
+    host_name: &str,
+    is_host_target: bool,
+) -> Option<std::path::PathBuf> {
+    for dir in dirs {
+        let target_candidate = dir.join(target_name);
+        if target_candidate.is_file() {
+            return Some(target_candidate);
+        }
+    }
+
+    if is_host_target {
+        for dir in dirs {
+            let host_candidate = dir.join(host_name);
+            if host_candidate.is_file() {
+                return Some(host_candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_stub_in_dirs(
+    release_dirs: &[std::path::PathBuf],
+    debug_dirs: &[std::path::PathBuf],
+    target_name: &str,
+    host_name: &str,
+    is_host_target: bool,
+) -> Option<std::path::PathBuf> {
+    find_stub_in_dir_list(release_dirs, target_name, host_name, is_host_target)
+        .or_else(|| find_stub_in_dir_list(debug_dirs, target_name, host_name, is_host_target))
+}
+
 fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Option<std::path::PathBuf> {
     if let Ok(explicit) = std::env::var(env_override) {
         let p = std::path::PathBuf::from(explicit);
@@ -2741,64 +2863,25 @@ fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Opt
     let is_host_target = target.operating_system == host.operating_system
         && target.architecture == host.architecture;
 
-    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            search_dirs.push(dir.join("stubs"));
-            search_dirs.push(dir.to_path_buf());
-            if let Some(parent) = dir.parent() {
-                search_dirs.push(parent.join("stubs"));
-                search_dirs.push(parent.to_path_buf());
-            }
-        }
-    }
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let (release_dirs, debug_dirs) = collect_stub_search_dirs(
+        current_exe.as_deref(),
+        current_dir.as_deref(),
+        option_env!("CARGO_MANIFEST_DIR"),
+        home_dir.as_deref(),
+    );
 
-    if let Ok(cwd) = std::env::current_dir() {
-        search_dirs.push(cwd.join("stubs"));
-        if cfg!(debug_assertions) {
-            search_dirs.push(cwd.join("target").join("debug"));
-            search_dirs.push(cwd.join("target").join("release"));
-        } else {
-            search_dirs.push(cwd.join("target").join("release"));
-            search_dirs.push(cwd.join("target").join("debug"));
-        }
-    }
-
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let root = std::path::Path::new(manifest_dir).join("..").join("..");
-        search_dirs.push(root.join("stubs"));
-        if cfg!(debug_assertions) {
-            search_dirs.push(root.join("target").join("debug"));
-            search_dirs.push(root.join("target").join("release"));
-        } else {
-            search_dirs.push(root.join("target").join("release"));
-            search_dirs.push(root.join("target").join("debug"));
-        }
-    }
-
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let base = std::path::PathBuf::from(home).join(".eronom");
-        search_dirs.push(base.join("stubs"));
-        search_dirs.push(base.join("bin"));
-    }
-
-    for dir in &search_dirs {
-        let target_candidate = dir.join(&target_name);
-        if target_candidate.is_file() {
-            return Some(target_candidate);
-        }
-    }
-
-    if is_host_target {
-        for dir in &search_dirs {
-            let host_candidate = dir.join(&host_name);
-            if host_candidate.is_file() {
-                return Some(host_candidate);
-            }
-        }
-    }
-
-    None
+    resolve_stub_in_dirs(
+        &release_dirs,
+        &debug_dirs,
+        &target_name,
+        &host_name,
+        is_host_target,
+    )
 }
 
 /// Locates a prebuilt `eronom-gc-stub` executable matching `target`.
