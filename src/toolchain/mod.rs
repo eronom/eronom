@@ -9,8 +9,67 @@ pub struct ToolchainInfo {
     pub version: Option<String>,
 }
 
-/// Find a toolchain executable by name (e.g. "cranelift" -> "eronom-cranelift")
-pub fn find_toolchain(name: &str) -> Option<PathBuf> {
+fn is_toolchain_dir_named(path: &Path, name: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some(name)
+}
+
+fn find_exe_relative_toolchain(exe: &Path, bin_name: &str, release_only: bool) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if is_toolchain_dir_named(dir, "debug") {
+        if release_only {
+            let rel = dir.parent()?.join("release").join(bin_name);
+            if rel.is_file() {
+                return Some(rel);
+            }
+        } else {
+            let dbg = dir.join(bin_name);
+            if dbg.is_file() {
+                return Some(dbg);
+            }
+        }
+    } else if is_toolchain_dir_named(dir, "deps")
+        && dir.parent().is_some_and(|p| is_toolchain_dir_named(p, "debug"))
+    {
+        let debug_parent = dir.parent()?;
+        if release_only {
+            let rel = debug_parent.parent()?.join("release").join(bin_name);
+            if rel.is_file() {
+                return Some(rel);
+            }
+        } else {
+            let dbg = debug_parent.join(bin_name);
+            if dbg.is_file() {
+                return Some(dbg);
+            }
+        }
+    } else if release_only {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_in_target_ancestors(start: &Path, profile: &str, bin_name: &str) -> Option<PathBuf> {
+    let mut curr = Some(start);
+    while let Some(parent) = curr {
+        let candidate = parent.join("target").join(profile).join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        curr = parent.parent();
+    }
+    None
+}
+
+fn find_toolchain_in_context(
+    name: &str,
+    home_dir: Option<&Path>,
+    current_exe: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) {
         format!("eronom-{}.exe", name)
     } else {
@@ -18,92 +77,128 @@ pub fn find_toolchain(name: &str) -> Option<PathBuf> {
     };
 
     // 1. Check ~/.eronom/toolchains/bin/
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let p = PathBuf::from(&home).join(".eronom").join("toolchains").join("bin").join(&bin_name);
-        if p.exists() {
+    if let Some(home) = home_dir {
+        let p = home.join(".eronom").join("toolchains").join("bin").join(&bin_name);
+        if p.is_file() {
             return Some(p);
         }
     }
 
-    // 2. Check next to current executable
-    if let Ok(exe) = std::env::current_exe() {
-        if let Ok(canonical) = exe.canonicalize() {
-            if let Some(parent) = canonical.parent() {
-                let candidate = parent.join(&bin_name);
-                if candidate.exists() {
-                    return Some(candidate);
-                }
-            }
+    let canonical_exe = current_exe.and_then(|exe| exe.canonicalize().ok());
+
+    // 2. Check release/installed sibling next to current executable
+    if let Some(ref canonical) = canonical_exe {
+        if let Some(found) = find_exe_relative_toolchain(canonical, &bin_name, true) {
+            return Some(found);
         }
-        if let Some(parent) = exe.parent() {
-            let candidate = parent.join(&bin_name);
-            if candidate.exists() {
-                return Some(candidate);
-            }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(found) = find_exe_relative_toolchain(exe, &bin_name, true) {
+            return Some(found);
         }
     }
 
     // 3. Check system PATH
-    if let Ok(path_var) = std::env::var("PATH") {
-        let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_var.split(sep) {
-            let candidate = Path::new(dir).join(&bin_name);
-            if candidate.exists() {
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(pv) {
+            let candidate = dir.join(&bin_name);
+            if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
 
-    // 4. Check workspace target directories (target/debug, target/release, target/<target>/...)
-    let target_dirs = [
-        "target/debug",
+    // 4. Check release workspace target directories before debug fallback
+    let release_target_dirs = [
         "target/release",
-        "../target/debug",
         "../target/release",
-        "target/x86_64-unknown-linux-gnu/debug",
-        "target/x86_64-pc-windows-msvc/debug",
+        "target/x86_64-unknown-linux-gnu/release",
+        "target/x86_64-pc-windows-msvc/release",
     ];
-
-    for td in &target_dirs {
-        let p = PathBuf::from(td).join(&bin_name);
-        if p.exists() {
+    for td in &release_target_dirs {
+        let p = match current_dir {
+            Some(cwd) => cwd.join(td).join(&bin_name),
+            None => PathBuf::from(td).join(&bin_name),
+        };
+        if p.is_file() {
             return Some(p);
         }
     }
 
-    // 5. Walk ancestors of CWD and current_exe looking for target/{debug,release}/eronom-<name>
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut curr = Some(cwd.as_path());
-        while let Some(parent) = curr {
-            let d1 = parent.join("target").join("debug").join(&bin_name);
-            if d1.exists() {
-                return Some(d1);
+    // 5. Walk ancestors of CWD and current_exe for target/release/<bin_name>
+    if let Some(cwd) = current_dir {
+        if let Some(found) = find_in_target_ancestors(cwd, "release", &bin_name) {
+            return Some(found);
+        }
+    }
+    if let Some(exe) = canonical_exe.as_deref().or(current_exe) {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = find_in_target_ancestors(parent, "release", &bin_name) {
+                return Some(found);
             }
-            let d2 = parent.join("target").join("release").join(&bin_name);
-            if d2.exists() {
-                return Some(d2);
-            }
-            curr = parent.parent();
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        let canonical = exe.canonicalize().unwrap_or(exe);
-        let mut curr = canonical.parent();
-        while let Some(parent) = curr {
-            let d1 = parent.join("target").join("debug").join(&bin_name);
-            if d1.exists() {
-                return Some(d1);
+    // 6. Debug fallback: check debug sibling, debug target_dirs, and debug ancestors
+    if let Some(ref canonical) = canonical_exe {
+        if let Some(found) = find_exe_relative_toolchain(canonical, &bin_name, false) {
+            return Some(found);
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(found) = find_exe_relative_toolchain(exe, &bin_name, false) {
+            return Some(found);
+        }
+    }
+
+    let debug_target_dirs = [
+        "target/debug",
+        "../target/debug",
+        "target/x86_64-unknown-linux-gnu/debug",
+        "target/x86_64-pc-windows-msvc/debug",
+    ];
+    for td in &debug_target_dirs {
+        let p = match current_dir {
+            Some(cwd) => cwd.join(td).join(&bin_name),
+            None => PathBuf::from(td).join(&bin_name),
+        };
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Some(cwd) = current_dir {
+        if let Some(found) = find_in_target_ancestors(cwd, "debug", &bin_name) {
+            return Some(found);
+        }
+    }
+    if let Some(exe) = canonical_exe.as_deref().or(current_exe) {
+        if let Some(parent) = exe.parent() {
+            if let Some(found) = find_in_target_ancestors(parent, "debug", &bin_name) {
+                return Some(found);
             }
-            let d2 = parent.join("target").join("release").join(&bin_name);
-            if d2.exists() {
-                return Some(d2);
-            }
-            curr = parent.parent();
         }
     }
 
     None
+}
+
+/// Find a toolchain executable by name (e.g. "cranelift" -> "eronom-cranelift")
+pub fn find_toolchain(name: &str) -> Option<PathBuf> {
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    let current_dir = std::env::current_dir().ok();
+
+    find_toolchain_in_context(
+        name,
+        home_dir.as_deref(),
+        current_exe.as_deref(),
+        path_var.as_deref(),
+        current_dir.as_deref(),
+    )
 }
 
 /// Ensure the specified toolchain is available, building or installing on demand if missing
