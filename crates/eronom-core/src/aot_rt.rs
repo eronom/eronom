@@ -58,6 +58,33 @@ fn with_aot_state<R>(f: impl FnOnce(&mut AotRuntimeState) -> R) -> R {
     AOT_STATE.with(|cell| unsafe { f(&mut *cell.get()) })
 }
 
+/// Per-fiber shadow-stack and exception snapshot swapped across fiber switches.
+pub(crate) struct SavedFiberExecState {
+    pub shadow_frames: Vec<(*const u64, usize)>,
+    pub exc_pending: bool,
+    pub exc_value: Value,
+}
+
+impl SavedFiberExecState {
+    pub(crate) fn new() -> Self {
+        Self {
+            shadow_frames: Vec::with_capacity(16),
+            exc_pending: false,
+            exc_value: Value::null(),
+        }
+    }
+}
+
+/// Exchanges the active thread-local shadow-stack and exception registers with `saved`.
+#[inline]
+pub(crate) fn swap_active_exec_state(saved: &mut SavedFiberExecState) {
+    with_aot_state(|state| {
+        std::mem::swap(&mut state.shadow_frames, &mut saved.shadow_frames);
+        std::mem::swap(&mut state.exc_pending, &mut saved.exc_pending);
+        std::mem::swap(&mut state.exc_value, &mut saved.exc_value);
+    });
+}
+
 pub(crate) fn register_aot_struct_shape(name: &str, descriptor: ShapePtr) {
     with_aot_state(|state| {
         if !state.structs.contains_key(name) {
@@ -127,6 +154,8 @@ pub fn mark_aot_roots() {
             gc_mark_value(&state.exc_value);
         }
     });
+    crate::aot_rt_async::mark_aot_async_roots();
+    crate::aot_rt_fibers::mark_aot_fiber_roots();
 }
 
 /// Clears AOT shadow stack, globals, cached literal strings, registered structs, and exception state.
@@ -140,6 +169,8 @@ pub fn reset_aot_rt() {
         state.exc_pending = false;
         state.exc_value = Value::null();
     });
+    crate::aot_rt_async::reset_aot_async();
+    crate::aot_rt_fibers::reset_aot_fibers();
 }
 
 #[inline(always)]
@@ -289,24 +320,10 @@ pub extern "C" fn er_aot_get_global(name_ptr: *const u8, name_len: usize) -> u64
     Value::null().0
 }
 
-/// Unwraps a fulfilled `GcData::Promise` value for AOT `await`, passing non-promise values through.
+/// Awaits a promise (or passes non-promise values through) by suspending only the active fiber.
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_unwrap_promise(val: u64) -> u64 {
-    let v = Value(val);
-    if v.is_promise() {
-        let ptr = v.as_gc_ptr();
-        if !ptr.is_null() {
-            unsafe {
-                if let crate::gc::GcData::Promise(ref prom) = (*ptr).data {
-                    if let crate::gc::PromiseState::Fulfilled(inner) = prom.state {
-                        return inner.0;
-                    }
-                }
-            }
-        }
-        return Value::null().0;
-    }
-    val
+    crate::aot_rt_fibers::await_value_blocking_fiber(Value(val), true).0
 }
 
 /// Prints a NaN-boxed `Value` to stdout without a trailing newline.
@@ -576,6 +593,7 @@ pub use crate::aot_rt_arrays::{
     er_aot_array_pop, er_aot_array_push, er_aot_array_set, er_aot_call_value, er_aot_get_prop,
     er_aot_make_array, er_aot_set_prop, er_aot_to_iter,
 };
+pub use crate::aot_rt_async::{er_aot_drain_event_loop, er_aot_tick_event_loop};
 pub use crate::aot_rt_objects::{
     er_aot_alloc_upvalue, er_aot_closure_get_upvalue, er_aot_get_upvalue_cell,
     er_aot_make_closure_raw, er_aot_make_object, er_aot_set_upvalue_cell,
@@ -587,6 +605,8 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
     let addr = match name {
         "er_aot_init" => er_aot_init as *const (),
         "er_aot_cleanup" => er_aot_cleanup as *const (),
+        "er_aot_drain_event_loop" => er_aot_drain_event_loop as *const (),
+        "er_aot_tick_event_loop" => er_aot_tick_event_loop as *const (),
         "er_aot_push_roots" => er_aot_push_roots as *const (),
         "er_aot_pop_roots" => er_aot_pop_roots as *const (),
         "er_aot_gc_safepoint" => er_aot_gc_safepoint as *const (),

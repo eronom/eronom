@@ -8,8 +8,16 @@ pub mod path;
 pub mod system;
 pub mod time;
 
-use crate::aot_rt_arrays::er_aot_call_value;
-use crate::gc::{GcData, GcPromise, PromiseState, gc_allocate, get_or_create_string};
+use crate::aot_rt_async::{
+    native_aot_clear_timeout, native_aot_create_promise_pair, native_aot_get_io_mode,
+    native_aot_set_io_mode, native_aot_set_timeout, native_aot_sleep,
+};
+use crate::aot_rt_fibers::{
+    native_aot_bracket, native_aot_fiber_add_finalizer, native_aot_fiber_current_id,
+    native_aot_fiber_interrupt, native_aot_fiber_mask, native_aot_fiber_spawn,
+    native_aot_fiber_status, native_aot_fiber_yield, native_aot_future_await,
+    native_aot_spawn_task,
+};
 use crate::value::Value;
 
 pub use arrays_strings::*;
@@ -20,85 +28,14 @@ pub use path::*;
 pub use system::*;
 pub use time::*;
 
-fn native_aot_get_io_mode(_args: Vec<Value>) -> Value {
-    Value::string(get_or_create_string("threaded"))
-}
-
-fn native_aot_set_io_mode(_args: Vec<Value>) -> Value {
-    Value::null()
-}
-
-fn native_aot_create_promise_pair(_args: Vec<Value>) -> Value {
-    let prom = GcPromise::pending();
-    let promise_ptr = gc_allocate(GcData::Promise(Box::new(prom)));
-    let promise_val = Value::promise(promise_ptr);
-    let resolver = Value(crate::value::TAG_METHOD_RESOLVE | (promise_ptr as u64 & crate::value::PTR_MASK));
-
-    let mut map = crate::gc::get_pooled_map(2);
-    let promise_key = get_or_create_string("promise");
-    let resolve_key = get_or_create_string("resolve");
-    map.insert(crate::value::MapKey(Value::string(promise_key)), promise_val);
-    map.insert(crate::value::MapKey(Value::string(resolve_key)), resolver);
-    let ptr = gc_allocate(GcData::Object(map));
-    Value::object(ptr)
-}
-
-fn native_aot_spawn_task(args: Vec<Value>) -> Value {
-    if args.is_empty() {
-        return Value::null();
-    }
-    let func = args[0];
-    let mut call_args: Vec<u64> = Vec::new();
-    if let Some(arg_list) = args.get(1) {
-        if arg_list.is_array() {
-            let ptr = arg_list.as_gc_ptr();
-            unsafe {
-                if let GcData::Array(ref items) = (*ptr).data {
-                    call_args.extend(items.iter().map(|v| v.0));
-                }
-            }
-        }
-    }
-    let res = Value(er_aot_call_value(
-        func.0,
-        if call_args.is_empty() {
-            std::ptr::null()
-        } else {
-            call_args.as_ptr()
-        },
-        call_args.len(),
-    ));
-    let mut prom = GcPromise::pending();
-    prom.state = PromiseState::Fulfilled(res);
-    Value::promise(gc_allocate(GcData::Promise(Box::new(prom))))
-}
-
-fn native_aot_future_await(args: Vec<Value>) -> Value {
-    let Some(&val) = args.first() else {
-        return Value::null();
-    };
-    if val.is_promise() {
-        let ptr = val.as_gc_ptr();
-        if !ptr.is_null() {
-            unsafe {
-                if let GcData::Promise(ref prom) = (*ptr).data {
-                    if let PromiseState::Fulfilled(res) = prom.state {
-                        return res;
-                    }
-                }
-            }
-        }
-        return Value::null();
-    }
-    val
-}
-
 fn resolve_fn_ptr(name: &str) -> Option<fn(Vec<Value>) -> Value> {
     let f: fn(Vec<Value>) -> Value = match name {
-        // Time & blocking sleep
+        // Time, timers, & sleep
         "now" => native_now,
         "localTimeString" => native_local_time_string,
-        "sleep" => native_sleep_blocking,
+        "sleep" => native_aot_sleep,
+        "setTimeout" => native_aot_set_timeout,
+        "clearTimeout" => native_aot_clear_timeout,
 
         // Collection & string globals
         "arrayLen" => native_array_len,
@@ -115,22 +52,30 @@ fn resolve_fn_ptr(name: &str) -> Option<fn(Vec<Value>) -> Value> {
         "stringIndexOf" => native_string_index_of,
 
         // File API (`std/io`)
-        "Eronom_nativeFileExists" => native_eronom_file_exists_sync,
-        "Eronom_nativeFileText" => native_eronom_file_text_sync,
-        "Eronom_nativeFileJson" => native_eronom_file_json_sync,
+        "Eronom_nativeFileExists" => native_eronom_file_exists_aot,
+        "Eronom_nativeFileText" => native_eronom_file_text_aot,
+        "Eronom_nativeFileJson" => native_eronom_file_json_aot,
         "Eronom_nativeGetMimeType" => native_eronom_get_mime_type,
         "Eronom_nativeGetFileSize" => native_eronom_get_file_size,
         "Eronom_nativeIsFile" => native_eronom_is_file,
-        "Eronom_nativeWriteFile" => native_eronom_write_file_sync,
+        "Eronom_nativeWriteFile" => native_eronom_write_file_aot,
         "file" => native_file_global_aot,
         "write" => native_write_global_aot,
 
-        // Blocking AOT compatibility for `std/io` Io.* helpers
+        // Cooperative evented I/O & multi-fiber concurrency (`std/io`, `std/task`)
         "getIoMode" => native_aot_get_io_mode,
         "setIoMode" => native_aot_set_io_mode,
         "spawnTask" | "spawn" => native_aot_spawn_task,
         "futureAwait" => native_aot_future_await,
         "createPromisePair" => native_aot_create_promise_pair,
+        "Eronom_fiberSpawn" => native_aot_fiber_spawn,
+        "Eronom_fiberYield" => native_aot_fiber_yield,
+        "Eronom_fiberCurrentId" => native_aot_fiber_current_id,
+        "Eronom_fiberStatus" => native_aot_fiber_status,
+        "Eronom_fiberInterrupt" => native_aot_fiber_interrupt,
+        "Eronom_fiberMask" => native_aot_fiber_mask,
+        "Eronom_fiberAddFinalizer" => native_aot_fiber_add_finalizer,
+        "Eronom_bracket" => native_aot_bracket,
 
         // Filesystem (`std/fs`)
         "Eronom_nativeReadDir" => native_fs_read_dir,

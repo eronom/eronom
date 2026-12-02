@@ -107,6 +107,30 @@ pub fn native_fetch_sync(args: Vec<Value>) -> Value {
     }
 }
 
+/// Executes a non-blocking HTTP/HTTPS GET on a worker thread, suspending only the active AOT fiber.
+#[cfg(feature = "tls")]
+pub fn native_fetch_evented(args: Vec<Value>) -> Value {
+    let Some(url_str) = args.first().and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        eprintln!("[FetchEvented] Error: URL must be a string");
+        return Value::null();
+    };
+    drop(args);
+    eronom_core::aot_rt_async::run_evented_on_worker(move |ptr| {
+        let res = perform_native_fetch(&url_str);
+        eronom_core::event_loop::AsyncResult::ResolveFetchPromise(ptr, res)
+    })
+}
+
+/// Mode-aware outbound `fetch` dispatcher for AOT runtimes (`evented` vs `threaded`).
+#[cfg(feature = "tls")]
+pub fn native_fetch_aot(args: Vec<Value>) -> Value {
+    if eronom_core::aot_rt_async::is_evented_io() {
+        native_fetch_evented(args)
+    } else {
+        native_fetch_sync(args)
+    }
+}
+
 #[cfg(feature = "tls")]
 pub fn native_crypto_hash(args: Vec<Value>) -> Value {
     if args.is_empty() {
@@ -312,7 +336,9 @@ pub fn native_crypto_random_int(args: Vec<Value>) -> Value {
 #[cfg(feature = "tls")]
 fn resolve_net_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
     let f: fn(Vec<Value>) -> Value = match name {
-        "fetch" | "fetchSync" => native_fetch_sync,
+        "fetch" => native_fetch_aot,
+        "fetchSync" => native_fetch_sync,
+        "fetchEvented" => native_fetch_evented,
         "Eronom_nativeCryptoHash" => native_crypto_hash,
         "Eronom_nativeCryptoHmac" => native_crypto_hmac,
         "Eronom_nativeCryptoTimingSafeEqual" => native_crypto_timing_safe_equal,
@@ -331,6 +357,7 @@ pub fn is_net_stdlib_global(name: &str) -> bool {
         name,
         "fetch"
             | "fetchSync"
+            | "fetchEvented"
             | "Eronom_nativeCryptoHash"
             | "Eronom_nativeCryptoHmac"
             | "Eronom_nativeCryptoTimingSafeEqual"
@@ -361,6 +388,7 @@ mod common_tests {
         for name in [
             "fetch",
             "fetchSync",
+            "fetchEvented",
             "Eronom_nativeCryptoHash",
             "Eronom_nativeCryptoHmac",
             "Eronom_nativeCryptoTimingSafeEqual",

@@ -289,8 +289,75 @@ pub fn native_file_global_aot(args: Vec<Value>) -> Value {
     construct_file_object_by_shape(find_aot_struct_by_name("File"), path_str, mime, size as usize)
 }
 
+/// Mode-aware file existence check (`Eronom_nativeFileExists`): suspends current fiber when `evented` mode is active.
+pub fn native_eronom_file_exists_aot(args: Vec<Value>) -> Value {
+    if !crate::aot_rt_async::is_evented_io() {
+        return native_eronom_file_exists_sync(args);
+    }
+    let Some(path_str) = args.first().and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return Value::boolean(false);
+    };
+    drop(args);
+    crate::aot_rt_async::run_evented_on_worker(move |ptr| {
+        let exists = std::path::Path::new(&path_str).exists();
+        crate::event_loop::AsyncResult::ResolvePromise(ptr, Value::boolean(exists))
+    })
+}
+
+/// Mode-aware UTF-8 file read (`Eronom_nativeFileText`): suspends current fiber when `evented` mode is active.
+pub fn native_eronom_file_text_aot(args: Vec<Value>) -> Value {
+    if !crate::aot_rt_async::is_evented_io() {
+        return native_eronom_file_text_sync(args);
+    }
+    let Some(path_str) = args.first().and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return Value::null();
+    };
+    drop(args);
+    crate::aot_rt_async::run_evented_on_worker(move |ptr| {
+        let content = std::fs::read_to_string(&path_str).map_err(|e| e.to_string());
+        crate::event_loop::AsyncResult::ResolveTextPromise(ptr, content)
+    })
+}
+
+/// Mode-aware JSON file read (`Eronom_nativeFileJson`): suspends current fiber when `evented` mode is active.
+pub fn native_eronom_file_json_aot(args: Vec<Value>) -> Value {
+    if !crate::aot_rt_async::is_evented_io() {
+        return native_eronom_file_json_sync(args);
+    }
+    let Some(path_str) = args.first().and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+        return Value::null();
+    };
+    drop(args);
+    crate::aot_rt_async::run_evented_on_worker(move |ptr| {
+        let content = std::fs::read_to_string(&path_str).map_err(|e| e.to_string());
+        crate::event_loop::AsyncResult::ResolveJsonPromise(ptr, content)
+    })
+}
+
+/// Mode-aware file write or copy (`Eronom_nativeWriteFile`): suspends current fiber when `evented` mode is active.
+pub fn native_eronom_write_file_aot(args: Vec<Value>) -> Value {
+    if !crate::aot_rt_async::is_evented_io() {
+        return native_eronom_write_file_sync(args);
+    }
+    if args.len() < 3 {
+        return Value::number(0.0);
+    }
+    let Some(path_str) = args[0].as_str().map(|s| s.to_string()) else {
+        return Value::number(0.0);
+    };
+    let Some(data_str) = args[1].as_str().map(|s| s.to_string()) else {
+        return Value::number(0.0);
+    };
+    let is_src_file = args[2].as_boolean();
+    drop(args);
+    crate::aot_rt_async::run_evented_on_worker(move |ptr| {
+        let res = write_file_helper(&path_str, &data_str, is_src_file);
+        crate::event_loop::AsyncResult::ResolveWritePromise(ptr, res)
+    })
+}
+
 /// Global `write(path, data)` implementation for AOT runtimes.
 pub fn native_write_global_aot(args: Vec<Value>) -> Value {
-    native_write_global_with(args, native_eronom_write_file_sync)
+    native_write_global_with(args, native_eronom_write_file_aot)
 }
 

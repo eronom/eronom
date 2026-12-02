@@ -1022,7 +1022,7 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
         &[]
     };
 
-    let mut stack_roots = [callee; 8];
+    let mut stack_roots = [callee; 16];
     let mut heap_roots = Vec::new();
     let root_slice: &[u64] = if raw_args.len() < stack_roots.len() {
         stack_roots[1..1 + raw_args.len()].copy_from_slice(raw_args);
@@ -1058,14 +1058,7 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
         if vc.is_method_resolve() {
             let promise_ptr = vc.as_gc_ptr();
             let resolved_val = args.first().copied().unwrap_or_else(Value::null);
-            if !promise_ptr.is_null() {
-                unsafe {
-                    if let GcData::Promise(ref mut prom) = (*promise_ptr).data {
-                        prom.state = crate::gc::PromiseState::Fulfilled(resolved_val);
-                        crate::gc::gc_write_barrier(promise_ptr, &resolved_val);
-                    }
-                }
-            }
+            crate::aot_rt_async::fulfill_promise_and_wake(promise_ptr, resolved_val);
             return Value::null().0;
         }
 
@@ -1101,9 +1094,9 @@ pub extern "C" fn er_aot_call_value(callee: u64, args_ptr: *const u64, arg_count
                             };
                             let arg = [alloc_aot_string(&fname)];
                             let res = match bm.method {
-                                BuiltinMethodId::FileExists => crate::stdlib::file::native_eronom_file_exists_sync(arg.to_vec()),
-                                BuiltinMethodId::FileText => crate::stdlib::file::native_eronom_file_text_sync(arg.to_vec()),
-                                _ => crate::stdlib::file::native_eronom_file_json_sync(arg.to_vec()),
+                                BuiltinMethodId::FileExists => crate::stdlib::file::native_eronom_file_exists_aot(arg.to_vec()),
+                                BuiltinMethodId::FileText => crate::stdlib::file::native_eronom_file_text_aot(arg.to_vec()),
+                                _ => crate::stdlib::file::native_eronom_file_json_aot(arg.to_vec()),
                             };
                             return res.0;
                         }
