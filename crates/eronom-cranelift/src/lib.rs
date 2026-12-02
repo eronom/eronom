@@ -2459,6 +2459,15 @@ impl CraneliftBackend {
                         awaited,
                         self.uses_gc_stub,
                     )?;
+                    self.emit_exc_check(
+                        builder,
+                        func,
+                        idx,
+                        &block_map,
+                        &int_vars,
+                        &promoted_cells,
+                        shadow_slot,
+                    )?;
                 }
                 EirInst::Throw { val } => {
                     if self.uses_gc_stub {
@@ -5330,5 +5339,522 @@ app.listen({port})
         assert_eq!(select_stub_tier(true, false, false), StubTier::HttpPlain);
         assert_eq!(select_stub_tier(true, true, true), StubTier::HttpTls);
         assert_eq!(select_stub_tier(false, true, false), StubTier::HttpTls);
+    }
+
+    #[test]
+    fn test_gc_stub_timers_set_clear_timeout_and_sleep_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_timers_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_timers_bin_{}", pid));
+
+        let script = r#"
+let order = []
+let cancelledHit = false
+
+let tCancel = setTimeout(() => {
+    cancelledHit = true
+}, 5)
+clearTimeout(tCancel)
+
+setTimeout((msg) => {
+    arrayPush(order, msg)
+}, 30, "third")
+
+setTimeout(() => {
+    arrayPush(order, "first")
+    setTimeout(() => {
+        arrayPush(order, "nested")
+    }, 10)
+}, 10)
+
+let pair = createPromisePair()
+setTimeout((resolve, val) => {
+    gc()
+    resolve(val)
+}, 15, pair.resolve, 99)
+
+let awaitedPair = futureAwait(pair.promise)
+await sleep(5)
+setTimeout(() => {
+    print("order:" + order.join(",") + ":cancelled=" + cancelledHit + ":pair=" + awaitedPair)
+}, 60)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Timers AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute timers binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Timers binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        assert!(
+            stdout.contains("order:first,nested,third:cancelled=false:pair=99"),
+            "Unexpected timers stdout:\n{}",
+            stdout
+        );
+    }
+
+    #[test]
+    fn test_gc_stub_fibers_task_and_concurrent_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_fibers_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_fibers_bin_{}", pid));
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let task_import = std_dir
+            .join("task.er")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let schedule_import = std_dir
+            .join("schedule.er")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let script = format!(
+            r#"
+import {{ Task }} from "{task_import}"
+import {{ Schedule }} from "{schedule_import}"
+
+let trace = []
+let f1 = () => {{
+    arrayPush(trace, "a1")
+    Task.yield()
+    arrayPush(trace, "a2")
+    return 10
+}}
+let f2 = () => {{
+    arrayPush(trace, "b1")
+    Task.yield()
+    arrayPush(trace, "b2")
+    return 20
+}}
+
+let allRes = Task.all([f1, f2])
+print("interleave:" + trace.join(",") + ":sum=" + (allRes[0] + allRes[1]))
+
+let loserCleaned = 0
+let slow = () => {{
+    Task.addFinalizer(() => {{
+        loserCleaned = 1
+    }})
+    while (true) {{
+        Task.yield()
+    }}
+    return "slow"
+}}
+let fast = () => {{
+    Task.yield()
+    return "fast"
+}}
+let winner = Task.race([slow, fast])
+print("race:" + winner + ":cleaned=" + loserCleaned)
+
+let bracketLog = []
+let bRes = Task.bracket(
+    () => {{
+        arrayPush(bracketLog, "acq")
+        return 7
+    }},
+    (r) => {{
+        arrayPush(bracketLog, "use:" + r)
+        return r * 6
+    }},
+    (r) => {{
+        arrayPush(bracketLog, "rel:" + r)
+    }}
+)
+print("bracket:" + bRes + ":" + bracketLog.join(","))
+
+let concSum = 0
+const addA = (n) => {{
+    Task.yield()
+    concSum = concSum + n
+}}
+const addB = (n) => {{
+    Task.yield()
+    concSum = concSum + n
+}}
+concurrent {{
+    addA(15)
+    addB(27)
+}}
+print("concurrent:" + concSum)
+
+let doubled = Task.forEach([1, 2, 3, 4], 2, (item, idx) => {{
+    Task.yield()
+    return item * 2 + idx
+}})
+print("foreach:" + doubled.join(","))
+
+let scopeCleaned = 0
+try {{
+    Task.scope((scope) => {{
+        scope.spawn(() => {{
+            Task.addFinalizer(() => {{
+                scopeCleaned = 1
+            }})
+            while (true) {{
+                Task.yield()
+            }}
+        }})
+        Task.yield()
+        throw "ScopeAbort"
+    }})
+}} catch (err) {{
+    print("scope:" + err + ":cleaned=" + scopeCleaned)
+}}
+
+let timedOutCaught = false
+let timeoutCleaned = 0
+try {{
+    Task.timeout(15, () => {{
+        Task.addFinalizer(() => {{
+            timeoutCleaned = 1
+        }})
+        while (true) {{
+            Task.yield()
+        }}
+    }})
+}} catch (err) {{
+    timedOutCaught = true
+}}
+print("timeout:" + timedOutCaught + ":cleaned=" + timeoutCleaned)
+
+let attempts = 0
+let retryRes = Schedule.exponential(1, 2.0).maxRetries(4).retry(() => {{
+    attempts = attempts + 1
+    if (attempts < 3) {{
+        throw "RetryLater"
+    }}
+    return 777
+}})
+print("retry:" + retryRes + ":attempts=" + attempts)
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Fibers AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute fibers binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Fibers binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        for expected_line in [
+            "interleave:a1,b1,a2,b2:sum=30",
+            "race:fast:cleaned=1",
+            "bracket:42:acq,use:7,rel:7",
+            "concurrent:42",
+            "foreach:2,5,8,11",
+            "scope:ScopeAbort:cleaned=1",
+            "timeout:true:cleaned=1",
+            "retry:777:attempts=3",
+        ] {
+            assert!(
+                stdout.contains(expected_line),
+                "Missing expected line '{}' in fibers stdout:\n{}",
+                expected_line,
+                stdout
+            );
+        }
+    }
+
+    #[test]
+    fn test_gc_stub_evented_io_file_and_fetch_evented_e2e() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock fetch server");
+        let fetch_port = listener.local_addr().unwrap().port();
+        let mock_handle = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for idx in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    handlers.push(thread::spawn(move || {
+                        let mut req_buf = [0u8; 512];
+                        let _ = stream.read(&mut req_buf);
+                        if idx == 0 {
+                            std::thread::sleep(Duration::from_millis(45));
+                        }
+                        let body = format!("{{\"ok\":true,\"seq\":{}}}", idx + 1);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }));
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_evented_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_evented_bin_{}", pid));
+        let io_file = temp_dir.join(format!("test_gc_evented_io_{}.txt", pid));
+        let copy_file = temp_dir.join(format!("test_gc_evented_copy_{}.txt", pid));
+        let json_file = temp_dir.join(format!("test_gc_evented_json_{}.json", pid));
+        std::fs::write(&json_file, "{\"hello\":\"eronom\",\"count\":7}").unwrap();
+
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let io_import = std_dir
+            .join("io.er")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let io_p = io_file.to_string_lossy().replace('\\', "/");
+        let cp_p = copy_file.to_string_lossy().replace('\\', "/");
+        let js_p = json_file.to_string_lossy().replace('\\', "/");
+
+        let script = format!(
+            r#"
+import {{ Io, file, write }} from "{io_import}"
+
+Io.setMode("evented")
+print("mode:" + Io.getMode())
+
+let timerDuringFetch = false
+setTimeout(() => {{
+    timerDuringFetch = true
+}}, 10)
+
+let r1 = fetchEvented("http://127.0.0.1:{fetch_port}/one")
+let j1 = r1.json()
+print("fetch1:" + j1.ok + ":" + j1.seq + ":timer=" + timerDuringFetch)
+
+let r2 = fetch("http://127.0.0.1:{fetch_port}/two")
+let j2 = r2.json()
+print("fetch2:" + j2.ok + ":" + j2.seq)
+
+let written = write("{io_p}", "evented-file-payload")
+let f = file("{io_p}")
+let cpBytes = write("{cp_p}", f)
+let cpFile = file("{cp_p}")
+let jf = file("{js_p}").json()
+print("file:" + written + ":" + cpBytes + ":" + cpFile.exists() + ":" + cpFile.text() + ":" + jf.hello + ":" + jf.count)
+
+let fut = Io.spawn(() => {{
+    return file("{cp_p}").text()
+}}, [])
+print("iospawn:" + Io.wait(fut))
+
+let concCount = 0
+const bgFetch = (path) => {{
+    let res = fetchEvented("http://127.0.0.1:{fetch_port}" + path)
+    if (res.json().ok) {{
+        concCount = concCount + 1
+    }}
+}}
+concurrent {{
+    bgFetch("/three")
+    bgFetch("/four")
+}}
+print("concfetch:" + concCount)
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Evented I/O AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute evented I/O binary");
+        let _ = mock_handle.join();
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        let _ = std::fs::remove_file(&io_file);
+        let _ = std::fs::remove_file(&copy_file);
+        let _ = std::fs::remove_file(&json_file);
+
+        assert!(
+            out.status.success(),
+            "Evented I/O binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        for expected_line in [
+            "mode:evented",
+            "fetch1:true:1:timer=true",
+            "fetch2:true:2",
+            "file:20:20:true:evented-file-payload:eronom:7",
+            "iospawn:evented-file-payload",
+            "concfetch:2",
+        ] {
+            assert!(
+                stdout.contains(expected_line),
+                "Missing expected line '{}' in evented I/O stdout:\n{}",
+                expected_line,
+                stdout
+            );
+        }
+    }
+
+    #[test]
+    fn test_gc_stub_http_server_with_fetch_evented_and_timers_e2e() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = upstream.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let body = "{\"upstream\":\"ok\"}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let port_probe = TcpListener::bind("127.0.0.1:0").expect("bind server port probe");
+        let srv_port = port_probe.local_addr().unwrap().port();
+        drop(port_probe);
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_srv_evented_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_srv_evented_bin_{}", pid));
+        let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("std");
+        let http_import = std_dir
+            .join("http.er")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let script = format!(
+            r#"
+import {{ Response }} from "{http_import}"
+
+let timerFired = 0
+setTimeout(() => {{
+    timerFired = timerFired + 1
+}}, 5)
+
+serve({{
+    port: {srv_port},
+    fetch: (req) => {{
+        if (req.path == "/proxy") {{
+            let res = fetchEvented("http://127.0.0.1:{upstream_port}/data")
+            return Response.json({{ upstream: res.json().upstream, timers: timerFired }})
+        }}
+        return Response.text("ok")
+    }}
+}})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "HTTP evented AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let mut child = Command::new(&actual_bin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn evented HTTP server");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::net::TcpStream::connect(("127.0.0.1", srv_port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        // Wait until timer has definitely ticked on uWebSockets loop.
+        std::thread::sleep(Duration::from_millis(60));
+        let resp = send_http(b"GET /proxy HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+        let _ = child.kill();
+        let _ = child.wait_with_output();
+        let _ = upstream_handle.join();
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+
+        let resp = resp.expect("GET /proxy response");
+        assert!(
+            resp.contains("200")
+                && resp.contains("\"upstream\":\"ok\"")
+                && resp.contains("\"timers\":1"),
+            "Unexpected /proxy response:\n{}",
+            resp
+        );
     }
 }

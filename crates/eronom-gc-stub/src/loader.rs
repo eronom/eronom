@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use eronom_core::aot_payload::{
     AotArch, AotNativePayload, AotRelocKind, AotSec, AotTargetKind,
 };
-use eronom_core::aot_rt::{er_aot_cleanup, er_aot_init, resolve_aot_symbol};
+use eronom_core::aot_rt::{
+    er_aot_cleanup, er_aot_drain_event_loop, er_aot_init, resolve_aot_symbol,
+};
 
 use crate::platform::{ExecutableRegion, align_up};
 
@@ -214,6 +216,9 @@ pub fn execute_payload(
 
     er_aot_init();
     let result = entry_fn();
+    if result == 0 {
+        er_aot_drain_event_loop();
+    }
     er_aot_cleanup();
 
     Ok(result)

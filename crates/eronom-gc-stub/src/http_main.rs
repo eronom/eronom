@@ -9,14 +9,14 @@ use std::ffi::{c_char, c_void};
 use eronom_core::aot_rt::{
     er_aot_alloc_str, er_aot_call_value, er_aot_gc_safepoint, er_aot_get_prop,
     er_aot_is_truthy, er_aot_make_object, er_aot_pop_roots, er_aot_push_roots,
-    set_aot_global_resolver,
+    er_aot_tick_event_loop, set_aot_global_resolver,
 };
 use eronom_core::gc::{GcData, get_or_create_string, get_pooled_map, gc_allocate};
 use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
 use eronom_net::natives::resolve_net_stdlib_global;
-use eronom_net::{er_clif_aot_serve, er_clif_aot_write_response};
+use eronom_net::{er_clif_aot_serve, er_clif_aot_write_response, er_http_create_timer};
 
 #[global_allocator]
 static GLOBAL: eronom_core::alloc::MiMalloc = eronom_core::alloc::MiMalloc;
@@ -691,6 +691,12 @@ extern "C" fn aot_http_request_handler(
     }
 
     er_aot_pop_roots();
+    er_aot_tick_event_loop();
+    er_aot_gc_safepoint();
+}
+
+extern "C" fn aot_http_event_loop_timer(_timer: *mut c_void) {
+    er_aot_tick_event_loop();
     er_aot_gc_safepoint();
 }
 
@@ -724,6 +730,7 @@ pub extern "C" fn er_aot_serve(config_val: u64) -> u64 {
 
     let prev_srv = ACTIVE_AOT_SERVER_VAL.with(|c| c.replace(srv_val));
     unsafe {
+        er_http_create_timer(10, aot_http_event_loop_timer);
         er_clif_aot_serve(port, aot_http_request_handler, fetch_val as usize as *mut c_void);
     }
     ACTIVE_AOT_SERVER_VAL.with(|c| c.set(prev_srv));
