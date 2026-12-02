@@ -39,62 +39,15 @@ impl VM {
 
             for task in tasks {
                 match task.result {
-                    AsyncResult::ResolvePromise(promise_ptr, _) |
-                    AsyncResult::ResolveFetchPromise(promise_ptr, _) |
-                    AsyncResult::ResolveTextPromise(promise_ptr, _) |
-                    AsyncResult::ResolveJsonPromise(promise_ptr, _) |
-                    AsyncResult::ResolveWritePromise(promise_ptr, _) => {
-                        let resolved_value = match task.result {
-                            AsyncResult::ResolvePromise(_, val) => val,
-                            AsyncResult::ResolveFetchPromise(_, res) => {
-                                match res {
-                                    Ok(body_str) => {
-                                        let mut map = crate::vm::gc::get_pooled_map(2);
-                                        let body_key = crate::vm::gc::intern_string("_body");
-                                        let body_val = crate::vm::gc::gc_alloc_string(&body_str);
-                                        map.insert(crate::vm::value::MapKey(Value::string(body_key)), Value::string(body_val));
-                                        let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Object(map));
-                                        Value::object(ptr)
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[FetchAsyncPromise] Error: {}", e);
-                                        Value::null()
-                                    }
-                                }
-                            }
-                            AsyncResult::ResolveTextPromise(_, res) => {
-                                match res {
-                                    Ok(content) => {
-                                        let ptr = crate::vm::gc::gc_alloc_string(&content);
-                                        Value::string(ptr)
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[FileTextPromise] Error: {}", e);
-                                        Value::null()
-                                    }
-                                }
-                            }
-                            AsyncResult::ResolveJsonPromise(_, res) => {
-                                match res {
-                                    Ok(content) => {
-                                        crate::vm::json_parse(&content).unwrap_or(Value::null())
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[FileJsonPromise] Error: {}", e);
-                                        Value::null()
-                                    }
-                                }
-                            }
-                            AsyncResult::ResolveWritePromise(_, res) => {
-                                match res {
-                                    Ok(bytes) => Value::number(bytes as f64),
-                                    Err(e) => {
-                                        eprintln!("[FileWritePromise] Error: {}", e);
-                                        Value::number(0.0)
-                                    }
-                                }
-                            }
-                            _ => unreachable!(),
+                    AsyncResult::ResolvePromise(..) |
+                    AsyncResult::ResolveFetchPromise(..) |
+                    AsyncResult::ResolveTextPromise(..) |
+                    AsyncResult::ResolveJsonPromise(..) |
+                    AsyncResult::ResolveWritePromise(..) => {
+                        let Some((promise_ptr, resolved_value)) =
+                            eronom_core::event_loop::resolve_async_result_value(task.result)
+                        else {
+                            continue;
                         };
 
                         let (suspended_stack, suspended_frames) = unsafe {
