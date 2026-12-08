@@ -123,6 +123,7 @@ pub struct CraneliftBackend {
     json_stringify_fid: Option<FuncId>,
     str_concat_fid: Option<FuncId>,
     global_data_ids: HashMap<String, DataId>,
+    struct_shape_data_ids: HashMap<String, DataId>,
     string_literals: HashMap<String, DataId>,
 }
 
@@ -195,6 +196,7 @@ impl CraneliftBackend {
             json_stringify_fid: None,
             str_concat_fid: None,
             global_data_ids: HashMap::new(),
+            struct_shape_data_ids: HashMap::new(),
             string_literals: HashMap::new(),
         })
     }
@@ -381,6 +383,173 @@ impl CraneliftBackend {
         self.module.define_data(id, &desc)?;
         self.string_literals.insert(text.to_string(), id);
         Ok(id)
+    }
+
+    fn ensure_struct_shape_slot(&mut self, name: &str) -> anyhow::Result<DataId> {
+        if let Some(&id) = self.struct_shape_data_ids.get(name) {
+            return Ok(id);
+        }
+        let idx = self.struct_shape_data_ids.len();
+        let data_id = self
+            .module
+            .declare_data(&format!("__er_shape_{}", idx), Linkage::Local, true, false)?;
+        let mut desc = DataDescription::new();
+        desc.define_zeroinit(8);
+        self.module.define_data(data_id, &desc)?;
+        self.struct_shape_data_ids.insert(name.to_string(), data_id);
+        Ok(data_id)
+    }
+
+    fn emit_struct_field_load(
+        &self,
+        builder: &mut FunctionBuilder,
+        obj_ptr: cranelift_codegen::ir::Value,
+        use_heap: bool,
+        offset: usize,
+    ) -> cranelift_codegen::ir::Value {
+        use eronom_core::gc::{GC_STRUCT_FIELDS_INLINE_OFFSET, GC_STRUCT_FIELDS_PTR_OFFSET};
+        if use_heap {
+            let heap_ptr = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                obj_ptr,
+                GC_STRUCT_FIELDS_PTR_OFFSET,
+            );
+            builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                heap_ptr,
+                (offset * 8) as i32,
+            )
+        } else {
+            builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                obj_ptr,
+                GC_STRUCT_FIELDS_INLINE_OFFSET + (offset * 8) as i32,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_struct_field_store(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        obj_val: cranelift_codegen::ir::Value,
+        obj_ptr: cranelift_codegen::ir::Value,
+        use_heap: bool,
+        offset: usize,
+        new_val: cranelift_codegen::ir::Value,
+    ) -> anyhow::Result<()> {
+        use eronom_core::gc::{
+            GC_COLOR_BLACK_U8, GC_OBJECT_COLOR_OFFSET, GC_STRUCT_FIELDS_INLINE_OFFSET,
+            GC_STRUCT_FIELDS_PTR_OFFSET,
+        };
+        if use_heap {
+            let heap_ptr = builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                obj_ptr,
+                GC_STRUCT_FIELDS_PTR_OFFSET,
+            );
+            builder.ins().store(
+                MemFlagsData::new(),
+                new_val,
+                heap_ptr,
+                (offset * 8) as i32,
+            );
+        } else {
+            builder.ins().store(
+                MemFlagsData::new(),
+                new_val,
+                obj_ptr,
+                GC_STRUCT_FIELDS_INLINE_OFFSET + (offset * 8) as i32,
+            );
+        }
+
+        let color = builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            obj_ptr,
+            GC_OBJECT_COLOR_OFFSET,
+        );
+        let black_c = builder.ins().iconst(types::I8, GC_COLOR_BLACK_U8 as i64);
+        let is_black = builder.ins().icmp(IntCC::Equal, color, black_c);
+        let wb_slow = builder.create_block();
+        let wb_done = builder.create_block();
+        builder.ins().brif(is_black, wb_slow, &[], wb_done, &[]);
+
+        builder.switch_to_block(wb_slow);
+        self.call_aot_rt(
+            builder,
+            "er_aot_gc_write_barrier",
+            &[types::I64, types::I64],
+            None,
+            &[obj_val, new_val],
+        )?;
+        builder.ins().jump(wb_done, &[]);
+
+        builder.switch_to_block(wb_done);
+        Ok(())
+    }
+
+    fn emit_struct_shape_guard(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        obj_val: cranelift_codegen::ir::Value,
+        shape_data_id: DataId,
+        fast_blk: Block,
+        slow_blk: Block,
+    ) -> cranelift_codegen::ir::Value {
+        use eronom_core::gc::{
+            GC_DATA_TAG_STRUCT, GC_OBJECT_DATA_TAG_OFFSET, GC_STRUCT_DESC_OFFSET,
+        };
+        use eronom_core::value::{PTR_MASK, TAG_OBJECT};
+
+        let tag_mask = builder.ins().iconst(types::I64, (!PTR_MASK) as i64);
+        let obj_tag = builder.ins().iconst(types::I64, TAG_OBJECT as i64);
+        let masked_tag = builder.ins().band(obj_val, tag_mask);
+        let is_obj = builder.ins().icmp(IntCC::Equal, masked_tag, obj_tag);
+
+        let chk_ptr_blk = builder.create_block();
+        builder.ins().brif(is_obj, chk_ptr_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(chk_ptr_blk);
+        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+        let obj_ptr = builder.ins().band(obj_val, ptr_mask);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let non_null = builder.ins().icmp(IntCC::NotEqual, obj_ptr, zero);
+
+        let chk_tag_blk = builder.create_block();
+        builder.ins().brif(non_null, chk_tag_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(chk_tag_blk);
+        let data_tag = builder.ins().load(
+            types::I8,
+            MemFlagsData::new(),
+            obj_ptr,
+            GC_OBJECT_DATA_TAG_OFFSET,
+        );
+        let expected_tag = builder.ins().iconst(types::I8, GC_DATA_TAG_STRUCT as i64);
+        let is_struct = builder.ins().icmp(IntCC::Equal, data_tag, expected_tag);
+
+        let chk_desc_blk = builder.create_block();
+        builder.ins().brif(is_struct, chk_desc_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(chk_desc_blk);
+        let data_ref = self.module.declare_data_in_func(shape_data_id, builder.func);
+        let slot_ptr = builder.ins().symbol_value(types::I64, data_ref);
+        let expected_shape = builder.ins().load(types::I64, MemFlagsData::new(), slot_ptr, 0);
+        let actual_shape = builder.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            obj_ptr,
+            GC_STRUCT_DESC_OFFSET,
+        );
+        let shape_match = builder.ins().icmp(IntCC::Equal, actual_shape, expected_shape);
+        builder.ins().brif(shape_match, fast_blk, &[], slow_blk, &[]);
+
+        obj_ptr
     }
 
     fn emit_interned_string_val(
@@ -792,6 +961,10 @@ impl CraneliftBackend {
         }
 
         // 2. Pre-scan and declare global variables and string literals
+        let layout_names: Vec<String> = eir.struct_layouts.keys().cloned().collect();
+        for s_name in layout_names {
+            self.ensure_struct_shape_slot(&s_name)?;
+        }
         for func in &eir.functions {
             for inst in &func.instructions {
                 match inst {
@@ -823,11 +996,33 @@ impl CraneliftBackend {
                     }
                     EirInst::DefineStruct { name, fields, methods } => {
                         self.intern_literal_data(name)?;
+                        self.ensure_struct_shape_slot(name)?;
                         for f in fields {
                             self.intern_literal_data(f)?;
                         }
                         for (m_name, _, _) in methods {
                             self.intern_literal_data(m_name)?;
+                        }
+                    }
+                    EirInst::AllocStruct { name, .. } => {
+                        self.intern_literal_data(name)?;
+                        self.ensure_struct_shape_slot(name)?;
+                    }
+                    EirInst::StructGetField {
+                        struct_name,
+                        field_name,
+                        trusted,
+                        ..
+                    }
+                    | EirInst::StructSetField {
+                        struct_name,
+                        field_name,
+                        trusted,
+                        ..
+                    } => {
+                        self.ensure_struct_shape_slot(struct_name)?;
+                        if !*trusted {
+                            self.intern_literal_data(field_name)?;
                         }
                     }
                     _ => {}
@@ -934,7 +1129,7 @@ impl CraneliftBackend {
         &mut self,
         builder: &mut FunctionBuilder,
         func: &EirFunction,
-        _eir: &EirModule,
+        eir: &EirModule,
     ) -> anyhow::Result<()> {
         use std::collections::BTreeSet;
         use eronom_core::value::{PTR_MASK, TAG_FALSE, TAG_FUNCTION, TAG_NULL, TAG_TRUE};
@@ -2240,7 +2435,192 @@ impl CraneliftBackend {
                             }
                         }
 
-                        self.call_aot_rt(builder, "er_aot_struct_finish", &[types::I64], None, &[handle])?;
+                        let shape_val = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_struct_finish",
+                                &[types::I64],
+                                Some(types::I64),
+                                &[handle],
+                            )?
+                            .unwrap();
+                        if let Some(&shape_data_id) = self.struct_shape_data_ids.get(name) {
+                            let data_ref = self.module.declare_data_in_func(shape_data_id, builder.func);
+                            let slot_ptr = builder.ins().symbol_value(types::I64, data_ref);
+                            builder.ins().store(MemFlagsData::new(), shape_val, slot_ptr, 0);
+                        }
+                    }
+                }
+                EirInst::AllocStruct { dest, name, fields } => {
+                    if self.uses_gc_stub {
+                        let slot_ptr = if let Some(&shape_data_id) = self.struct_shape_data_ids.get(name) {
+                            let data_ref = self.module.declare_data_in_func(shape_data_id, builder.func);
+                            builder.ins().symbol_value(types::I64, data_ref)
+                        } else {
+                            builder.ins().iconst(types::I64, 0)
+                        };
+                        let (name_ptr, name_len) = self.emit_literal_ptr_and_len(builder, name)?;
+                        let f_cnt = builder.ins().iconst(types::I64, *fields as i64);
+                        let res = self
+                            .call_aot_rt(
+                                builder,
+                                "er_aot_alloc_struct",
+                                &[types::I64, types::I64, types::I64, types::I64],
+                                Some(types::I64),
+                                &[slot_ptr, name_ptr, name_len, f_cnt],
+                            )?
+                            .unwrap();
+                        self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                    }
+                }
+                EirInst::StructGetField {
+                    dest,
+                    struct_reg,
+                    struct_name,
+                    field_name,
+                    offset,
+                    trusted,
+                } => {
+                    if self.uses_gc_stub {
+                        let obj_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *struct_reg)?;
+                        let field_count = eir
+                            .struct_layouts
+                            .get(struct_name)
+                            .map(|l| l.field_count)
+                            .unwrap_or(*offset + 1);
+                        let use_heap = field_count > 4 || *offset >= 4;
+                        if *trusted {
+                            let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let obj_ptr = builder.ins().band(obj_val, ptr_mask);
+                            let res = self.emit_struct_field_load(builder, obj_ptr, use_heap, *offset);
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                        } else if let Some(&shape_data_id) = self.struct_shape_data_ids.get(struct_name) {
+                            let fast_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            let merge_blk = builder.create_block();
+                            builder.append_block_param(merge_blk, types::I64);
+
+                            let obj_ptr = self.emit_struct_shape_guard(
+                                builder,
+                                obj_val,
+                                shape_data_id,
+                                fast_blk,
+                                slow_blk,
+                            );
+
+                            builder.switch_to_block(fast_blk);
+                            let fast_res = self.emit_struct_field_load(builder, obj_ptr, use_heap, *offset);
+                            builder.ins().jump(merge_blk, &[fast_res.into()]);
+
+                            builder.switch_to_block(slow_blk);
+                            let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, field_name)?;
+                            let slow_res = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_get_prop",
+                                    &[types::I64, types::I64, types::I64],
+                                    Some(types::I64),
+                                    &[obj_val, key_ptr, key_len],
+                                )?
+                                .unwrap();
+                            builder.ins().jump(merge_blk, &[slow_res.into()]);
+
+                            builder.switch_to_block(merge_blk);
+                            let merged = builder.block_params(merge_blk)[0];
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, merged, true)?;
+                        } else {
+                            let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, field_name)?;
+                            let res = self
+                                .call_aot_rt(
+                                    builder,
+                                    "er_aot_get_prop",
+                                    &[types::I64, types::I64, types::I64],
+                                    Some(types::I64),
+                                    &[obj_val, key_ptr, key_len],
+                                )?
+                                .unwrap();
+                            self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, true)?;
+                        }
+                    }
+                }
+                EirInst::StructSetField {
+                    struct_reg,
+                    struct_name,
+                    field_name,
+                    offset,
+                    val,
+                    trusted,
+                } => {
+                    if self.uses_gc_stub {
+                        let obj_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *struct_reg)?;
+                        let new_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
+                        let field_count = eir
+                            .struct_layouts
+                            .get(struct_name)
+                            .map(|l| l.field_count)
+                            .unwrap_or(*offset + 1);
+                        let use_heap = field_count > 4 || *offset >= 4;
+                        if *trusted {
+                            let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let obj_ptr = builder.ins().band(obj_val, ptr_mask);
+                            self.emit_struct_field_store(builder, obj_val, obj_ptr, use_heap, *offset, new_val)?;
+                        } else if let Some(&shape_data_id) = self.struct_shape_data_ids.get(struct_name) {
+                            let fast_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            let merge_blk = builder.create_block();
+
+                            let obj_ptr = self.emit_struct_shape_guard(
+                                builder,
+                                obj_val,
+                                shape_data_id,
+                                fast_blk,
+                                slow_blk,
+                            );
+
+                            builder.switch_to_block(fast_blk);
+                            self.emit_struct_field_store(builder, obj_val, obj_ptr, use_heap, *offset, new_val)?;
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(slow_blk);
+                            let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, field_name)?;
+                            self.call_aot_rt(
+                                builder,
+                                "er_aot_set_prop",
+                                &[types::I64, types::I64, types::I64, types::I64],
+                                None,
+                                &[obj_val, key_ptr, key_len, new_val],
+                            )?;
+                            self.emit_exc_check(
+                                builder,
+                                func,
+                                idx,
+                                &block_map,
+                                &int_vars,
+                                &promoted_cells,
+                                shadow_slot,
+                            )?;
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(merge_blk);
+                        } else {
+                            let (key_ptr, key_len) = self.emit_literal_ptr_and_len(builder, field_name)?;
+                            self.call_aot_rt(
+                                builder,
+                                "er_aot_set_prop",
+                                &[types::I64, types::I64, types::I64, types::I64],
+                                None,
+                                &[obj_val, key_ptr, key_len, new_val],
+                            )?;
+                            self.emit_exc_check(
+                                builder,
+                                func,
+                                idx,
+                                &block_map,
+                                &int_vars,
+                                &promoted_cells,
+                                shadow_slot,
+                            )?;
+                        }
                     }
                 }
                 EirInst::GetProperty { dest, obj, key } => {
@@ -2520,9 +2900,6 @@ impl CraneliftBackend {
                         &promoted_cells,
                         shadow_slot,
                     )?;
-                }
-                other => {
-                    anyhow::bail!("Unsupported E-IR instruction in Cranelift backend: {:?}", other);
                 }
             }
         }
@@ -6022,5 +6399,163 @@ serve({{
             "Unexpected /proxy response:\n{}",
             resp
         );
+    }
+
+    #[test]
+    fn test_gc_stub_static_struct_ops_heap_fields_ctor_and_guard_fallbacks_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_gc_static_structs_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_gc_static_structs_bin_{}", pid));
+
+        let script = r#"
+struct Vec2 {
+    x: int,
+    y: int,
+    fn magSq() {
+        return this.x * this.x + this.y * this.y
+    }
+}
+
+struct BigRecord {
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    e: string,
+    f: Vec2,
+    fn summary() {
+        return this.e + ":" + (this.a + this.b + this.c + this.d + this.f.x + this.f.y)
+    }
+}
+
+struct Left {
+    lval: int,
+}
+
+struct Right {
+    rval: int,
+    fn getR() {
+        return this.rval
+    }
+}
+
+struct Both embed Left, Right {
+    extra: int,
+    fn getBoth() {
+        return this.lval + super.getR() + this.extra
+    }
+}
+
+// 1. Out-of-order and omitted-field StructInst
+let v1 = Vec2 { y: 4, x: 3 }
+let vOmit = Vec2 { x: 9 }
+print("v1:" + v1.x + "," + v1.y + ":" + v1.magSq() + ":omit=" + vOmit.y)
+
+// 2. Mutations including compound prefix/postfix
+v1.x = 5
+v1.x++
+let _incY = ++v1.y
+print("mut:" + v1.x + "," + v1.y)
+
+// 3. Positional constructors: 0 args, 2 args, and array mapping fallback
+let vZero = Vec2()
+let vPos = Vec2(7, 8)
+let vArr = Vec2([{ x: 1, y: 2 }, { x: 3, y: 4 }])
+print("ctor:" + vZero.x + ":" + vPos.x + "," + vPos.y + ":" + vArr[1].x + "," + vArr[1].y)
+
+// 4. Typed parameter shape guard fast-path AND dynamic fallback (JSON.parse + null)
+fn readVec(p: Vec2): int {
+    if (p == null) {
+        return -1
+    }
+    return p.x * 10 + p.y
+}
+fn mutateVec(p: Vec2, nx: int) {
+    p.x = nx
+}
+mutateVec(vPos, 11)
+let parsed = JSON.parse("\{\"x\":2,\"y\":5\}")
+print("guard:" + readVec(vPos) + ":" + readVec(parsed) + ":" + readVec(null))
+
+// 5. Typed function return + composition + >4 heap-backed struct fields
+fn makeBig(tag: string, n: int): BigRecord {
+    return {
+        f: { x: n, y: n + 1 },
+        e: tag,
+        d: 4,
+        c: 3,
+        b: 2,
+        a: 1
+    }
+}
+let big = makeBig("heap_struct_long_tag_value", 10)
+big.f.x = 20
+big.e = "updated_long_heap_string_for_wb"
+print("big:" + big.summary() + ":" + big.a + ":" + big.f.x)
+
+// 6. Multi-embed super + shifted Right offset check
+let both = Both { lval: 100, rval: 200, extra: 300 }
+fn takeRight(r: Right): int {
+    return r.rval
+}
+print("both:" + both.getBoth() + ":right=" + takeRight(both))
+
+// 7. JSON.stringify + GC stress across StructFields + write barrier
+let survivor = BigRecord { a: 1, b: 2, c: 3, d: 4, e: "kept_across_gc_cycle", f: Vec2(5, 6) }
+let i = 0
+while (i < 1500) {
+    let tmp = BigRecord {
+        a: i,
+        b: i + 1,
+        c: i + 2,
+        d: i + 3,
+        e: "ephemeral_long_string_" + i,
+        f: Vec2(i, i + 1)
+    }
+    tmp.f = Vec2(i + 2, i + 3)
+    if (i == 750) {
+        gc()
+        survivor.e = "wb_assigned_long_string_value"
+        survivor.f = Vec2(50, 60)
+    }
+    i = i + 1
+}
+gc()
+print("gc:" + survivor.summary() + ":" + JSON.stringify(Vec2(12, 34)))
+"#;
+
+        std::fs::write(&script_path, script).unwrap();
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Static struct ops AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute static struct ops binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Static struct ops binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "\
+v1:3,4:25:omit=null
+mut:6,5
+ctor:null:7,8:3,4
+guard:118:25:-1
+big:updated_long_heap_string_for_wb:41:1:20
+both:600:right=200
+gc:wb_assigned_long_string_value:120:{\"x\":12,\"y\":34}
+";
+        assert_eq!(stdout, expected, "Unexpected static struct ops stdout:\n{}", stdout);
     }
 }

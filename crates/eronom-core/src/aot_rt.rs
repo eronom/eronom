@@ -595,9 +595,10 @@ pub use crate::aot_rt_arrays::{
 };
 pub use crate::aot_rt_async::{er_aot_drain_event_loop, er_aot_tick_event_loop};
 pub use crate::aot_rt_objects::{
-    er_aot_alloc_upvalue, er_aot_closure_get_upvalue, er_aot_get_upvalue_cell,
-    er_aot_make_closure_raw, er_aot_make_object, er_aot_set_upvalue_cell,
-    er_aot_struct_add_field, er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
+    er_aot_alloc_struct, er_aot_alloc_upvalue, er_aot_closure_get_upvalue,
+    er_aot_gc_write_barrier, er_aot_get_upvalue_cell, er_aot_make_closure_raw,
+    er_aot_make_object, er_aot_set_upvalue_cell, er_aot_struct_add_field,
+    er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
 };
 
 /// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
@@ -662,6 +663,8 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_struct_add_field" => er_aot_struct_add_field as *const (),
         "er_aot_struct_add_method" => er_aot_struct_add_method as *const (),
         "er_aot_struct_finish" => er_aot_struct_finish as *const (),
+        "er_aot_alloc_struct" => er_aot_alloc_struct as *const (),
+        "er_aot_gc_write_barrier" => er_aot_gc_write_barrier as *const (),
         _ => return None,
     };
     Some(addr)

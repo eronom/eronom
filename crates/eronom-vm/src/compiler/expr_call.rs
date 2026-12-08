@@ -33,10 +33,14 @@ impl Compiler {
                                 compiler.interfaces = self.interfaces.clone();
                                 compiler.type_aliases = self.type_aliases.clone();
                                 compiler.global_types = self.global_types.clone();
+                                compiler.aot_func_returns = self.aot_func_returns.clone();
                                 compiler.effects = self.effects.clone();
-                                compiler.current_struct = Some(parent_name);
+                                compiler.current_struct = Some(parent_name.clone());
                                 compiler.function.arity = method_params.len();
                                 compiler.function.is_async = false;
+                                compiler.function.param_types = std::iter::once(Some(parent_name.clone()))
+                                    .chain(m_params.iter().map(|_| None))
+                                    .collect();
 
                                 let rung = crate::frontend::infer_stmt_effect(&m_body, &self.effects.borrow());
                                 compiler.function.is_pure = rung == crate::frontend::EffectRung::Pure;
@@ -44,13 +48,13 @@ impl Compiler {
 
                                 compiler.next_reg = method_params.len();
                                 compiler.begin_scope();
-                                for param in &method_params {
+                                for (idx, param) in method_params.iter().enumerate() {
                                     compiler.locals.push(Local {
                                         name: param.clone(),
                                         depth: compiler.scope_depth,
                                         is_const: false,
                                         loc: crate::frontend::SourceLocation::default(),
-                                        ty: None,
+                                        ty: if idx == 0 { Some(parent_name.clone()) } else { None },
                                     });
                                 }
                                 compiler.compile_stmt(&m_body)?;

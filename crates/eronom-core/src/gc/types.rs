@@ -2,11 +2,12 @@ use fnv::FnvHashMap;
 use crate::vm::value::{MapKey, Value};
 use crate::vm::bytecode::Function;
 
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GcColor {
-    White,
-    Gray,
-    Black,
+    White = 0,
+    Gray = 1,
+    Black = 2,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,51 +173,115 @@ pub struct GcBoundMethod {
     pub function: *mut GcObject,
 }
 
-#[derive(Clone)]
-pub enum StructFields {
-    Inline { len: u8, data: [Value; 4] },
-    Heap(Vec<Value>),
+#[repr(C)]
+pub struct StructFields {
+    pub ptr: *mut Value,
+    pub len: u32,
+    pub cap: u32,
+    pub inline: [Value; 4],
 }
 
 impl StructFields {
     #[inline(always)]
     pub fn with_len_null(len: usize) -> Self {
         if len <= 4 {
-            StructFields::Inline {
-                len: len as u8,
-                data: [Value::null(); 4],
+            Self {
+                ptr: std::ptr::null_mut(),
+                len: len as u32,
+                cap: 0,
+                inline: [Value::null(); 4],
             }
         } else {
             let mut v = super::get_pooled_vec(len);
+            v.clear();
             v.resize(len, Value::null());
-            StructFields::Heap(v)
+            let mut v = std::mem::ManuallyDrop::new(v);
+            Self {
+                ptr: v.as_mut_ptr(),
+                len: len as u32,
+                cap: v.capacity() as u32,
+                inline: [Value::null(); 4],
+            }
         }
     }
 
     #[inline(always)]
     pub fn from_pair(a: Value, b: Value) -> Self {
-        StructFields::Inline {
+        Self {
+            ptr: std::ptr::null_mut(),
             len: 2,
-            data: [a, b, Value::null(), Value::null()],
+            cap: 0,
+            inline: [a, b, Value::null(), Value::null()],
         }
     }
 
     #[inline(always)]
     pub fn push(&mut self, val: Value) {
-        match self {
-            StructFields::Inline { len, data } => {
-                let idx = *len as usize;
-                if idx < 4 {
-                    data[idx] = val;
-                    *len += 1;
-                } else {
-                    let mut v = super::get_pooled_vec(8);
-                    v.extend_from_slice(&data[..4]);
-                    v.push(val);
-                    *self = StructFields::Heap(v);
-                }
+        if self.cap == 0 {
+            let idx = self.len as usize;
+            if idx < 4 {
+                self.inline[idx] = val;
+                self.len += 1;
+            } else {
+                let mut v = super::get_pooled_vec(8);
+                v.clear();
+                v.extend_from_slice(&self.inline[..4]);
+                v.push(val);
+                let mut v = std::mem::ManuallyDrop::new(v);
+                self.ptr = v.as_mut_ptr();
+                self.len = v.len() as u32;
+                self.cap = v.capacity() as u32;
             }
-            StructFields::Heap(v) => v.push(val),
+        } else {
+            let mut v = unsafe {
+                Vec::from_raw_parts(self.ptr, self.len as usize, self.cap as usize)
+            };
+            v.push(val);
+            let mut v = std::mem::ManuallyDrop::new(v);
+            self.ptr = v.as_mut_ptr();
+            self.len = v.len() as u32;
+            self.cap = v.capacity() as u32;
+        }
+    }
+}
+
+impl Clone for StructFields {
+    fn clone(&self) -> Self {
+        if self.cap == 0 {
+            Self {
+                ptr: std::ptr::null_mut(),
+                len: self.len,
+                cap: 0,
+                inline: self.inline,
+            }
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) };
+            let mut v = Vec::with_capacity(slice.len().max(4));
+            v.extend_from_slice(slice);
+            let mut v = std::mem::ManuallyDrop::new(v);
+            Self {
+                ptr: v.as_mut_ptr(),
+                len: v.len() as u32,
+                cap: v.capacity() as u32,
+                inline: [Value::null(); 4],
+            }
+        }
+    }
+}
+
+impl Drop for StructFields {
+    fn drop(&mut self) {
+        if self.cap > 0 && !self.ptr.is_null() {
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.ptr,
+                    self.len as usize,
+                    self.cap as usize,
+                ));
+            }
+            self.ptr = std::ptr::null_mut();
+            self.len = 0;
+            self.cap = 0;
         }
     }
 }
@@ -226,9 +291,10 @@ impl std::ops::Deref for StructFields {
 
     #[inline(always)]
     fn deref(&self) -> &[Value] {
-        match self {
-            StructFields::Inline { len, data } => unsafe { data.get_unchecked(..(*len as usize)) },
-            StructFields::Heap(v) => v.as_slice(),
+        if self.cap == 0 {
+            unsafe { self.inline.get_unchecked(..(self.len as usize)) }
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len as usize) }
         }
     }
 }
@@ -236,9 +302,10 @@ impl std::ops::Deref for StructFields {
 impl std::ops::DerefMut for StructFields {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [Value] {
-        match self {
-            StructFields::Inline { len, data } => unsafe { data.get_unchecked_mut(..(*len as usize)) },
-            StructFields::Heap(v) => v.as_mut_slice(),
+        if self.cap == 0 {
+            unsafe { self.inline.get_unchecked_mut(..(self.len as usize)) }
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len as usize) }
         }
     }
 }
@@ -376,4 +443,95 @@ pub struct GcObject {
     pub color: GcColor,
     pub next: *mut GcObject,
     pub data: GcData,
+}
+
+pub const GC_COLOR_BLACK_U8: u8 = GcColor::Black as u8;
+pub const GC_DATA_TAG_STRUCT: u8 = 6;
+pub const GC_OBJECT_COLOR_OFFSET: i32 = std::mem::offset_of!(GcObject, color) as i32;
+pub const GC_OBJECT_DATA_TAG_OFFSET: i32 = std::mem::offset_of!(GcObject, data) as i32;
+
+const GC_DATA_STRUCT_PAYLOAD_OFFSET: usize = {
+    let tag_off = std::mem::offset_of!(GcObject, data);
+    let align = std::mem::align_of::<GcStruct>();
+    ((tag_off + 1) + (align - 1)) & !(align - 1)
+};
+
+pub const GC_STRUCT_DESC_OFFSET: i32 =
+    (GC_DATA_STRUCT_PAYLOAD_OFFSET + std::mem::offset_of!(GcStruct, descriptor)) as i32;
+pub const GC_STRUCT_FIELDS_PTR_OFFSET: i32 = (GC_DATA_STRUCT_PAYLOAD_OFFSET
+    + std::mem::offset_of!(GcStruct, fields)
+    + std::mem::offset_of!(StructFields, ptr)) as i32;
+pub const GC_STRUCT_FIELDS_CAP_OFFSET: i32 = (GC_DATA_STRUCT_PAYLOAD_OFFSET
+    + std::mem::offset_of!(GcStruct, fields)
+    + std::mem::offset_of!(StructFields, cap)) as i32;
+pub const GC_STRUCT_FIELDS_INLINE_OFFSET: i32 = (GC_DATA_STRUCT_PAYLOAD_OFFSET
+    + std::mem::offset_of!(GcStruct, fields)
+    + std::mem::offset_of!(StructFields, inline)) as i32;
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn test_gc_struct_repr_c_offsets() {
+        let obj = GcObject {
+            color: GcColor::Black,
+            next: std::ptr::null_mut(),
+            data: GcData::Struct(GcStruct {
+                descriptor: ShapePtr(std::ptr::null()),
+                fields: StructFields::with_len_null(2),
+            }),
+        };
+        let base = (&obj as *const GcObject) as usize;
+        unsafe {
+            assert_eq!(
+                *((base + GC_OBJECT_COLOR_OFFSET as usize) as *const u8),
+                GC_COLOR_BLACK_U8
+            );
+            assert_eq!(
+                *((base + GC_OBJECT_DATA_TAG_OFFSET as usize) as *const u8),
+                GC_DATA_TAG_STRUCT
+            );
+            if let GcData::Struct(ref s) = obj.data {
+                assert_eq!(
+                    (std::ptr::addr_of!(s.descriptor) as usize) - base,
+                    GC_STRUCT_DESC_OFFSET as usize
+                );
+                assert_eq!(
+                    (std::ptr::addr_of!(s.fields.ptr) as usize) - base,
+                    GC_STRUCT_FIELDS_PTR_OFFSET as usize
+                );
+                assert_eq!(
+                    (std::ptr::addr_of!(s.fields.cap) as usize) - base,
+                    GC_STRUCT_FIELDS_CAP_OFFSET as usize
+                );
+                assert_eq!(
+                    (std::ptr::addr_of!(s.fields.inline) as usize) - base,
+                    GC_STRUCT_FIELDS_INLINE_OFFSET as usize
+                );
+            } else {
+                panic!("Expected GcData::Struct");
+            }
+        }
+    }
+
+    #[test]
+    fn test_struct_fields_inline_and_heap_push_clone() {
+        let mut f = StructFields::with_len_null(3);
+        assert_eq!(f.cap, 0);
+        assert_eq!(f.len(), 3);
+        f[0] = Value::number(1.0);
+        f.push(Value::number(4.0));
+        assert_eq!(f.cap, 0);
+        assert_eq!(f.len(), 4);
+        f.push(Value::number(5.0));
+        assert!(f.cap > 0);
+        assert_eq!(f.len(), 5);
+        assert_eq!(f[0].as_number(), 1.0);
+        assert_eq!(f[4].as_number(), 5.0);
+
+        let cloned = f.clone();
+        assert_eq!(cloned.len(), 5);
+        assert_eq!(cloned[4].as_number(), 5.0);
+    }
 }

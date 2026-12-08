@@ -76,7 +76,10 @@ impl Compiler {
                 if self.scope_depth > 0 {
                     let local_reg = self.locals.len();
                     self.current_binding_name = Some(name.clone());
-                    self.compile_expr(&expr, local_reg)?;
+                    let expected_struct = t_name_str
+                        .as_deref()
+                        .filter(|t| self.structs.contains_key(*t));
+                    self.compile_expr_with_expected_struct(&expr, local_reg, expected_struct)?;
                     self.current_binding_name = None;
                     self.locals.push(Local {
                         name: name.clone(),
@@ -88,7 +91,10 @@ impl Compiler {
                 } else {
                     let temp_reg = self.next_reg;
                     self.current_binding_name = Some(name.clone());
-                    self.compile_expr(&expr, temp_reg)?;
+                    let expected_struct = t_name_str
+                        .as_deref()
+                        .filter(|t| self.structs.contains_key(*t));
+                    self.compile_expr_with_expected_struct(&expr, temp_reg, expected_struct)?;
                     self.current_binding_name = None;
                     let name_idx = self
                         .current_chunk()
@@ -102,6 +108,11 @@ impl Compiler {
                     );
                     if let Some(ref t_name) = t_name_str {
                         self.global_types.insert(name.clone(), t_name.clone());
+                    } else if let Expr::Function(_, Some(ref ret_ty), _, _, _) = expr {
+                        let ret_str = ret_ty.to_string();
+                        if self.structs.contains_key(&ret_str) {
+                            self.aot_func_returns.insert(name.clone(), ret_str);
+                        }
                     }
                     if *is_const {
                         self.const_globals.borrow_mut().insert(name.clone(), loc.clone());
@@ -172,7 +183,11 @@ impl Compiler {
                     if let Some(ref ret_ty) = self.current_return_type {
                         check_type(e, ret_ty, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, loc)?;
                     }
-                    self.compile_expr(e, reg)?;
+                    let expected_struct = self
+                        .current_return_type
+                        .clone()
+                        .filter(|t| self.structs.contains_key(t));
+                    self.compile_expr_with_expected_struct(e, reg, expected_struct.as_deref())?;
                 } else {
                     if let Some(ref ret_ty) = self.current_return_type {
                         if ret_ty != "void" && ret_ty != "null" {

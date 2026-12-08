@@ -137,8 +137,22 @@ pub enum EirInst {
         fields: Vec<String>,
         methods: Vec<(String, String, usize)>,
     },
-    StructGetField { dest: usize, struct_reg: usize, offset: usize },
-    StructSetField { struct_reg: usize, offset: usize, val: usize },
+    StructGetField {
+        dest: usize,
+        struct_reg: usize,
+        struct_name: String,
+        field_name: String,
+        offset: usize,
+        trusted: bool,
+    },
+    StructSetField {
+        struct_reg: usize,
+        struct_name: String,
+        field_name: String,
+        offset: usize,
+        val: usize,
+        trusted: bool,
+    },
     TypeOf { dest: usize, src: usize },
     ToIter { dest: usize, src: usize },
     ArrayLen { dest: usize, src: usize },
@@ -159,6 +173,9 @@ pub struct EirExceptionHandler {
 pub struct StructLayout {
     pub name: String,
     pub field_offsets: FnvHashMap<String, usize>,
+    pub field_names: Vec<String>,
+    pub field_types: FnvHashMap<String, String>,
+    pub field_count: usize,
     pub size_bytes: usize,
 }
 

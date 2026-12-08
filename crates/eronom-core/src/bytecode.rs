@@ -1,3 +1,4 @@
+use fnv::FnvHashMap;
 use super::value::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +25,9 @@ pub struct Function {
     pub upvalues: Vec<UpvalueDescriptor>,
     pub is_pure: bool,
     pub can_suspend: bool,
+    pub param_types: Vec<Option<String>>,
+    pub return_type: Option<String>,
+    pub struct_field_types: FnvHashMap<String, Vec<(String, String)>>,
 }
 
 impl Default for Function {
@@ -39,6 +43,9 @@ impl Default for Function {
             upvalues: Vec::new(),
             is_pure: false,
             can_suspend: true,
+            param_types: Vec::new(),
+            return_type: None,
+            struct_field_types: FnvHashMap::default(),
         }
     }
 }
@@ -115,6 +122,8 @@ pub struct Chunk {
     pub code: Vec<Instruction>,
     pub constants: Vec<Value>,
     pub handlers: Vec<ExceptionHandler>,
+    pub struct_inst_hints: FnvHashMap<usize, String>,
+    pub struct_reg_hints: FnvHashMap<usize, String>,
 }
 
 impl Chunk {

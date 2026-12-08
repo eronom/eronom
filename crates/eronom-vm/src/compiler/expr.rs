@@ -6,6 +6,113 @@ use crate::vm::gc::{gc_allocate, GcData};
 use crate::vm::value::Value;
 
 impl Compiler {
+    pub(crate) fn infer_struct_type_for_aot(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::StructInst(struct_name, _, _) if self.structs.contains_key(struct_name) => {
+                Some(struct_name.clone())
+            }
+            Expr::Variable(name, _) => {
+                if let Some(local) = self.locals.iter().rev().find(|l| &l.name == name) {
+                    return local.ty.clone().filter(|t| self.structs.contains_key(t));
+                }
+                if let Some((_, _, _, ty_opt)) =
+                    self.upvalue_names.iter().find(|(u_name, _, _, _)| u_name == name)
+                {
+                    if let Some(t) = ty_opt {
+                        if self.structs.contains_key(t) {
+                            return Some(t.clone());
+                        }
+                    }
+                }
+                if let Some(ty) = self.global_types.get(name) {
+                    if self.structs.contains_key(ty) {
+                        return Some(ty.clone());
+                    }
+                }
+                None
+            }
+            Expr::TypeCast(_, ty_node, _) => {
+                let t = ty_node.to_string();
+                self.structs.contains_key(&t).then_some(t)
+            }
+            Expr::Call(callee, _) => {
+                if let Expr::Variable(name, _) = &**callee {
+                    if self.structs.contains_key(name) {
+                        return Some(name.clone());
+                    }
+                    if let Some(ret) = self.aot_func_returns.get(name) {
+                        return Some(ret.clone());
+                    }
+                    if let Some(ty) = self.global_types.get(name) {
+                        if let Some(ret) = ty.strip_prefix("function:") {
+                            if self.structs.contains_key(ret) {
+                                return Some(ret.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Expr::Get(inner, field) => {
+                let parent_struct = self.infer_struct_type_for_aot(inner)?;
+                let info = self.structs.get(&parent_struct)?;
+                let (_, field_ty) = info.fields.iter().find(|(f_name, _)| f_name == field)?;
+                self.structs
+                    .contains_key(field_ty)
+                    .then(|| field_ty.clone())
+            }
+            Expr::Assign(_, rhs, _) | Expr::New(rhs) => self.infer_struct_type_for_aot(rhs),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record_struct_reg_hint(&mut self, obj_expr: &Expr, inst_pc: usize) {
+        if let Some(struct_name) = self.infer_struct_type_for_aot(obj_expr) {
+            self.current_chunk()
+                .struct_reg_hints
+                .insert(inst_pc, struct_name);
+        }
+    }
+
+    pub(crate) fn compile_expr_with_expected_struct(
+        &mut self,
+        expr: &Expr,
+        dest: usize,
+        expected_struct: Option<&str>,
+    ) -> Result<(), String> {
+        if let (Some(struct_name), Expr::Object(pairs)) = (expected_struct, expr) {
+            if self.structs.contains_key(struct_name) {
+                let start_reg = std::cmp::max(self.next_reg, dest);
+                for (i, (key, val)) in pairs.iter().enumerate() {
+                    let k_idx = self
+                        .current_chunk()
+                        .add_constant(Value::string_from_str(key.as_str()));
+                    self.current_chunk().write_instruction(
+                        OpCode::LoadConst,
+                        (start_reg + i * 2) as u8,
+                        0,
+                        0,
+                        k_idx as u32,
+                    );
+                    self.compile_expr(val, start_reg + i * 2 + 1)?;
+                }
+                self.current_chunk().write_instruction(
+                    OpCode::MakeObject,
+                    dest as u8,
+                    start_reg as u8,
+                    0,
+                    pairs.len() as u32,
+                );
+                let pc = self.current_chunk().code.len() - 1;
+                self.current_chunk()
+                    .struct_inst_hints
+                    .insert(pc, struct_name.to_string());
+                return Ok(());
+            }
+        }
+        self.compile_expr(expr, dest)
+    }
+
     pub(crate) fn compile_expr(&mut self, expr: &Expr, dest: usize) -> Result<(), String> {
         match expr {
             Expr::Literal(val) => {
@@ -83,10 +190,14 @@ impl Compiler {
                     if self.locals[idx].is_const {
                         return Err(self.format_const_assign_error(name, assign_loc, &self.locals[idx].loc));
                     }
-                    if let Some(ref ty) = self.locals[idx].ty.clone() {
+                    let expected_ty = self.locals[idx].ty.clone();
+                    if let Some(ref ty) = expected_ty {
                         check_type(val, ty, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, assign_loc)?;
                     }
-                    self.compile_expr(val, dest)?;
+                    let expected_struct = expected_ty
+                        .as_deref()
+                        .filter(|t| self.structs.contains_key(*t));
+                    self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
                     if dest != idx {
                         self.current_chunk().write_instruction(
                             OpCode::Move,
@@ -101,11 +212,15 @@ impl Compiler {
                     if is_const {
                         return Err(self.format_const_assign_error(name, assign_loc, decl_loc));
                     }
-                    if let Some(ref ty) = ty_opt.clone() {
+                    let expected_ty = ty_opt.clone();
+                    if let Some(ref ty) = expected_ty {
                         check_type(val, ty, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, assign_loc)?;
                     }
                     let temp = std::cmp::max(self.next_reg, dest);
-                    self.compile_expr(val, temp)?;
+                    let expected_struct = expected_ty
+                        .as_deref()
+                        .filter(|t| self.structs.contains_key(*t));
+                    self.compile_expr_with_expected_struct(val, temp, expected_struct)?;
                     self.current_chunk().write_instruction(
                         OpCode::SetUpvalue,
                         temp as u8,
@@ -126,10 +241,14 @@ impl Compiler {
                     if let Some(decl_loc) = self.const_globals.borrow().get(name).cloned() {
                         return Err(self.format_const_assign_error(name, assign_loc, &decl_loc));
                     }
-                    if let Some(ty) = self.global_types.get(name).cloned() {
-                        check_type(val, &ty, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, assign_loc)?;
+                    let expected_ty = self.global_types.get(name).cloned();
+                    if let Some(ref ty) = expected_ty {
+                        check_type(val, ty, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, assign_loc)?;
                     }
-                    self.compile_expr(val, dest)?;
+                    let expected_struct = expected_ty
+                        .as_deref()
+                        .filter(|t| self.structs.contains_key(*t));
+                    self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
                     let idx = self
                         .current_chunk()
                         .add_constant(Value::string_from_str(name.as_str()));
@@ -288,11 +407,18 @@ impl Compiler {
                     0,
                     name_idx as u32,
                 );
+                let pc = self.current_chunk().code.len() - 1;
+                self.record_struct_reg_hint(obj, pc);
             }
             Expr::Set(obj, name, val) => {
                 self.compile_expr(obj, dest)?;
                 let temp = std::cmp::max(self.next_reg, dest + 1);
-                self.compile_expr(val, temp)?;
+                let expected_field_struct = self
+                    .infer_struct_type_for_aot(obj)
+                    .and_then(|s_name| self.structs.get(&s_name))
+                    .and_then(|info| info.fields.iter().find(|(f, _)| f == name))
+                    .and_then(|(_, f_ty)| self.structs.contains_key(f_ty).then(|| f_ty.clone()));
+                self.compile_expr_with_expected_struct(val, temp, expected_field_struct.as_deref())?;
                 let name_idx = self
                     .current_chunk()
                     .add_constant(Value::string_from_str(name.as_str()));
@@ -303,6 +429,8 @@ impl Compiler {
                     0,
                     name_idx as u32,
                 );
+                let pc = self.current_chunk().code.len() - 1;
+                self.record_struct_reg_hint(obj, pc);
                 if dest != temp {
                     self.current_chunk().write_instruction(
                         OpCode::Move,
@@ -326,7 +454,7 @@ impl Compiler {
                     items.len() as u32,
                 );
             }
-            Expr::Object(pairs) | Expr::StructInst(_, pairs, _) => {
+            Expr::Object(pairs) => {
                 let start_reg = std::cmp::max(self.next_reg, dest);
                 for (i, (key, val)) in pairs.iter().enumerate() {
                     let k_idx = self
@@ -349,6 +477,51 @@ impl Compiler {
                     pairs.len() as u32,
                 );
             }
+            Expr::StructInst(struct_name, pairs, _) => {
+                let start_reg = std::cmp::max(self.next_reg, dest);
+                let field_types: std::collections::HashMap<String, String> = self
+                    .structs
+                    .get(struct_name)
+                    .map(|info| {
+                        info.fields
+                            .iter()
+                            .filter(|(_, ty)| self.structs.contains_key(ty))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (i, (key, val)) in pairs.iter().enumerate() {
+                    let k_idx = self
+                        .current_chunk()
+                        .add_constant(Value::string_from_str(key.as_str()));
+                    self.current_chunk().write_instruction(
+                        OpCode::LoadConst,
+                        (start_reg + i * 2) as u8,
+                        0,
+                        0,
+                        k_idx as u32,
+                    );
+                    let expected_field_struct = field_types.get(key).map(|s| s.as_str());
+                    self.compile_expr_with_expected_struct(
+                        val,
+                        start_reg + i * 2 + 1,
+                        expected_field_struct,
+                    )?;
+                }
+                self.current_chunk().write_instruction(
+                    OpCode::MakeObject,
+                    dest as u8,
+                    start_reg as u8,
+                    0,
+                    pairs.len() as u32,
+                );
+                if self.structs.contains_key(struct_name) {
+                    let pc = self.current_chunk().code.len() - 1;
+                    self.current_chunk()
+                        .struct_inst_hints
+                        .insert(pc, struct_name.clone());
+                }
+            }
             Expr::Function(params, return_type, body, is_async, is_sync) => {
                 let mut compiler = Compiler::new();
                 compiler.parent = Some(self as *mut Compiler);
@@ -357,12 +530,18 @@ impl Compiler {
                 compiler.interfaces = self.interfaces.clone();
                 compiler.type_aliases = self.type_aliases.clone();
                 compiler.global_types = self.global_types.clone();
+                compiler.aot_func_returns = self.aot_func_returns.clone();
                 compiler.current_struct = self.current_struct.clone();
                 compiler.current_return_type = return_type.as_ref().map(|t| t.to_string());
                 compiler.effects = self.effects.clone();
                 compiler.function.arity = params.len();
                 compiler.function.is_async = *is_async;
                 compiler.function.name = self.current_binding_name.clone();
+                compiler.function.param_types = params
+                    .iter()
+                    .map(|p| p.ty.as_ref().map(|t| t.to_string()))
+                    .collect();
+                compiler.function.return_type = compiler.current_return_type.clone();
 
                 let rung = crate::frontend::infer_stmt_effect(body, &self.effects.borrow());
                 compiler.function.is_pure = *is_sync || (rung == crate::frontend::EffectRung::Pure);

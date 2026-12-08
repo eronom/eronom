@@ -29,6 +29,9 @@ pub use gc::{
     mark_value, mark_object, gc_write_barrier, gc_epoch,
     gc_vec_new, gc_vec_with_capacity, gc_vec_from_slice,
     GcColor, GcPhase, GcData, GcNativeClosure, GcObject, ShapePtr, StructDescriptor, StructFields,
+    GC_COLOR_BLACK_U8, GC_DATA_TAG_STRUCT, GC_OBJECT_COLOR_OFFSET, GC_OBJECT_DATA_TAG_OFFSET,
+    GC_STRUCT_DESC_OFFSET, GC_STRUCT_FIELDS_PTR_OFFSET, GC_STRUCT_FIELDS_CAP_OFFSET,
+    GC_STRUCT_FIELDS_INLINE_OFFSET,
     GC_STATE, GC_ROOTS, GC_NEEDS_STEP,
 };
 pub use shape::*;

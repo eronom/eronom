@@ -1,7 +1,8 @@
 use fnv::FnvHashMap;
-use crate::vm::bytecode::{Function, OpCode};
+use crate::vm::bytecode::{Function, Instruction, OpCode};
 use super::ir::{
     EirBinaryOp, EirExceptionHandler, EirFunction, EirInst, EirModule, EirType, EirUnaryOp,
+    StructLayout,
 };
 
 fn calculate_max_regs(func: &Function) -> usize {
@@ -290,6 +291,673 @@ fn aot_analyze_types(
     (resolved_in, out_types)
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RegStructState {
+    Unknown,
+    Exact(String),
+    Hinted(String),
+}
+
+fn meet_struct_state(a: &RegStructState, b: &RegStructState) -> RegStructState {
+    match (a, b) {
+        (RegStructState::Exact(sa), RegStructState::Exact(sb)) if sa == sb => {
+            RegStructState::Exact(sa.clone())
+        }
+        (
+            RegStructState::Exact(sa) | RegStructState::Hinted(sa),
+            RegStructState::Exact(sb) | RegStructState::Hinted(sb),
+        ) if sa == sb => RegStructState::Hinted(sa.clone()),
+        _ => RegStructState::Unknown,
+    }
+}
+
+fn meet_opt_str(a: &Option<String>, b: &Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(sa), Some(sb)) if sa == sb => Some(sa.clone()),
+        _ => None,
+    }
+}
+
+struct StructLoweringCtx<'a> {
+    struct_layouts: &'a FnvHashMap<String, StructLayout>,
+    struct_ctors: &'a fnv::FnvHashSet<String>,
+    func_return_structs: &'a FnvHashMap<String, String>,
+    module_global_structs: &'a FnvHashMap<String, String>,
+    main_defined_struct_pcs: &'a FnvHashMap<String, usize>,
+    is_main: bool,
+}
+
+impl<'a> StructLoweringCtx<'a> {
+    fn empty(empty_layouts: &'a FnvHashMap<String, StructLayout>, empty_set: &'a fnv::FnvHashSet<String>, empty_map: &'a FnvHashMap<String, String>, empty_pcs: &'a FnvHashMap<String, usize>) -> Self {
+        Self {
+            struct_layouts: empty_layouts,
+            struct_ctors: empty_set,
+            func_return_structs: empty_map,
+            module_global_structs: empty_map,
+            main_defined_struct_pcs: empty_pcs,
+            is_main: false,
+        }
+    }
+
+    fn struct_is_defined_at(&self, name: &str, pc: usize) -> bool {
+        if !self.struct_layouts.contains_key(name) {
+            return false;
+        }
+        if self.is_main {
+            self.main_defined_struct_pcs
+                .get(name)
+                .is_some_and(|&def_pc| def_pc < pc)
+        } else {
+            true
+        }
+    }
+}
+
+struct StructFlowResult {
+    in_structs: Vec<Vec<RegStructState>>,
+    in_const_strs: Vec<Vec<Option<String>>>,
+    in_ctors: Vec<Vec<Option<String>>>,
+    defined_global_structs: FnvHashMap<String, String>,
+}
+
+fn aot_analyze_structs(
+    func: &Function,
+    num_regs: usize,
+    captured_locals: &fnv::FnvHashSet<usize>,
+    in_types: &[Vec<EirType>],
+    child_syms: &[(usize, String)],
+    global_funcs: &FnvHashMap<String, String>,
+    func_symbols: &FnvHashMap<usize, String>,
+    ctx: &StructLoweringCtx<'_>,
+) -> StructFlowResult {
+    let code = &func.chunk.code;
+    let n = code.len();
+    if n == 0 {
+        return StructFlowResult {
+            in_structs: Vec::new(),
+            in_const_strs: Vec::new(),
+            in_ctors: Vec::new(),
+            defined_global_structs: FnvHashMap::default(),
+        };
+    }
+
+    let mut init_structs = vec![RegStructState::Unknown; num_regs];
+    for r in 0..func.arity.min(num_regs) {
+        if let Some(Some(pty)) = func.param_types.get(r) {
+            if ctx.struct_layouts.contains_key(pty) && !captured_locals.contains(&r) {
+                init_structs[r] = RegStructState::Hinted(pty.clone());
+            }
+        }
+    }
+
+    let mut in_structs: Vec<Option<Vec<RegStructState>>> = vec![None; n];
+    let mut in_const_strs: Vec<Option<Vec<Option<String>>>> = vec![None; n];
+    let mut in_ctors: Vec<Option<Vec<Option<String>>>> = vec![None; n];
+    let mut in_fn_syms: Vec<Option<Vec<Option<String>>>> = vec![None; n];
+
+    in_structs[0] = Some(init_structs);
+    in_const_strs[0] = Some(vec![None; num_regs]);
+    in_ctors[0] = Some(vec![None; num_regs]);
+    in_fn_syms[0] = Some(vec![None; num_regs]);
+
+    let mut local_globals = global_funcs.clone();
+    if let Some(ref self_name) = func.name {
+        if let Some(sym) = local_globals.get(self_name).cloned() {
+            local_globals.insert(self_name.clone(), sym);
+        }
+    }
+    let mut defined_global_structs: FnvHashMap<String, String> = FnvHashMap::default();
+    let mut tainted_local_globals: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
+    for inst in code {
+        if inst.op == OpCode::SetGlobal {
+            if let Some(gname) = func.chunk.constants.get(inst.operand as usize).and_then(|v| v.as_str()) {
+                tainted_local_globals.insert(gname.to_string());
+            }
+        }
+    }
+
+    let mut worklist = vec![0usize];
+    let mut in_worklist = vec![false; n];
+    in_worklist[0] = true;
+
+    while let Some(pc) = worklist.pop() {
+        in_worklist[pc] = false;
+        let inst = &code[pc];
+        let Some(cur_s) = in_structs[pc].clone() else {
+            continue;
+        };
+        let cur_str = in_const_strs[pc].clone().unwrap_or_else(|| vec![None; num_regs]);
+        let cur_ctor = in_ctors[pc].clone().unwrap_or_else(|| vec![None; num_regs]);
+        let cur_fn = in_fn_syms[pc].clone().unwrap_or_else(|| vec![None; num_regs]);
+
+        let mut out_s = cur_s.clone();
+        let mut out_str = cur_str.clone();
+        let mut out_ctor = cur_ctor.clone();
+        let mut out_fn = cur_fn.clone();
+
+        let ra = inst.ra as usize;
+        let rb = inst.rb as usize;
+        let operand = inst.operand as usize;
+
+        match inst.op {
+            OpCode::LoadConst => {
+                if ra < num_regs {
+                    out_s[ra] = RegStructState::Unknown;
+                    out_ctor[ra] = None;
+                    if let Some(&val) = func.chunk.constants.get(operand) {
+                        if let Some((fn_key, _)) = extract_function_info(val) {
+                            out_fn[ra] = func_symbols.get(&fn_key).cloned();
+                            out_str[ra] = None;
+                        } else if let Some(s) = val.as_str() {
+                            out_str[ra] = Some(s.to_string());
+                            out_fn[ra] = None;
+                        } else {
+                            out_str[ra] = None;
+                            out_fn[ra] = None;
+                        }
+                    } else {
+                        out_str[ra] = None;
+                        out_fn[ra] = None;
+                    }
+                }
+            }
+            OpCode::Closure => {
+                if ra < num_regs {
+                    out_s[ra] = RegStructState::Unknown;
+                    out_str[ra] = None;
+                    out_ctor[ra] = None;
+                    out_fn[ra] = child_syms
+                        .iter()
+                        .find(|(cidx, _)| *cidx == operand)
+                        .and_then(|(_, sym)| {
+                            let has_upvals = func
+                                .chunk
+                                .constants
+                                .get(operand)
+                                .and_then(|v| extract_function(*v))
+                                .is_some_and(|cf| !cf.upvalues.is_empty());
+                            (!has_upvals).then(|| sym.clone())
+                        });
+                }
+            }
+            OpCode::Move => {
+                if ra < num_regs && rb < num_regs {
+                    out_s[ra] = cur_s[rb].clone();
+                    out_str[ra] = cur_str[rb].clone();
+                    out_ctor[ra] = cur_ctor[rb].clone();
+                    out_fn[ra] = cur_fn[rb].clone();
+                }
+            }
+            OpCode::GetGlobal => {
+                if ra < num_regs {
+                    out_str[ra] = None;
+                    let gname = func
+                        .chunk
+                        .constants
+                        .get(operand)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(sym) = local_globals.get(gname).filter(|_| !tainted_local_globals.contains(gname)) {
+                        out_fn[ra] = Some(sym.clone());
+                        out_ctor[ra] = None;
+                        out_s[ra] = RegStructState::Unknown;
+                    } else if ctx.struct_ctors.contains(gname) {
+                        out_ctor[ra] = Some(gname.to_string());
+                        out_fn[ra] = None;
+                        out_s[ra] = RegStructState::Unknown;
+                    } else if let Some(gs) = ctx.module_global_structs.get(gname) {
+                        out_s[ra] = RegStructState::Hinted(gs.clone());
+                        out_ctor[ra] = None;
+                        out_fn[ra] = None;
+                    } else if let Some(gs) = defined_global_structs.get(gname) {
+                        out_s[ra] = RegStructState::Hinted(gs.clone());
+                        out_ctor[ra] = None;
+                        out_fn[ra] = None;
+                    } else {
+                        out_s[ra] = RegStructState::Unknown;
+                        out_ctor[ra] = None;
+                        out_fn[ra] = None;
+                    }
+                }
+            }
+            OpCode::DefineGlobal | OpCode::SetGlobal => {
+                if let Some(gname) = func.chunk.constants.get(operand).and_then(|v| v.as_str()) {
+                    if ctx.is_main && inst.op == OpCode::DefineGlobal && ra < num_regs {
+                        match &cur_s[ra] {
+                            RegStructState::Exact(s) | RegStructState::Hinted(s) => {
+                                defined_global_structs.insert(gname.to_string(), s.clone());
+                            }
+                            RegStructState::Unknown => {}
+                        }
+                    }
+                }
+            }
+            OpCode::MakeObject => {
+                if ra < num_regs {
+                    out_str[ra] = None;
+                    out_ctor[ra] = None;
+                    out_fn[ra] = None;
+                    let exact_name = func
+                        .chunk
+                        .struct_inst_hints
+                        .get(&pc)
+                        .filter(|s_name| {
+                            ctx.struct_is_defined_at(s_name, pc)
+                                && ctx.struct_layouts.get(*s_name).is_some_and(|layout| {
+                                    (0..operand).all(|i| {
+                                        cur_str
+                                            .get(rb + i * 2)
+                                            .and_then(|k| k.as_ref())
+                                            .is_some_and(|k| layout.field_offsets.contains_key(k))
+                                    })
+                                })
+                        })
+                        .cloned();
+                    out_s[ra] = exact_name.map_or(RegStructState::Unknown, RegStructState::Exact);
+                }
+            }
+            OpCode::Call => {
+                if ra < num_regs {
+                    out_str[ra] = None;
+                    out_ctor[ra] = None;
+                    out_fn[ra] = None;
+                    if let Some(s_name) = cur_ctor.get(rb).and_then(|c| c.as_ref()) {
+                        if ctx.struct_is_defined_at(s_name, pc) {
+                            let arg0_safe = operand == 0
+                                || operand >= 2
+                                || (operand == 1
+                                    && (matches!(
+                                        in_types.get(pc).and_then(|v| v.get(rb + 1)).copied(),
+                                        Some(EirType::I64 | EirType::F64 | EirType::Bool)
+                                    ) || cur_str.get(rb + 1).and_then(|s| s.as_ref()).is_some()));
+                            out_s[ra] = if arg0_safe {
+                                RegStructState::Exact(s_name.clone())
+                            } else {
+                                RegStructState::Hinted(s_name.clone())
+                            };
+                        } else {
+                            out_s[ra] = RegStructState::Unknown;
+                        }
+                    } else if let Some(fn_sym) = cur_fn.get(rb).and_then(|f| f.as_ref()) {
+                        if let Some(ret_struct) = ctx.func_return_structs.get(fn_sym) {
+                            out_s[ra] = RegStructState::Hinted(ret_struct.clone());
+                        } else {
+                            out_s[ra] = RegStructState::Unknown;
+                        }
+                    } else {
+                        out_s[ra] = RegStructState::Unknown;
+                    }
+                }
+            }
+            OpCode::GetProperty => {
+                if ra < num_regs {
+                    out_str[ra] = None;
+                    out_ctor[ra] = None;
+                    out_fn[ra] = None;
+                    let key = func
+                        .chunk
+                        .constants
+                        .get(operand)
+                        .and_then(|v| v.as_str());
+                    let parent_struct = match cur_s.get(rb) {
+                        Some(RegStructState::Exact(s) | RegStructState::Hinted(s)) => Some(s.as_str()),
+                        _ => func.chunk.struct_reg_hints.get(&pc).map(|s| s.as_str()),
+                    };
+                    out_s[ra] = if let (Some(s_name), Some(k)) = (parent_struct, key) {
+                        ctx.struct_layouts
+                            .get(s_name)
+                            .and_then(|layout| layout.field_types.get(k))
+                            .filter(|ft| ctx.struct_layouts.contains_key(*ft))
+                            .map_or(RegStructState::Unknown, |ft| RegStructState::Hinted(ft.clone()))
+                    } else {
+                        RegStructState::Unknown
+                    };
+                }
+            }
+            OpCode::Jump
+            | OpCode::JumpIfFalse
+            | OpCode::Loop
+            | OpCode::Return
+            | OpCode::SetProperty
+            | OpCode::SetIndex
+            | OpCode::SetUpvalue
+            | OpCode::DefineStruct
+            | OpCode::CloseUpvalue
+            | OpCode::Throw => {}
+            _ => {
+                if ra < num_regs {
+                    out_s[ra] = RegStructState::Unknown;
+                    out_str[ra] = None;
+                    out_ctor[ra] = None;
+                    out_fn[ra] = None;
+                }
+            }
+        }
+
+        for &cap_reg in captured_locals {
+            if cap_reg < num_regs {
+                out_s[cap_reg] = RegStructState::Unknown;
+                out_str[cap_reg] = None;
+                out_ctor[cap_reg] = None;
+                out_fn[cap_reg] = None;
+            }
+        }
+
+        let mut successors = Vec::new();
+        match inst.op {
+            OpCode::Jump => {
+                let target = pc + 1 + inst.operand as usize;
+                if target < n {
+                    successors.push(target);
+                }
+            }
+            OpCode::JumpIfFalse => {
+                if pc + 1 < n {
+                    successors.push(pc + 1);
+                }
+                let target = pc + 1 + inst.operand as usize;
+                if target < n {
+                    successors.push(target);
+                }
+            }
+            OpCode::Loop => {
+                let opnd = inst.operand as usize;
+                let target = if pc + 1 >= opnd { pc + 1 - opnd } else { 0 };
+                if target < n {
+                    successors.push(target);
+                }
+            }
+            OpCode::Return | OpCode::Throw => {}
+            _ => {
+                if pc + 1 < n {
+                    successors.push(pc + 1);
+                }
+            }
+        }
+
+        let mut propagate = |target: usize,
+                             st: &[RegStructState],
+                             cs: &[Option<String>],
+                             ct: &[Option<String>],
+                             fs: &[Option<String>]| {
+            let mut changed = false;
+            match (&mut in_structs[target], &mut in_const_strs[target], &mut in_ctors[target], &mut in_fn_syms[target]) {
+                (None, _, _, _) => {
+                    in_structs[target] = Some(st.to_vec());
+                    in_const_strs[target] = Some(cs.to_vec());
+                    in_ctors[target] = Some(ct.to_vec());
+                    in_fn_syms[target] = Some(fs.to_vec());
+                    changed = true;
+                }
+                (Some(ex_s), Some(ex_cs), Some(ex_ct), Some(ex_fs)) => {
+                    for r in 0..num_regs {
+                        let ms = meet_struct_state(&ex_s[r], &st[r]);
+                        if ms != ex_s[r] {
+                            ex_s[r] = ms;
+                            changed = true;
+                        }
+                        let mcs = meet_opt_str(&ex_cs[r], &cs[r]);
+                        if mcs != ex_cs[r] {
+                            ex_cs[r] = mcs;
+                            changed = true;
+                        }
+                        let mct = meet_opt_str(&ex_ct[r], &ct[r]);
+                        if mct != ex_ct[r] {
+                            ex_ct[r] = mct;
+                            changed = true;
+                        }
+                        let mfs = meet_opt_str(&ex_fs[r], &fs[r]);
+                        if mfs != ex_fs[r] {
+                            ex_fs[r] = mfs;
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if changed && !in_worklist[target] {
+                worklist.push(target);
+                in_worklist[target] = true;
+            }
+        };
+
+        for succ in successors {
+            propagate(succ, &out_s, &out_str, &out_ctor, &out_fn);
+        }
+
+        for h in &func.chunk.handlers {
+            if pc >= h.try_start && pc < h.try_end && h.catch_ip < n {
+                let mut cs_catch = out_s.clone();
+                let mut str_catch = out_str.clone();
+                let mut ct_catch = out_ctor.clone();
+                let mut fs_catch = out_fn.clone();
+                if (h.err_reg as usize) < num_regs {
+                    cs_catch[h.err_reg as usize] = RegStructState::Unknown;
+                    str_catch[h.err_reg as usize] = None;
+                    ct_catch[h.err_reg as usize] = None;
+                    fs_catch[h.err_reg as usize] = None;
+                }
+                propagate(h.catch_ip, &cs_catch, &str_catch, &ct_catch, &fs_catch);
+            }
+        }
+    }
+
+    StructFlowResult {
+        in_structs: in_structs
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(|| vec![RegStructState::Unknown; num_regs]))
+            .collect(),
+        in_const_strs: in_const_strs
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(|| vec![None; num_regs]))
+            .collect(),
+        in_ctors: in_ctors
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(|| vec![None; num_regs]))
+            .collect(),
+        defined_global_structs,
+    }
+}
+
+fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
+    let ra = inst.ra as usize;
+    let rb = inst.rb as usize;
+    let rc = inst.rc as usize;
+    let opnd = inst.operand as usize;
+    match inst.op {
+        OpCode::LoadConst
+        | OpCode::LoadNull
+        | OpCode::LoadBool
+        | OpCode::GetGlobal
+        | OpCode::GetUpvalue
+        | OpCode::Closure
+        | OpCode::DefineStruct
+        | OpCode::CloseUpvalue
+        | OpCode::Jump
+        | OpCode::Loop => false,
+        OpCode::Move
+        | OpCode::Negate
+        | OpCode::Not
+        | OpCode::BitNot
+        | OpCode::TypeOf
+        | OpCode::ToIter
+        | OpCode::ArrayLen
+        | OpCode::GetProperty => rb == reg,
+        OpCode::JumpIfFalse
+        | OpCode::DefineGlobal
+        | OpCode::SetGlobal
+        | OpCode::SetUpvalue
+        | OpCode::Await
+        | OpCode::Throw
+        | OpCode::Return => ra == reg,
+        OpCode::Add
+        | OpCode::Sub
+        | OpCode::Mul
+        | OpCode::Div
+        | OpCode::Mod
+        | OpCode::BitAnd
+        | OpCode::BitOr
+        | OpCode::BitXor
+        | OpCode::ShiftLeft
+        | OpCode::ShiftRight
+        | OpCode::Equal
+        | OpCode::Greater
+        | OpCode::Less
+        | OpCode::GetIndex => rb == reg || rc == reg,
+        OpCode::SetProperty => ra == reg || rb == reg,
+        OpCode::SetIndex => ra == reg || rb == reg || rc == reg,
+        OpCode::Call => reg >= rb && reg <= rb + opnd,
+        OpCode::MakeArray => reg >= rb && reg < rb + opnd,
+        OpCode::MakeObject => reg >= rb && reg < rb + 2 * opnd,
+    }
+}
+
+fn inst_writes_reg_unconditionally(inst: &Instruction, reg: usize) -> bool {
+    match inst.op {
+        OpCode::Jump
+        | OpCode::JumpIfFalse
+        | OpCode::Loop
+        | OpCode::Return
+        | OpCode::DefineGlobal
+        | OpCode::SetGlobal
+        | OpCode::SetProperty
+        | OpCode::SetIndex
+        | OpCode::SetUpvalue
+        | OpCode::DefineStruct
+        | OpCode::CloseUpvalue
+        | OpCode::Throw => false,
+        _ => inst.ra as usize == reg,
+    }
+}
+
+fn collect_dead_make_object_key_loads(
+    func: &Function,
+    lowered_make_objs: &fnv::FnvHashSet<usize>,
+    captured_locals: &fnv::FnvHashSet<usize>,
+) -> fnv::FnvHashSet<usize> {
+    let mut dead_pcs = fnv::FnvHashSet::default();
+    if lowered_make_objs.is_empty() {
+        return dead_pcs;
+    }
+    let code = &func.chunk.code;
+    let n = code.len();
+    let mut branch_targets = fnv::FnvHashSet::default();
+    for (pc, inst) in code.iter().enumerate() {
+        match inst.op {
+            OpCode::Jump | OpCode::JumpIfFalse => {
+                branch_targets.insert(pc + 1 + inst.operand as usize);
+            }
+            OpCode::Loop => {
+                let opnd = inst.operand as usize;
+                branch_targets.insert((pc + 1).saturating_sub(opnd));
+            }
+            _ => {}
+        }
+    }
+    for h in &func.chunk.handlers {
+        branch_targets.insert(h.catch_ip);
+        if let Some(fip) = h.finally_ip {
+            branch_targets.insert(fip);
+        }
+    }
+
+    for &mo_pc in lowered_make_objs {
+        let mo = &code[mo_pc];
+        let rb = mo.rb as usize;
+        let pairs = mo.operand as usize;
+        for i in 0..pairs {
+            let key_reg = rb + i * 2;
+            if captured_locals.contains(&key_reg)
+                || func.chunk.handlers.iter().any(|h| h.err_reg as usize == key_reg)
+            {
+                continue;
+            }
+            // Find the most recent LoadConst writing `key_reg` within straight-line reach or before `mo_pc`
+            let mut candidate_pc = None;
+            let mut scan = mo_pc;
+            while scan > 0 {
+                scan -= 1;
+                let s_inst = &code[scan];
+                if s_inst.op == OpCode::LoadConst && s_inst.ra as usize == key_reg {
+                    if func.chunk.constants.get(s_inst.operand as usize).and_then(|v| v.as_str()).is_some() {
+                        candidate_pc = Some(scan);
+                    }
+                    break;
+                }
+                if inst_reads_reg(s_inst, key_reg) || inst_writes_reg_unconditionally(s_inst, key_reg) {
+                    break;
+                }
+            }
+            let Some(k_pc) = candidate_pc else {
+                continue;
+            };
+            if branch_targets.contains(&k_pc) {
+                continue;
+            }
+            // Verify forward CFG from k_pc + 1 only consumes `key_reg` as a key slot of `mo_pc`
+            let mut visited = fnv::FnvHashSet::default();
+            let mut stack = vec![k_pc + 1];
+            let mut safe = true;
+            while let Some(pc) = stack.pop() {
+                if pc >= n {
+                    safe = false;
+                    break;
+                }
+                if !visited.insert(pc) {
+                    continue;
+                }
+                if pc == mo_pc {
+                    continue;
+                }
+                let p_inst = &code[pc];
+                if inst_reads_reg(p_inst, key_reg) {
+                    safe = false;
+                    break;
+                }
+                if matches!(p_inst.op, OpCode::Return | OpCode::Throw) {
+                    safe = false;
+                    break;
+                }
+                if inst_writes_reg_unconditionally(p_inst, key_reg) {
+                    continue;
+                }
+                match p_inst.op {
+                    OpCode::Jump => {
+                        stack.push(pc + 1 + p_inst.operand as usize);
+                    }
+                    OpCode::JumpIfFalse => {
+                        stack.push(pc + 1);
+                        stack.push(pc + 1 + p_inst.operand as usize);
+                    }
+                    OpCode::Loop => {
+                        let target = (pc + 1).saturating_sub(p_inst.operand as usize);
+                        if target <= k_pc {
+                            safe = false;
+                            break;
+                        }
+                        stack.push(target);
+                    }
+                    _ => stack.push(pc + 1),
+                }
+                for h in &func.chunk.handlers {
+                    if pc >= h.try_start && pc < h.try_end {
+                        safe = false;
+                        break;
+                    }
+                }
+                if !safe {
+                    break;
+                }
+            }
+            if safe {
+                dead_pcs.insert(k_pc);
+            }
+        }
+    }
+
+    dead_pcs
+}
+
 struct LowerEmitter {
     next_temp: usize,
     instructions: Vec<EirInst>,
@@ -350,7 +1018,12 @@ pub fn lower_function_with_symbols(
     global_funcs: &FnvHashMap<String, String>,
 ) -> EirFunction {
     let empty_syms = FnvHashMap::default();
-    lower_function_with_all_symbols(func, name_override, child_syms, global_funcs, &empty_syms)
+    let empty_layouts = FnvHashMap::default();
+    let empty_set = fnv::FnvHashSet::default();
+    let empty_map = FnvHashMap::default();
+    let empty_pcs = FnvHashMap::default();
+    let ctx = StructLoweringCtx::empty(&empty_layouts, &empty_set, &empty_map, &empty_pcs);
+    lower_function_with_all_symbols(func, name_override, child_syms, global_funcs, &empty_syms, &ctx)
 }
 
 fn lower_function_with_all_symbols(
@@ -359,6 +1032,7 @@ fn lower_function_with_all_symbols(
     child_syms: &[(usize, String)],
     global_funcs: &FnvHashMap<String, String>,
     func_symbols: &FnvHashMap<usize, String>,
+    struct_ctx: &StructLoweringCtx<'_>,
 ) -> EirFunction {
     let name = name_override
         .map(|s| s.to_string())
@@ -368,6 +1042,41 @@ fn lower_function_with_all_symbols(
     let num_regs = calculate_max_regs(func).max(32);
     let captured_locals = collect_captured_locals(func);
     let (in_types, out_types) = aot_analyze_types(func, num_regs, &captured_locals);
+    let struct_flow = aot_analyze_structs(
+        func,
+        num_regs,
+        &captured_locals,
+        &in_types,
+        child_syms,
+        global_funcs,
+        func_symbols,
+        struct_ctx,
+    );
+
+    let mut lowered_make_objs = fnv::FnvHashSet::default();
+    for (pc, inst) in func.chunk.code.iter().enumerate() {
+        if inst.op == OpCode::MakeObject {
+            let rb = inst.rb as usize;
+            let pairs = inst.operand as usize;
+            if let Some(s_name) = func.chunk.struct_inst_hints.get(&pc) {
+                if struct_ctx.struct_is_defined_at(s_name, pc) {
+                    if let Some(layout) = struct_ctx.struct_layouts.get(s_name) {
+                        let all_known = (0..pairs).all(|i| {
+                            struct_flow.in_const_strs[pc]
+                                .get(rb + i * 2)
+                                .and_then(|k| k.as_ref())
+                                .is_some_and(|k| layout.field_offsets.contains_key(k))
+                        });
+                        if all_known {
+                            lowered_make_objs.insert(pc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dead_key_loads =
+        collect_dead_make_object_key_loads(func, &lowered_make_objs, &captured_locals);
 
     let mut emitter = LowerEmitter {
         next_temp: num_regs,
@@ -398,6 +1107,9 @@ fn lower_function_with_all_symbols(
 
         let cur_in = &in_types[idx];
         let cur_out = &out_types[idx];
+        let cur_struct_in = &struct_flow.in_structs[idx];
+        let cur_str_in = &struct_flow.in_const_strs[idx];
+        let cur_ctor_in = &struct_flow.in_ctors[idx];
         let rb_ty = cur_in.get(rb).copied().unwrap_or(EirType::Dynamic);
         let rc_ty = cur_in.get(rc).copied().unwrap_or(EirType::Dynamic);
         let is_captured_dest = captured_locals.contains(&ra);
@@ -413,7 +1125,9 @@ fn lower_function_with_all_symbols(
 
         match inst.op {
             OpCode::LoadConst => {
-                if let Some(&val) = func.chunk.constants.get(operand) {
+                if dead_key_loads.contains(&idx) {
+                    reg_fns.remove(&ra);
+                } else if let Some(&val) = func.chunk.constants.get(operand) {
                     if let Some((fn_key, _)) = extract_function_info(val) {
                         if let Some(sym) = func_symbols.get(&fn_key) {
                             reg_fns.insert(ra, sym.clone());
@@ -728,6 +1442,53 @@ fn lower_function_with_all_symbols(
                 }
             }
             OpCode::Call => {
+                if let Some(s_name) = cur_ctor_in.get(rb).and_then(|c| c.as_ref()) {
+                    if struct_ctx.struct_is_defined_at(s_name, idx) {
+                        if let Some(layout) = struct_ctx.struct_layouts.get(s_name) {
+                            let arg0_safe = operand == 0
+                                || operand >= 2
+                                || (operand == 1
+                                    && (matches!(
+                                        cur_in.get(rb + 1).copied(),
+                                        Some(EirType::I64 | EirType::F64 | EirType::Bool)
+                                    ) || cur_str_in.get(rb + 1).and_then(|s| s.as_ref()).is_some()));
+                            if arg0_safe {
+                                let assign_count = operand.min(layout.field_count);
+                                let mut boxed_args = Vec::with_capacity(assign_count);
+                                for i in 0..assign_count {
+                                    let arg_reg = rb + 1 + i;
+                                    let arg_ty = cur_in.get(arg_reg).copied().unwrap_or(EirType::Dynamic);
+                                    boxed_args.push(emitter.ensure_dynamic(arg_reg, arg_ty));
+                                }
+                                emitter.instructions.push(EirInst::AllocStruct {
+                                    dest: ra,
+                                    name: s_name.clone(),
+                                    fields: layout.field_count,
+                                });
+                                for (i, val_reg) in boxed_args.into_iter().enumerate() {
+                                    let field_name = layout
+                                        .field_names
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    emitter.instructions.push(EirInst::StructSetField {
+                                        struct_reg: ra,
+                                        struct_name: s_name.clone(),
+                                        field_name,
+                                        offset: i,
+                                        val: val_reg,
+                                        trusted: true,
+                                    });
+                                }
+                                if !is_branch_or_term && idx + 1 < code_len {
+                                    emitter.emit_fallthrough_boxes(cur_out, &in_types[idx + 1], num_regs);
+                                }
+                                reg_fns.remove(&ra);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let mut args = Vec::with_capacity(operand);
                 for i in 1..=operand {
                     let arg_reg = rb + i;
@@ -775,27 +1536,52 @@ fn lower_function_with_all_symbols(
                 }
             }
             OpCode::MakeObject => {
-                let mut args_boxed = false;
-                for i in 0..operand {
-                    let k_reg = rb + i * 2;
-                    let v_reg = rb + i * 2 + 1;
-                    let k_ty = cur_in.get(k_reg).copied().unwrap_or(EirType::Dynamic);
-                    let v_ty = cur_in.get(v_reg).copied().unwrap_or(EirType::Dynamic);
-                    if k_ty != EirType::Dynamic {
-                        emitter.instructions.push(EirInst::Box { dest: k_reg, src: k_reg, from_ty: k_ty });
-                        args_boxed = true;
+                if lowered_make_objs.contains(&idx) {
+                    let s_name = func.chunk.struct_inst_hints[&idx].clone();
+                    let layout = &struct_ctx.struct_layouts[&s_name];
+                    let mut field_writes = Vec::with_capacity(operand);
+                    for i in 0..operand {
+                        let key = cur_str_in[rb + i * 2].clone().unwrap();
+                        let offset = layout.field_offsets[&key];
+                        let v_reg = rb + i * 2 + 1;
+                        let v_ty = cur_in.get(v_reg).copied().unwrap_or(EirType::Dynamic);
+                        let boxed_v = emitter.ensure_dynamic(v_reg, v_ty);
+                        field_writes.push((offset, key, boxed_v));
                     }
-                    if v_ty != EirType::Dynamic {
-                        emitter.instructions.push(EirInst::Box { dest: v_reg, src: v_reg, from_ty: v_ty });
-                        args_boxed = true;
+                    emitter.instructions.push(EirInst::AllocStruct {
+                        dest: ra,
+                        name: s_name.clone(),
+                        fields: layout.field_count,
+                    });
+                    for (offset, key, val_reg) in field_writes {
+                        emitter.instructions.push(EirInst::StructSetField {
+                            struct_reg: ra,
+                            struct_name: s_name.clone(),
+                            field_name: key,
+                            offset,
+                            val: val_reg,
+                            trusted: true,
+                        });
                     }
+                } else {
+                    for i in 0..operand {
+                        let k_reg = rb + i * 2;
+                        let v_reg = rb + i * 2 + 1;
+                        let k_ty = cur_in.get(k_reg).copied().unwrap_or(EirType::Dynamic);
+                        let v_ty = cur_in.get(v_reg).copied().unwrap_or(EirType::Dynamic);
+                        if k_ty != EirType::Dynamic {
+                            emitter.instructions.push(EirInst::Box { dest: k_reg, src: k_reg, from_ty: k_ty });
+                        }
+                        if v_ty != EirType::Dynamic {
+                            emitter.instructions.push(EirInst::Box { dest: v_reg, src: v_reg, from_ty: v_ty });
+                        }
+                    }
+                    emitter.instructions.push(EirInst::MakeObject {
+                        dest: ra,
+                        start_reg: rb,
+                        pair_count: operand,
+                    });
                 }
-                let _ = args_boxed;
-                emitter.instructions.push(EirInst::MakeObject {
-                    dest: ra,
-                    start_reg: rb,
-                    pair_count: operand,
-                });
             }
             OpCode::GetProperty => {
                 let key = func
@@ -806,11 +1592,43 @@ fn lower_function_with_all_symbols(
                     .unwrap_or("")
                     .to_string();
                 let boxed_obj = emitter.ensure_dynamic(rb, rb_ty);
-                emitter.instructions.push(EirInst::GetProperty {
-                    dest: ra,
-                    obj: boxed_obj,
-                    key,
-                });
+                let struct_match = match cur_struct_in.get(rb) {
+                    Some(RegStructState::Exact(s)) => Some((s.clone(), true)),
+                    Some(RegStructState::Hinted(s)) => Some((s.clone(), false)),
+                    _ => func
+                        .chunk
+                        .struct_reg_hints
+                        .get(&idx)
+                        .map(|s| (s.clone(), false)),
+                };
+                if let Some((s_name, trusted)) = struct_match {
+                    if let Some(&offset) = struct_ctx
+                        .struct_layouts
+                        .get(&s_name)
+                        .and_then(|l| l.field_offsets.get(&key))
+                    {
+                        emitter.instructions.push(EirInst::StructGetField {
+                            dest: ra,
+                            struct_reg: boxed_obj,
+                            struct_name: s_name,
+                            field_name: key,
+                            offset,
+                            trusted,
+                        });
+                    } else {
+                        emitter.instructions.push(EirInst::GetProperty {
+                            dest: ra,
+                            obj: boxed_obj,
+                            key,
+                        });
+                    }
+                } else {
+                    emitter.instructions.push(EirInst::GetProperty {
+                        dest: ra,
+                        obj: boxed_obj,
+                        key,
+                    });
+                }
             }
             OpCode::SetProperty => {
                 let key = func
@@ -823,11 +1641,43 @@ fn lower_function_with_all_symbols(
                 let ra_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
                 let boxed_obj = emitter.ensure_dynamic(ra, ra_ty);
                 let boxed_val = emitter.ensure_dynamic(rb, rb_ty);
-                emitter.instructions.push(EirInst::SetProperty {
-                    obj: boxed_obj,
-                    key,
-                    val: boxed_val,
-                });
+                let struct_match = match cur_struct_in.get(ra) {
+                    Some(RegStructState::Exact(s)) => Some((s.clone(), true)),
+                    Some(RegStructState::Hinted(s)) => Some((s.clone(), false)),
+                    _ => func
+                        .chunk
+                        .struct_reg_hints
+                        .get(&idx)
+                        .map(|s| (s.clone(), false)),
+                };
+                if let Some((s_name, trusted)) = struct_match {
+                    if let Some(&offset) = struct_ctx
+                        .struct_layouts
+                        .get(&s_name)
+                        .and_then(|l| l.field_offsets.get(&key))
+                    {
+                        emitter.instructions.push(EirInst::StructSetField {
+                            struct_reg: boxed_obj,
+                            struct_name: s_name,
+                            field_name: key,
+                            offset,
+                            val: boxed_val,
+                            trusted,
+                        });
+                    } else {
+                        emitter.instructions.push(EirInst::SetProperty {
+                            obj: boxed_obj,
+                            key,
+                            val: boxed_val,
+                        });
+                    }
+                } else {
+                    emitter.instructions.push(EirInst::SetProperty {
+                        obj: boxed_obj,
+                        key,
+                        val: boxed_val,
+                    });
+                }
             }
             OpCode::MakeArray => {
                 for i in 0..operand {
@@ -1108,6 +1958,25 @@ fn extract_function(val: crate::vm::Value) -> Option<Function> {
     extract_function_info(val).map(|(_, f)| f)
 }
 
+fn extract_struct_field_names(fields_val: crate::vm::Value) -> Vec<String> {
+    let mut field_names = Vec::new();
+    if fields_val.is_array() {
+        let ptr = fields_val.as_gc_ptr();
+        if !ptr.is_null() {
+            unsafe {
+                if let crate::vm::gc::GcData::Array(ref items) = (*ptr).data {
+                    for &fv in items {
+                        if let Some(fname) = fv.as_str() {
+                            field_names.push(fname.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    field_names
+}
+
 fn extract_struct_methods(methods_val: crate::vm::Value) -> Vec<(String, usize, Function)> {
     let mut out = Vec::new();
     if !methods_val.is_object() {
@@ -1169,6 +2038,9 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
     let mut used_symbols: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
     let mut global_funcs = FnvHashMap::default();
     let mut tainted_globals: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
+    let mut struct_ctors: fnv::FnvHashSet<String> = fnv::FnvHashSet::default();
+    let mut func_return_structs: FnvHashMap<String, String> = FnvHashMap::default();
+    let mut main_defined_struct_pcs: FnvHashMap<String, usize> = FnvHashMap::default();
     used_symbols.insert("main".to_string());
 
     let mut fn_counter = 0usize;
@@ -1203,6 +2075,9 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                     used_symbols.insert(sym.clone());
                     func_symbols.insert(fn_ptr_key, sym.clone());
                     global_funcs.insert(sym.clone(), sym.clone());
+                    if let Some(ref ret_ty) = child_fn.return_type {
+                        func_return_structs.insert(sym.clone(), ret_ty.clone());
+                    }
                     scan_queue.push((child_fn, false));
                     sym
                 };
@@ -1238,7 +2113,40 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                     .constants
                     .get(inst.operand as usize)
                     .and_then(|v| v.as_str())
-                    .unwrap_or("struct");
+                    .unwrap_or("struct")
+                    .to_string();
+                if is_root {
+                    main_defined_struct_pcs.entry(s_name.clone()).or_insert(i);
+                }
+                struct_ctors.insert(s_name.clone());
+                let field_names = f
+                    .chunk
+                    .constants
+                    .get(inst.ra as usize)
+                    .map(|&fv| extract_struct_field_names(fv))
+                    .unwrap_or_default();
+                let mut field_offsets = FnvHashMap::default();
+                for (f_idx, fname) in field_names.iter().enumerate() {
+                    field_offsets.insert(fname.clone(), f_idx);
+                }
+                let mut field_types = FnvHashMap::default();
+                if let Some(declared_fields) = main_func.struct_field_types.get(&s_name) {
+                    for (fname, fty) in declared_fields {
+                        field_types.insert(fname.clone(), fty.clone());
+                    }
+                }
+                let field_count = field_names.len();
+                module.struct_layouts.insert(
+                    s_name.clone(),
+                    StructLayout {
+                        name: s_name.clone(),
+                        field_offsets,
+                        field_names,
+                        field_types,
+                        field_count,
+                        size_bytes: field_count * 8,
+                    },
+                );
                 if let Some(&methods_val) = f.chunk.constants.get(inst.rb as usize) {
                     for (m_name, fn_ptr_key, method_fn) in extract_struct_methods(methods_val) {
                         if !func_symbols.contains_key(&fn_ptr_key) {
@@ -1261,7 +2169,43 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
     }
     for bad in &tainted_globals {
         global_funcs.remove(bad);
+        struct_ctors.remove(bad);
     }
+    func_return_structs.retain(|_, ret_ty| module.struct_layouts.contains_key(ret_ty));
+
+    let empty_global_structs = FnvHashMap::default();
+    let main_num_regs = calculate_max_regs(main_func).max(32);
+    let main_captured = collect_captured_locals(main_func);
+    let (main_in_types, _) = aot_analyze_types(main_func, main_num_regs, &main_captured);
+    let main_child_syms: Vec<(usize, String)> = main_func
+        .chunk
+        .constants
+        .iter()
+        .enumerate()
+        .filter_map(|(cidx, &val)| {
+            extract_function_info(val)
+                .and_then(|(k, _)| func_symbols.get(&k).cloned().map(|s| (cidx, s)))
+        })
+        .collect();
+    let pre_ctx = StructLoweringCtx {
+        struct_layouts: &module.struct_layouts,
+        struct_ctors: &struct_ctors,
+        func_return_structs: &func_return_structs,
+        module_global_structs: &empty_global_structs,
+        main_defined_struct_pcs: &main_defined_struct_pcs,
+        is_main: true,
+    };
+    let main_struct_flow = aot_analyze_structs(
+        main_func,
+        main_num_regs,
+        &main_captured,
+        &main_in_types,
+        &main_child_syms,
+        &global_funcs,
+        &func_symbols,
+        &pre_ctx,
+    );
+    let module_global_structs = main_struct_flow.defined_global_structs;
 
     // Pass 2: Lower each function with global and struct method symbols
     let mut lowered = Vec::new();
@@ -1295,12 +2239,21 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                 }
             }
         }
+        let struct_ctx = StructLoweringCtx {
+            struct_layouts: &module.struct_layouts,
+            struct_ctors: &struct_ctors,
+            func_return_structs: &func_return_structs,
+            module_global_structs: &module_global_structs,
+            main_defined_struct_pcs: &main_defined_struct_pcs,
+            is_main: name == "main",
+        };
         let eir_fn = lower_function_with_all_symbols(
             &func,
             Some(&name),
             &child_syms,
             &global_funcs,
             &func_symbols,
+            &struct_ctx,
         );
         lowered.push(eir_fn);
     }
@@ -1484,6 +2437,132 @@ mod tests {
             .map(|f| f.name)
             .collect();
         assert_eq!(kept, vec!["live_helper", "live_closure", "main"]);
+    }
+
+    #[test]
+    fn test_lower_struct_inst_emits_alloc_and_set_field_and_skips_dead_keys() {
+        let code = r#"
+struct Point { x: int, y: int }
+let p = Point { y: 20, x: 10 }
+let gsum = p.x + p.y
+fn localSum(): int {
+    let lp = Point { y: 20, x: 10 }
+    return lp.x + lp.y
+}
+let lsum = localSum()
+"#;
+        let tokens = crate::frontend::lex(code);
+        let mut parser = crate::frontend::Parser::new(tokens);
+        let stmts = parser.parse().unwrap();
+        let compiler = crate::vm::compiler::Compiler::new();
+        let function = compiler.compile(&stmts).unwrap();
+        let eir = lower_program(&function, "struct_inst_test");
+
+        let layout = eir.struct_layouts.get("Point").expect("Point layout missing");
+        assert_eq!(layout.field_offsets.get("x"), Some(&0));
+        assert_eq!(layout.field_offsets.get("y"), Some(&1));
+
+        let main_fn = eir.functions.iter().find(|f| f.name == "main").unwrap();
+        assert!(
+            main_fn.instructions.iter().any(|i| matches!(i, EirInst::AllocStruct { name, fields: 2, .. } if name == "Point")),
+            "Expected AllocStruct for Point: {:?}",
+            main_fn.instructions
+        );
+        assert!(
+            !main_fn.instructions.iter().any(|i| matches!(i, EirInst::MakeObject { .. })),
+            "Did not expect MakeObject fallback for Point: {:?}",
+            main_fn.instructions
+        );
+        assert!(
+            !main_fn.instructions.iter().any(|i| matches!(i, EirInst::ConstString { val, .. } if val == "x" || val == "y")),
+            "Dead key ConstString loads should be elided: {:?}",
+            main_fn.instructions
+        );
+        assert!(
+            main_fn.instructions.iter().any(|i| matches!(i, EirInst::StructSetField { struct_name, offset: 1, trusted: true, .. } if struct_name == "Point")),
+            "Expected trusted StructSetField at offset 1 for y: {:?}",
+            main_fn.instructions
+        );
+        assert!(
+            main_fn.instructions.iter().any(|i| matches!(i, EirInst::StructSetField { struct_name, offset: 0, trusted: true, .. } if struct_name == "Point")),
+            "Expected trusted StructSetField at offset 0 for x: {:?}",
+            main_fn.instructions
+        );
+        assert!(
+            main_fn.instructions.iter().any(|i| matches!(i, EirInst::StructGetField { struct_name, offset: 0, trusted: false, .. } if struct_name == "Point")),
+            "Expected shape-guarded StructGetField for global p.x: {:?}",
+            main_fn.instructions
+        );
+
+        let local_fn = eir.functions.iter().find(|f| f.name == "er_fn_localSum").unwrap();
+        assert!(
+            local_fn.instructions.iter().any(|i| matches!(i, EirInst::StructGetField { struct_name, offset: 0, trusted: true, .. } if struct_name == "Point")),
+            "Expected trusted StructGetField for local lp.x: {:?}",
+            local_fn.instructions
+        );
+        assert!(
+            local_fn.instructions.iter().any(|i| matches!(i, EirInst::StructGetField { struct_name, offset: 1, trusted: true, .. } if struct_name == "Point")),
+            "Expected trusted StructGetField for local lp.y: {:?}",
+            local_fn.instructions
+        );
+    }
+
+    #[test]
+    fn test_lower_typed_param_nested_and_ctor_calls() {
+        let code = r#"
+struct Inner { z: int }
+struct Outer {
+    inner: Inner,
+    w: int,
+    fn getW() {
+        return this.w
+    }
+}
+fn readNested(o: Outer): int {
+    let m = o.getW()
+    return o.inner.z + m
+}
+let a = Outer()
+let b = Outer({ w: 1 }, 2)
+let c = Outer([{ w: 3 }])
+let r = readNested(a)
+"#;
+        let tokens = crate::frontend::lex(code);
+        let mut parser = crate::frontend::Parser::new(tokens);
+        let stmts = parser.parse().unwrap();
+        let compiler = crate::vm::compiler::Compiler::new();
+        let function = compiler.compile(&stmts).unwrap();
+        let eir = lower_program(&function, "struct_nested_test");
+
+        let read_fn = eir.functions.iter().find(|f| f.name == "er_fn_readNested").unwrap();
+        assert!(
+            read_fn.instructions.iter().any(|i| matches!(i, EirInst::StructGetField { struct_name, field_name, offset: 0, trusted: false, .. } if struct_name == "Outer" && field_name == "inner")),
+            "Expected guarded StructGetField for o.inner: {:?}",
+            read_fn.instructions
+        );
+        assert!(
+            read_fn.instructions.iter().any(|i| matches!(i, EirInst::StructGetField { struct_name, field_name, offset: 0, trusted: false, .. } if struct_name == "Inner" && field_name == "z")),
+            "Expected guarded StructGetField for o.inner.z: {:?}",
+            read_fn.instructions
+        );
+        assert!(
+            read_fn.instructions.iter().any(|i| matches!(i, EirInst::GetProperty { key, .. } if key == "getW")),
+            "Methods should still use GetProperty: {:?}",
+            read_fn.instructions
+        );
+
+        let main_fn = eir.functions.iter().find(|f| f.name == "main").unwrap();
+        let alloc_count = main_fn
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, EirInst::AllocStruct { name, .. } if name == "Outer"))
+            .count();
+        assert_eq!(alloc_count, 2, "Expected Outer() and Outer(a, b) to lower to AllocStruct: {:?}", main_fn.instructions);
+        assert!(
+            main_fn.instructions.iter().any(|i| matches!(i, EirInst::CallDynamic { .. })),
+            "Expected single-arg dynamic Outer(arr) to remain CallDynamic: {:?}",
+            main_fn.instructions
+        );
     }
 }
 

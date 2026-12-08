@@ -4,8 +4,8 @@ use fnv::FnvHashMap;
 
 use crate::alloc::construct_struct_from_args;
 use crate::aot_rt::{
-    alloc_aot_string, bytes_to_str, er_aot_set_global, er_aot_throw, find_matching_aot_struct,
-    register_aot_struct_shape,
+    alloc_aot_string, bytes_to_str, er_aot_set_global, er_aot_throw, find_aot_struct_by_name,
+    find_matching_aot_struct, register_aot_struct_shape,
 };
 use crate::gc::{
     BuiltinMethodId, GcBoundMethod, GcData, GcNativeClosure, GcObject, GcStruct, GcUpvalue,
@@ -159,11 +159,12 @@ pub extern "C" fn er_aot_struct_add_method(
         .insert(MapKey(alloc_aot_string(mname)), Value(closure_val));
 }
 
-/// Finalizes a struct registration, records its `ShapePtr`, and binds its global constructor.
+/// Finalizes a struct registration, records its `ShapePtr`, binds its global constructor,
+/// and returns the raw `ShapePtr` address for inline AOT shape caching.
 #[unsafe(no_mangle)]
-pub extern "C" fn er_aot_struct_finish(handle: *mut ()) {
+pub extern "C" fn er_aot_struct_finish(handle: *mut ()) -> u64 {
     if handle.is_null() {
-        return;
+        return 0;
     }
     let def = unsafe { Box::from_raw(handle as *mut PendingStructDef) };
     let descriptor: ShapePtr = alloc_shape_descriptor(StructDescriptor::new(
@@ -175,6 +176,56 @@ pub extern "C" fn er_aot_struct_finish(handle: *mut ()) {
     let ctor_ptr = gc_allocate(GcData::StructConstructor(descriptor));
     let ctor_val = Value::object(ctor_ptr).0;
     er_aot_set_global(def.name.as_ptr(), def.name.len(), ctor_val);
+    descriptor.0 as u64
+}
+
+/// Allocates a GC-managed `GcData::Struct` using a cached `ShapePtr` slot or registered struct name.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_alloc_struct(
+    shape_cache: *mut u64,
+    name_ptr: *const u8,
+    name_len: usize,
+    field_count: usize,
+) -> u64 {
+    let cached_raw = if !shape_cache.is_null() {
+        unsafe { *shape_cache }
+    } else {
+        0
+    };
+    let descriptor = if cached_raw != 0 {
+        ShapePtr(cached_raw as *const StructDescriptor)
+    } else {
+        let name = unsafe { bytes_to_str(name_ptr, name_len) };
+        if let Some(found) = find_aot_struct_by_name(name) {
+            if !shape_cache.is_null() {
+                unsafe {
+                    *shape_cache = found.0 as u64;
+                }
+            }
+            found
+        } else {
+            alloc_shape_descriptor(StructDescriptor::new(
+                "Anonymous",
+                FnvHashMap::default(),
+                FnvHashMap::default(),
+            ))
+        }
+    };
+    let count = field_count.max(descriptor.field_indices.len());
+    let fields = StructFields::with_len_null(count);
+    let ptr = gc_allocate(GcData::Struct(GcStruct { descriptor, fields }));
+    Value::object(ptr).0
+}
+
+/// Invokes the GC write barrier after directly mutating a field on a GC-managed object.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_gc_write_barrier(parent_raw: u64, child_raw: u64) {
+    let parent_val = Value(parent_raw);
+    if parent_val.is_object() {
+        let ptr = parent_val.as_gc_ptr();
+        let child = Value(child_raw);
+        gc_write_barrier(ptr, &child);
+    }
 }
 
 /// Allocates a GC-managed object or shape-backed struct from `pair_count` key-value pairs.

@@ -176,13 +176,19 @@ pub fn gc_recycle_data(state: &mut GcState, data: &mut GcData) {
                 }
             }
             GcData::Struct(s) => {
-                if let StructFields::Heap(ref mut heap_vec) = s.fields {
-                    let mut vec = std::ptr::read(heap_vec);
+                if s.fields.cap > 0 && !s.fields.ptr.is_null() {
+                    let mut vec = Vec::from_raw_parts(
+                        s.fields.ptr,
+                        s.fields.len as usize,
+                        s.fields.cap as usize,
+                    );
                     vec.clear();
                     if state.vector_pool.len() < GC_POOL_MAX {
                         state.vector_pool.push(vec);
                     }
-                    std::ptr::write(&mut s.fields, StructFields::Inline { len: 0, data: [Value::null(); 4] });
+                    s.fields.ptr = std::ptr::null_mut();
+                    s.fields.len = 0;
+                    s.fields.cap = 0;
                 }
             }
             _ => {

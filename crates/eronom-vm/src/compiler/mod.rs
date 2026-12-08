@@ -46,6 +46,7 @@ pub struct Compiler {
     pub(crate) interfaces: HashMap<String, InterfaceInfo>,
     pub(crate) type_aliases: HashMap<String, crate::frontend::TypeNode>,
     pub(crate) global_types: HashMap<String, String>,
+    pub(crate) aot_func_returns: HashMap<String, String>,
     pub(crate) current_return_type: Option<String>,
     pub(crate) current_struct: Option<String>,
     pub(crate) concurrent_scopes: Vec<usize>,
@@ -75,6 +76,7 @@ impl Compiler {
             interfaces: HashMap::new(),
             type_aliases: HashMap::new(),
             global_types: HashMap::new(),
+            aot_func_returns: HashMap::new(),
             current_return_type: None,
             current_struct: None,
             concurrent_scopes: Vec::new(),
@@ -108,6 +110,11 @@ impl Compiler {
         }
 
         self.structs = resolved;
+        for (s_name, flat) in &self.structs {
+            self.function
+                .struct_field_types
+                .insert(s_name.clone(), flat.fields.clone());
+        }
         collect_interfaces(stmts, &mut self.interfaces);
 
         for stmt in stmts {

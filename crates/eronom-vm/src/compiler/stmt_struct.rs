@@ -39,10 +39,14 @@ impl Compiler {
             compiler.structs = self.structs.clone();
             compiler.interfaces = self.interfaces.clone();
             compiler.global_types = self.global_types.clone();
+            compiler.aot_func_returns = self.aot_func_returns.clone();
             compiler.effects = self.effects.clone();
             compiler.current_struct = Some(name.to_string());
             compiler.function.arity = method_params.len();
             compiler.function.is_async = false;
+            compiler.function.param_types = std::iter::once(Some(name.to_string()))
+                .chain(m_params.iter().map(|_| None))
+                .collect();
 
             let m_key = format!("{}.{}", name, m_name);
             let rung = self.effects.borrow().methods.get(&m_key).copied().unwrap_or_else(|| {
@@ -53,13 +57,13 @@ impl Compiler {
 
             compiler.next_reg = method_params.len();
             compiler.begin_scope();
-            for param in &method_params {
+            for (idx, param) in method_params.iter().enumerate() {
                 compiler.locals.push(Local {
                     name: param.clone(),
                     depth: compiler.scope_depth,
                     is_const: false,
                     loc: crate::frontend::SourceLocation::default(),
-                    ty: None,
+                    ty: if idx == 0 { Some(name.to_string()) } else { None },
                 });
             }
             compiler.compile_stmt(m_body)?;
