@@ -2712,25 +2712,45 @@ fn find_msvc_linker() -> std::path::PathBuf {
     std::path::PathBuf::from("link.exe")
 }
 
-/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `stub_base`.
-pub fn stub_filenames(target: &Triple, stub_base: &str) -> anyhow::Result<(String, String)> {
+struct StubTargetSpec {
+    target_slug: &'static str,
+    triple_name: &'static str,
+    target_name: String,
+    host_name: String,
+}
+
+fn stub_target_spec(target: &Triple, stub_base: &str) -> anyhow::Result<StubTargetSpec> {
     use target_lexicon::{Architecture, OperatingSystem};
-    let (suffix, ext) = match (target.operating_system, target.architecture) {
-        (OperatingSystem::Linux, Architecture::X86_64) => ("linux-x86_64", ""),
-        (OperatingSystem::Linux, Architecture::Aarch64(_)) => ("linux-aarch64", ""),
-        (OperatingSystem::Windows, Architecture::X86_64) => ("windows-x86_64", ".exe"),
+    let (target_slug, triple_name, ext) = match (target.operating_system, target.architecture) {
+        (OperatingSystem::Linux, Architecture::X86_64) => {
+            ("linux-x86_64", "x86_64-unknown-linux-gnu", "")
+        }
+        (OperatingSystem::Linux, Architecture::Aarch64(_)) => {
+            ("linux-aarch64", "aarch64-unknown-linux-gnu", "")
+        }
+        (OperatingSystem::Windows, Architecture::X86_64) => {
+            ("windows-x86_64", "x86_64-pc-windows-msvc", ".exe")
+        }
         (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::Aarch64(_)) => {
-            ("macos-aarch64", "")
+            ("macos-aarch64", "aarch64-apple-darwin", "")
         }
         (OperatingSystem::Darwin(_) | OperatingSystem::MacOSX { .. }, Architecture::X86_64) => {
-            ("macos-x86_64", "")
+            ("macos-x86_64", "x86_64-apple-darwin", "")
         }
         _ => anyhow::bail!("No {} target mapping for '{}'", stub_base, target),
     };
-    Ok((
-        format!("{}-{}{}", stub_base, suffix, ext),
-        format!("{}{}", stub_base, ext),
-    ))
+    Ok(StubTargetSpec {
+        target_slug,
+        triple_name,
+        target_name: format!("{}-{}{}", stub_base, target_slug, ext),
+        host_name: format!("{}{}", stub_base, ext),
+    })
+}
+
+/// Returns `(target_specific_stub_name, host_dev_stub_name)` for `stub_base`.
+pub fn stub_filenames(target: &Triple, stub_base: &str) -> anyhow::Result<(String, String)> {
+    let spec = stub_target_spec(target, stub_base)?;
+    Ok((spec.target_name, spec.host_name))
 }
 
 /// Returns `(target_specific_stub_name, host_dev_stub_name)` for `eronom-gc-stub`.
@@ -2750,14 +2770,32 @@ fn is_dir_named(path: &Path, name: &str) -> bool {
 
 /// Collects stub search directories partitioned into `(release_dirs, debug_dirs)`
 /// so prebuilt `stubs/` and `target/release/` directories always take precedence over `target/debug/`.
+#[cfg(test)]
 fn collect_stub_search_dirs(
     current_exe: Option<&Path>,
     current_dir: Option<&Path>,
     manifest_dir: Option<&str>,
     home_dir: Option<&Path>,
 ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    collect_stub_search_dirs_with_override(current_exe, current_dir, manifest_dir, home_dir, None)
+}
+
+fn collect_stub_search_dirs_with_override(
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+    manifest_dir: Option<&str>,
+    home_dir: Option<&Path>,
+    stubs_dir_override: Option<&Path>,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let mut release_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut debug_dirs: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Some(override_dir) = stubs_dir_override {
+        if !override_dir.as_os_str().is_empty() {
+            push_unique_dir(&mut release_dirs, override_dir.to_path_buf());
+            push_unique_dir(&mut release_dirs, override_dir.join("stubs"));
+        }
+    }
 
     if let Some(exe) = current_exe {
         if let Some(dir) = exe.parent() {
@@ -2801,6 +2839,9 @@ fn collect_stub_search_dirs(
         push_unique_dir(&mut release_dirs, cwd.join("stubs"));
         push_unique_dir(&mut release_dirs, cwd.join("target").join("release"));
         push_unique_dir(&mut debug_dirs, cwd.join("target").join("debug"));
+        for ancestor in cwd.ancestors().skip(1) {
+            push_unique_dir(&mut release_dirs, ancestor.join("stubs"));
+        }
     }
 
     if let Some(manifest) = manifest_dir {
@@ -2824,9 +2865,10 @@ fn collect_stub_search_dirs(
     (release_dirs, debug_dirs)
 }
 
-fn find_stub_in_dir_list(
+fn find_stub_spec_in_dir_list(
     dirs: &[std::path::PathBuf],
     target_name: &str,
+    target_subdirs: &[&str],
     host_name: &str,
     is_host_target: bool,
 ) -> Option<std::path::PathBuf> {
@@ -2834,6 +2876,12 @@ fn find_stub_in_dir_list(
         let target_candidate = dir.join(target_name);
         if target_candidate.is_file() {
             return Some(target_candidate);
+        }
+        for subdir in target_subdirs {
+            let nested_candidate = dir.join(subdir).join(host_name);
+            if nested_candidate.is_file() {
+                return Some(nested_candidate);
+            }
         }
     }
 
@@ -2849,6 +2897,7 @@ fn find_stub_in_dir_list(
     None
 }
 
+#[cfg(test)]
 fn resolve_stub_in_dirs(
     release_dirs: &[std::path::PathBuf],
     debug_dirs: &[std::path::PathBuf],
@@ -2856,8 +2905,34 @@ fn resolve_stub_in_dirs(
     host_name: &str,
     is_host_target: bool,
 ) -> Option<std::path::PathBuf> {
-    find_stub_in_dir_list(release_dirs, target_name, host_name, is_host_target)
-        .or_else(|| find_stub_in_dir_list(debug_dirs, target_name, host_name, is_host_target))
+    find_stub_spec_in_dir_list(release_dirs, target_name, &[], host_name, is_host_target).or_else(
+        || find_stub_spec_in_dir_list(debug_dirs, target_name, &[], host_name, is_host_target),
+    )
+}
+
+fn resolve_stub_spec_in_dirs(
+    release_dirs: &[std::path::PathBuf],
+    debug_dirs: &[std::path::PathBuf],
+    spec: &StubTargetSpec,
+    is_host_target: bool,
+) -> Option<std::path::PathBuf> {
+    let subdirs = [spec.target_slug, spec.triple_name];
+    find_stub_spec_in_dir_list(
+        release_dirs,
+        &spec.target_name,
+        &subdirs,
+        &spec.host_name,
+        is_host_target,
+    )
+    .or_else(|| {
+        find_stub_spec_in_dir_list(
+            debug_dirs,
+            &spec.target_name,
+            &subdirs,
+            &spec.host_name,
+            is_host_target,
+        )
+    })
 }
 
 fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Option<std::path::PathBuf> {
@@ -2868,7 +2943,7 @@ fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Opt
         }
     }
 
-    let (target_name, host_name) = stub_filenames(target, stub_base).ok()?;
+    let spec = stub_target_spec(target, stub_base).ok()?;
     let host = Triple::host();
     let is_host_target = target.operating_system == host.operating_system
         && target.architecture == host.architecture;
@@ -2878,20 +2953,16 @@ fn find_stub_binary(target: &Triple, stub_base: &str, env_override: &str) -> Opt
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(std::path::PathBuf::from);
-    let (release_dirs, debug_dirs) = collect_stub_search_dirs(
+    let stubs_override = std::env::var_os("ERONOM_STUBS_DIR").map(std::path::PathBuf::from);
+    let (release_dirs, debug_dirs) = collect_stub_search_dirs_with_override(
         current_exe.as_deref(),
         current_dir.as_deref(),
         option_env!("CARGO_MANIFEST_DIR"),
         home_dir.as_deref(),
+        stubs_override.as_deref(),
     );
 
-    resolve_stub_in_dirs(
-        &release_dirs,
-        &debug_dirs,
-        &target_name,
-        &host_name,
-        is_host_target,
-    )
+    resolve_stub_spec_in_dirs(&release_dirs, &debug_dirs, &spec, is_host_target)
 }
 
 /// Locates a prebuilt `eronom-gc-stub` executable matching `target`.
@@ -3194,7 +3265,7 @@ pub fn build_cranelift_binary(
         let stub_path = match stub_tier {
             StubTier::HttpTls => find_http_gc_stub(&target_triple).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub` or set ERONOM_HTTP_GC_STUB_PATH.",
+                    "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_GC_STUB_PATH.",
                     target_triple
                 )
             })?,
@@ -3202,13 +3273,13 @@ pub fn build_cranelift_binary(
                 .or_else(|| find_http_gc_stub(&target_triple))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Could not locate prebuilt eronom-http-plain-stub or eronom-http-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub` or set ERONOM_HTTP_PLAIN_STUB_PATH.",
+                        "Could not locate prebuilt eronom-http-plain-stub or eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_PLAIN_STUB_PATH.",
                         target_triple
                     )
                 })?,
             StubTier::Core => find_gc_stub(&target_triple).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Could not locate prebuilt eronom-gc-stub for target '{}'. Build it with `cargo build -p eronom-gc-stub` or set ERONOM_GC_STUB_PATH.",
+                    "Could not locate prebuilt eronom-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_GC_STUB_PATH.",
                     target_triple
                 )
             })?,
@@ -5329,6 +5400,101 @@ app.listen({port})
         assert!(release_dirs.contains(&expected_home_stubs), "release_dirs={:?}", release_dirs);
         assert!(!release_dirs.contains(&expected_dbg), "debug dir must not be in release_dirs: {:?}", release_dirs);
         assert!(debug_dirs.contains(&expected_dbg), "debug_dirs={:?}", debug_dirs);
+    }
+
+    #[test]
+    fn test_find_stub_nested_target_directory_layouts_and_override() {
+        let base = std::env::temp_dir().join(format!("er_stub_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let override_root = base.join("custom_pack");
+        let stubs_dir = override_root.join("stubs");
+        let release_dir = base.join("target").join("release");
+        let debug_dir = base.join("target").join("debug");
+
+        let mac_arm_dir = stubs_dir.join("macos-aarch64");
+        let mac_x64_triple_dir = stubs_dir.join("x86_64-apple-darwin");
+        let win_dir = stubs_dir.join("windows-x86_64");
+        let linux_dir = stubs_dir.join("linux-x86_64");
+        std::fs::create_dir_all(&mac_arm_dir).unwrap();
+        std::fs::create_dir_all(&mac_x64_triple_dir).unwrap();
+        std::fs::create_dir_all(&win_dir).unwrap();
+        std::fs::create_dir_all(&linux_dir).unwrap();
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::create_dir_all(&debug_dir).unwrap();
+
+        // Put bare host binary in release/debug so we also prove cross-target rejects it.
+        std::fs::write(release_dir.join("eronom-gc-stub"), b"rel-host").unwrap();
+        std::fs::write(debug_dir.join("eronom-gc-stub.exe"), b"dbg-win-host").unwrap();
+
+        let mac_arm_stub = mac_arm_dir.join("eronom-gc-stub");
+        let mac_x64_plain = mac_x64_triple_dir.join("eronom-http-plain-stub");
+        let win_http_stub = win_dir.join("eronom-http-gc-stub.exe");
+        let linux_stub = linux_dir.join("eronom-gc-stub");
+        std::fs::write(&mac_arm_stub, b"mac-arm").unwrap();
+        std::fs::write(&mac_x64_plain, b"mac-x64-plain").unwrap();
+        std::fs::write(&win_http_stub, b"win-http").unwrap();
+        std::fs::write(&linux_stub, b"linux-nested").unwrap();
+
+        let (release_dirs, debug_dirs) = collect_stub_search_dirs_with_override(
+            None,
+            None,
+            None,
+            None,
+            Some(&override_root),
+        );
+        assert!(release_dirs.contains(&stubs_dir));
+
+        let mac_arm_spec =
+            stub_target_spec(&"aarch64-apple-darwin".parse::<Triple>().unwrap(), "eronom-gc-stub")
+                .unwrap();
+        assert_eq!(
+            resolve_stub_spec_in_dirs(&release_dirs, &debug_dirs, &mac_arm_spec, false),
+            Some(mac_arm_stub)
+        );
+
+        let mac_x64_plain_spec = stub_target_spec(
+            &"x86_64-apple-darwin".parse::<Triple>().unwrap(),
+            "eronom-http-plain-stub",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_stub_spec_in_dirs(&release_dirs, &debug_dirs, &mac_x64_plain_spec, false),
+            Some(mac_x64_plain)
+        );
+
+        let win_http_spec = stub_target_spec(
+            &"x86_64-pc-windows-msvc".parse::<Triple>().unwrap(),
+            "eronom-http-gc-stub",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_stub_spec_in_dirs(&release_dirs, &debug_dirs, &win_http_spec, false),
+            Some(win_http_stub)
+        );
+
+        // Missing windows core stub must NOT pick debug host exe or linux nested stub.
+        let win_core_spec = stub_target_spec(
+            &"x86_64-pc-windows-msvc".parse::<Triple>().unwrap(),
+            "eronom-gc-stub",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_stub_spec_in_dirs(&release_dirs, &debug_dirs, &win_core_spec, false),
+            None
+        );
+
+        // Nested stubs/<target>/eronom-gc-stub beats bare target/release/eronom-gc-stub even for host.
+        let linux_spec = stub_target_spec(
+            &"x86_64-unknown-linux-gnu".parse::<Triple>().unwrap(),
+            "eronom-gc-stub",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_stub_spec_in_dirs(&[stubs_dir, release_dir], &[debug_dir], &linux_spec, true),
+            Some(linux_stub)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

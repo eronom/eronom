@@ -133,7 +133,7 @@ pub enum Commands {
         out: Option<PathBuf>,
         check: bool,
     },
-    /// Manage optional Eronom toolchains (e.g. cranelift)
+    /// Manage optional Eronom toolchains (e.g. cranelift, stubs)
     Toolchain {
         action: ToolchainAction,
     },

@@ -3,7 +3,35 @@ name: Verify macOS Cranelift AOT
 on:
   push:
     branches:
-      - feat/macos-cranelift-aot
+      - main
+      - feat/**
+      - fix/**
+      - perf/**
+    paths:
+      - ".github/workflows/test-macos-aot.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/jit/**"
+      - "src/cli/**"
+      - "src/toolchain/**"
+      - "crates/eronom-core/**"
+      - "crates/eronom-cranelift/**"
+      - "crates/eronom-gc-stub/**"
+      - "crates/eronom-net/**"
+      - "std/**"
+  pull_request:
+    paths:
+      - ".github/workflows/test-macos-aot.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/jit/**"
+      - "src/cli/**"
+      - "src/toolchain/**"
+      - "crates/eronom-core/**"
+      - "crates/eronom-cranelift/**"
+      - "crates/eronom-gc-stub/**"
+      - "crates/eronom-net/**"
+      - "std/**"
   workflow_dispatch:
 
 concurrency:
@@ -34,11 +62,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential gcc g++ clang libssl-dev
 
-      - name: Build eronom, eronom-cranelift, and GC stubs
+      - name: Build eronom, eronom-cranelift, and all GC stubs
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
-          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --bin eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
           cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests
@@ -96,11 +125,13 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-arm64-aot
+          key: macos-arm64-x64-aot
 
       - name: Download cross-compiled macOS binaries
         uses: actions/download-artifact@v4
@@ -132,11 +163,12 @@ jobs:
             echo "Rosetta 2 not installed on this runner; skipping x86_64 execution"
           fi
 
-      - name: Build eronom, eronom-cranelift, and GC stubs on macOS
+      - name: Build eronom, eronom-cranelift, and all GC stubs on macOS
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
-          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --bin eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
           cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests on macOS
@@ -144,6 +176,22 @@ jobs:
           cargo test -p eronom-core
           cargo test -p eronom-cranelift --lib
           cargo test --lib jit::aot
+
+      - name: Build and stage release macOS stubs (arm64 + x86_64)
+        run: |
+          for PAIR in "aarch64-apple-darwin:macos-aarch64" "x86_64-apple-darwin:macos-x86_64"; do
+            TRIPLE="${PAIR%%:*}"
+            SLUG="${PAIR##*:}"
+            cargo build --release --target "$TRIPLE" -p eronom-gc-stub --bin eronom-gc-stub
+            cargo build --release --target "$TRIPLE" -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
+            cargo build --release --target "$TRIPLE" -p eronom-gc-stub --features http --bin eronom-http-gc-stub
+
+            mkdir -p "stubs/$SLUG"
+            cp "target/$TRIPLE/release/eronom-gc-stub" "stubs/$SLUG/"
+            cp "target/$TRIPLE/release/eronom-http-plain-stub" "stubs/$SLUG/"
+            cp "target/$TRIPLE/release/eronom-http-gc-stub" "stubs/$SLUG/"
+          done
+          ls -lh stubs/macos-aarch64 stubs/macos-x86_64
 
       - name: Build and run native macOS AOT binaries via host linker
         run: |
@@ -169,7 +217,9 @@ jobs:
             echo "Rosetta 2 not installed on this runner; skipping host x86_64 execution"
           fi
 
-      - name: Verify GC-stub AOT objects, closures, builtins, and exceptions on macOS
+      - name: Verify GC-stub objects, closures, timers, concurrency, and plain HTTP on macOS
+        env:
+          ERONOM_STUBS_DIR: ${{ github.workspace }}/stubs
         run: |
           cat <<'EOF' > ci-macos-out/mac_gc_test.er
           let obj = { x: 10 }
@@ -182,11 +232,120 @@ jobs:
           print("  hi  ".trim().toUpperCase())
           print(typeof obj)
           try { throw "mac-err" } catch (e) { print(e) }
+
+          let total = 0
+          concurrent {
+              total = total + 20
+              total = total + 22
+          }
+          setTimeout(() => {
+              print("timer:" + total)
+          }, 10)
           EOF
           ./target/debug/eronom build ci-macos-out/mac_gc_test.er --aot -o ci-macos-out/mac_gc_bin
           OUT_GC=$(./ci-macos-out/mac_gc_bin)
           echo "=== GC-stub binary stdout ==="
           echo "$OUT_GC"
-          EXPECTED_GC=$'10\n21,31\n1:2\nHI\nobject\nmac-err'
+          EXPECTED_GC=$'10\n21,31\n1:2\nHI\nobject\nmac-err\ntimer:42'
           [ "$OUT_GC" = "$EXPECTED_GC" ]
 
+          PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+          cat <<EOF > ci-macos-out/mac_http_plain.er
+          import { serve, Response } from "std/http"
+
+          serve({
+              port: ${PORT},
+              fetch: (req) => {
+                  if (req.path == "/ping") {
+                      return Response.text("mac-http-ok", { status: 200 })
+                  }
+                  return Response.json({ ok: true, path: req.path })
+              }
+          })
+          EOF
+          ./target/debug/eronom build ci-macos-out/mac_http_plain.er --aot -o ci-macos-out/mac_http_plain_bin
+          ./ci-macos-out/mac_http_plain_bin &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true" EXIT
+          BODY=$(curl -fsS --retry 15 --retry-connrefused --retry-delay 1 "http://127.0.0.1:${PORT}/ping")
+          echo "=== plain HTTP response ==="
+          echo "$BODY"
+          [ "$BODY" = "mac-http-ok" ]
+          kill "$SRV_PID" 2>/dev/null || true
+          trap - EXIT
+
+      - name: Upload prebuilt macOS stubs
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-prebuilt-stubs
+          path: stubs/macos-*/*
+          if-no-files-found: error
+
+  verify-cross-stub-aot:
+    name: Cross-Compile GC & HTTP Scripts on Linux with Prebuilt macOS Stubs
+    runs-on: ubuntu-latest
+    needs: [cross-build-linux, verify-macos]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-macos-aot
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc g++ clang libssl-dev
+
+      - name: Build eronom and eronom-cranelift on Linux
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Download prebuilt macOS stubs
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-prebuilt-stubs
+          path: stubs
+
+      - name: Cross-compile GC, plain-HTTP, and TLS scripts to macOS arm64 and x86_64
+        env:
+          ERONOM_STUBS_DIR: ${{ github.workspace }}/stubs
+        run: |
+          find stubs -type f -exec chmod +x {} +
+          mkdir -p ci-cross-out
+
+          cat <<'EOF' > ci-cross-out/cross_gc.er
+          let obj = { kind: "cross-gc" }
+          print(obj.kind)
+          EOF
+
+          cat <<'EOF' > ci-cross-out/cross_http_plain.er
+          import { serve, Response } from "std/http"
+          serve({
+              port: 3000,
+              fetch: (req) => Response.text("ok")
+          })
+          EOF
+
+          cat <<'EOF' > ci-cross-out/cross_http_tls.er
+          let res = fetch("https://example.com")
+          print(res.status)
+          EOF
+
+          for PAIR in "macos:arm64" "macos-x86_64:x64"; do
+            TARGET="${PAIR%%:*}"
+            ARCH="${PAIR##*:}"
+            for KIND in gc http_plain http_tls; do
+              OUT="ci-cross-out/mac_${ARCH}_${KIND}"
+              ./target/debug/eronom build "ci-cross-out/cross_${KIND}.er" --aot -t "$TARGET" -o "$OUT"
+              file "$OUT" | grep -q "Mach-O"
+              grep -qa "ERONOM_AOT_v1" "$OUT"
+            done
+          done
+          ls -lh ci-cross-out/

@@ -25,7 +25,7 @@ pub const ROOT_COMMANDS: &[(&str, &str)] = &[
     ("test", "Run Eronom test files"),
     ("check", "Type-check an Eronom script or project without running it"),
     ("transpile", "Transpile an Eronom (.er) script to JavaScript (.js)"),
-    ("toolchain", "Manage optional Eronom toolchains (e.g. cranelift)"),
+    ("toolchain", "Manage optional Eronom toolchains (e.g. cranelift, stubs)"),
 ];
 
 pub fn print_root_help() {
@@ -330,6 +330,12 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                             "not installed (install with: eronom toolchain add <name>)".to_string()
                         };
                         println!("  - {}: {}", tc.name, status);
+                    }
+                    let stub_targets = crate::toolchain::list_installed_stub_targets();
+                    if stub_targets.is_empty() {
+                        println!("  - stubs: not installed (install with: eronom toolchain add stubs)");
+                    } else {
+                        println!("  - stubs: installed ({})", stub_targets.join(", "));
                     }
                 }
                 ToolchainAction::Add { name } => {

@@ -3,7 +3,35 @@ name: Verify Windows Cranelift AOT
 on:
   push:
     branches:
-      - feat/windows-cranelift-aot
+      - main
+      - feat/**
+      - fix/**
+      - perf/**
+    paths:
+      - ".github/workflows/test-windows-aot.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/jit/**"
+      - "src/cli/**"
+      - "src/toolchain/**"
+      - "crates/eronom-core/**"
+      - "crates/eronom-cranelift/**"
+      - "crates/eronom-gc-stub/**"
+      - "crates/eronom-net/**"
+      - "std/**"
+  pull_request:
+    paths:
+      - ".github/workflows/test-windows-aot.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/jit/**"
+      - "src/cli/**"
+      - "src/toolchain/**"
+      - "crates/eronom-core/**"
+      - "crates/eronom-cranelift/**"
+      - "crates/eronom-gc-stub/**"
+      - "crates/eronom-net/**"
+      - "std/**"
   workflow_dispatch:
 
 concurrency:
@@ -34,11 +62,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential gcc g++ clang libssl-dev
 
-      - name: Build eronom, eronom-cranelift, and GC stubs
+      - name: Build eronom, eronom-cranelift, and all GC stubs
         run: |
           cargo build --bin eronom
           cargo build -p eronom-cranelift
-          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --bin eronom-gc-stub
+          cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
           cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
 
       - name: Run Cranelift and AOT unit tests
@@ -123,14 +152,16 @@ jobs:
             throw "Unexpected stdout:`n$out`nExpected:`n$expected"
           }
 
-      - name: Build eronom, eronom-cranelift, and GC stubs on Windows
+      - name: Build eronom, eronom-cranelift, and all GC stubs on Windows
         shell: pwsh
         run: |
           cargo build --bin eronom
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build -p eronom-cranelift
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build -p eronom-gc-stub
+          cargo build -p eronom-gc-stub --bin eronom-gc-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -144,6 +175,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --lib jit::aot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and stage release Windows stubs
+        shell: pwsh
+        run: |
+          cargo build --release -p eronom-gc-stub --bin eronom-gc-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p eronom-gc-stub --features http --bin eronom-http-gc-stub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path stubs\windows-x86_64 | Out-Null
+          Copy-Item target\release\eronom-gc-stub.exe -Destination stubs\windows-x86_64\
+          Copy-Item target\release\eronom-http-plain-stub.exe -Destination stubs\windows-x86_64\
+          Copy-Item target\release\eronom-http-gc-stub.exe -Destination stubs\windows-x86_64\
+          Get-ChildItem stubs\windows-x86_64
 
       - name: Build and run native Windows AOT binary
         shell: pwsh
@@ -164,8 +211,10 @@ jobs:
             throw "Unexpected stdout:`n$out`nExpected:`n$expected"
           }
 
-      - name: Verify GC-stub AOT objects, closures, builtins, and exceptions on Windows
+      - name: Verify GC-stub objects, closures, timers, concurrency, and plain HTTP on Windows
         shell: pwsh
+        env:
+          ERONOM_STUBS_DIR: ${{ github.workspace }}\stubs
         run: |
           @(
             'let obj = { x: 10 }',
@@ -177,7 +226,15 @@ jobs:
             'print(inc() + ":" + inc())',
             'print("  hi  ".trim().toUpperCase())',
             'print(typeof obj)',
-            'try { throw "win-err" } catch (e) { print(e) }'
+            'try { throw "win-err" } catch (e) { print(e) }',
+            'let total = 0',
+            'concurrent {',
+            '  total = total + 20',
+            '  total = total + 22',
+            '}',
+            'setTimeout(() => {',
+            '  print("timer:" + total)',
+            '}, 10)'
           ) | Set-Content -Path ci-windows-out\win_gc_test.er -Encoding UTF8
 
           .\target\debug\eronom.exe build ci-windows-out\win_gc_test.er --aot -o ci-windows-out\win_gc_bin.exe
@@ -186,7 +243,122 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Exit code $LASTEXITCODE" }
           Write-Host "=== GC-stub binary stdout ==="
           Write-Host $out
-          $expected = "10`n21,31`n1:2`nHI`nobject`nwin-err"
+          $expected = "10`n21,31`n1:2`nHI`nobject`nwin-err`ntimer:42"
           if ($out -ne $expected) {
             throw "Unexpected GC-stub stdout: $out"
           }
+
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+
+          @(
+            'import { serve, Response } from "std/http"',
+            "serve({",
+            "  port: $port,",
+            '  fetch: (req) => {',
+            '    if (req.path == "/ping") {',
+            '      return Response.text("win-http-ok", { status: 200 })',
+            '    }',
+            '    return Response.json({ ok: true, path: req.path })',
+            '  }',
+            '})'
+          ) | Set-Content -Path ci-windows-out\win_http_plain.er -Encoding UTF8
+
+          .\target\debug\eronom.exe build ci-windows-out\win_http_plain.er --aot -o ci-windows-out\win_http_plain_bin.exe
+          if ($LASTEXITCODE -ne 0) { throw "HTTP plain build failed with exit code $LASTEXITCODE" }
+
+          $proc = Start-Process -FilePath .\ci-windows-out\win_http_plain_bin.exe -PassThru -NoNewWindow
+          try {
+            $body = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/ping" -UseBasicParsing -TimeoutSec 2
+                $body = $resp.Content.Trim()
+                break
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            if ($body -ne "win-http-ok") {
+              throw "Unexpected plain HTTP response: '$body'"
+            }
+            Write-Host "=== plain HTTP response ==="
+            Write-Host $body
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+            }
+          }
+
+      - name: Upload prebuilt Windows stubs
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-prebuilt-stubs
+          path: stubs/windows-x86_64/*
+          if-no-files-found: error
+
+  verify-cross-stub-aot:
+    name: Cross-Compile GC & HTTP Scripts on Linux with Prebuilt Windows Stubs
+    runs-on: ubuntu-latest
+    needs: [cross-build-linux, verify-windows]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-windows-aot
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential gcc g++ clang libssl-dev
+
+      - name: Build eronom and eronom-cranelift on Linux
+        run: |
+          cargo build --bin eronom
+          cargo build -p eronom-cranelift
+
+      - name: Download prebuilt Windows stubs
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-prebuilt-stubs
+          path: stubs/windows-x86_64
+
+      - name: Cross-compile GC, plain-HTTP, and TLS scripts to Windows x86_64
+        env:
+          ERONOM_STUBS_DIR: ${{ github.workspace }}/stubs
+        run: |
+          mkdir -p ci-cross-out
+
+          cat <<'EOF' > ci-cross-out/cross_gc.er
+          let obj = { kind: "cross-gc" }
+          print(obj.kind)
+          EOF
+
+          cat <<'EOF' > ci-cross-out/cross_http_plain.er
+          import { serve, Response } from "std/http"
+          serve({
+              port: 3000,
+              fetch: (req) => Response.text("ok")
+          })
+          EOF
+
+          cat <<'EOF' > ci-cross-out/cross_http_tls.er
+          let res = fetch("https://example.com")
+          print(res.status)
+          EOF
+
+          for KIND in gc http_plain http_tls; do
+            OUT="ci-cross-out/win_x64_${KIND}.exe"
+            ./target/debug/eronom build "ci-cross-out/cross_${KIND}.er" --aot -t windows -o "$OUT"
+            file "$OUT" | grep -q "PE32+"
+            grep -qa "ERONOM_AOT_v1" "$OUT"
+          done
+          ls -lh ci-cross-out/
