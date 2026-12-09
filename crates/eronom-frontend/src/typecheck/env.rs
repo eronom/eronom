@@ -1,11 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use crate::frontend::ast::{PrimitiveType, TypeNode};
+use crate::frontend::layout::StructLayoutInput;
 
 #[derive(Debug, Clone)]
 pub struct TypeEnv {
     scopes: Vec<HashMap<String, TypeNode>>,
+    const_scopes: Vec<HashSet<String>>,
     type_aliases: HashMap<String, (Vec<String>, TypeNode)>,
     structs: HashMap<String, Vec<(String, TypeNode)>>,
+    struct_composed: HashMap<String, Vec<String>>,
+    struct_methods: HashMap<String, HashMap<String, TypeNode>>,
     interfaces: HashMap<String, Vec<(String, TypeNode)>>,
     pub current_return_type: Option<TypeNode>,
 }
@@ -20,8 +24,11 @@ impl TypeEnv {
     pub fn new() -> Self {
         let mut env = Self {
             scopes: vec![HashMap::new()],
+            const_scopes: vec![HashSet::new()],
             type_aliases: HashMap::new(),
             structs: HashMap::new(),
+            struct_composed: HashMap::new(),
+            struct_methods: HashMap::new(),
             interfaces: HashMap::new(),
             current_return_type: None,
         };
@@ -32,23 +39,227 @@ impl TypeEnv {
             return_type: Box::new(TypeNode::Primitive(PrimitiveType::Void)),
         });
 
+        let ptr_u8 = TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::U8)));
+        let ptr_void = TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::Void)));
+        let usize_ty = TypeNode::Primitive(PrimitiveType::Usize);
+        let u8_ty = TypeNode::Primitive(PrimitiveType::U8);
+        let str_ty = TypeNode::Primitive(PrimitiveType::Str);
+        let void_ty = TypeNode::Primitive(PrimitiveType::Void);
+
+        // Manual-memory core types & helpers
+        env.define_struct(
+            "RawStr".to_string(),
+            vec![
+                ("ptr".to_string(), ptr_u8.clone()),
+                ("len".to_string(), usize_ty.clone()),
+                ("cap".to_string(), usize_ty.clone()),
+            ],
+        );
+        let mut raw_str_methods = HashMap::new();
+        raw_str_methods.insert(
+            "free".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        raw_str_methods.insert(
+            "asStr".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(str_ty.clone()),
+            },
+        );
+        env.struct_methods.insert("RawStr".to_string(), raw_str_methods);
+
+        let mut arena_methods = HashMap::new();
+        arena_methods.insert(
+            "alloc".to_string(),
+            TypeNode::Function {
+                params: vec![usize_ty.clone()],
+                return_type: Box::new(ptr_void.clone()),
+            },
+        );
+        arena_methods.insert(
+            "reset".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        arena_methods.insert(
+            "destroy".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        env.define_struct("Arena".to_string(), vec![]);
+        env.struct_methods.insert("Arena".to_string(), arena_methods);
+        env.define_var(
+            "Arena".to_string(),
+            TypeNode::Object(vec![crate::frontend::ast::PropertySignature {
+                name: "new".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![usize_ty.clone()],
+                    return_type: Box::new(TypeNode::Named("Arena".to_string(), vec![])),
+                },
+                optional: false,
+            }]),
+        );
+
+        let mut fixed_buf_methods = HashMap::new();
+        fixed_buf_methods.insert(
+            "alloc".to_string(),
+            TypeNode::Function {
+                params: vec![usize_ty.clone()],
+                return_type: Box::new(ptr_void.clone()),
+            },
+        );
+        fixed_buf_methods.insert(
+            "reset".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        env.define_struct("FixedBuffer".to_string(), vec![]);
+        env.struct_methods.insert("FixedBuffer".to_string(), fixed_buf_methods);
+        env.define_var(
+            "FixedBuffer".to_string(),
+            TypeNode::Object(vec![crate::frontend::ast::PropertySignature {
+                name: "init".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![TypeNode::Slice(Box::new(u8_ty.clone()))],
+                    return_type: Box::new(TypeNode::Named("FixedBuffer".to_string(), vec![])),
+                },
+                optional: false,
+            }]),
+        );
+
+        env.define_var(
+            "Memory".to_string(),
+            TypeNode::Object(vec![
+                crate::frontend::ast::PropertySignature {
+                    name: "alloc".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![usize_ty.clone()],
+                        return_type: Box::new(ptr_void.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "zeroed".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![usize_ty.clone()],
+                        return_type: Box::new(ptr_void.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "realloc".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![ptr_void.clone(), usize_ty.clone()],
+                        return_type: Box::new(ptr_void.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "free".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![TypeNode::Nullable(Box::new(ptr_void.clone()))],
+                        return_type: Box::new(void_ty.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "copy".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![ptr_void.clone(), ptr_void.clone(), usize_ty.clone()],
+                        return_type: Box::new(void_ty.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "move".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![ptr_void.clone(), ptr_void.clone(), usize_ty.clone()],
+                        return_type: Box::new(void_ty.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "set".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![ptr_void, u8_ty, usize_ty],
+                        return_type: Box::new(void_ty),
+                    },
+                    optional: false,
+                },
+            ]),
+        );
+
+        env.define_var(
+            "String".to_string(),
+            TypeNode::Object(vec![
+                crate::frontend::ast::PropertySignature {
+                    name: "concat".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![str_ty.clone(), str_ty.clone()],
+                        return_type: Box::new(TypeNode::Named("RawStr".to_string(), vec![])),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "fromSlice".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![str_ty],
+                        return_type: Box::new(TypeNode::Named("RawStr".to_string(), vec![])),
+                    },
+                    optional: false,
+                },
+            ]),
+        );
+
         env
     }
 
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.const_scopes.push(HashSet::new());
     }
 
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
             self.scopes.pop();
+            self.const_scopes.pop();
         }
     }
 
     pub fn define_var(&mut self, name: String, ty: TypeNode) {
+        self.define_var_with_const(name, ty, false);
+    }
+
+    pub fn define_var_with_const(&mut self, name: String, ty: TypeNode, is_const: bool) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, ty);
+            scope.insert(name.clone(), ty);
         }
+        if let Some(consts) = self.const_scopes.last_mut() {
+            if is_const {
+                consts.insert(name);
+            } else {
+                consts.remove(&name);
+            }
+        }
+    }
+
+    pub fn is_const_var(&self, name: &str) -> bool {
+        for idx in (0..self.scopes.len()).rev() {
+            if self.scopes[idx].contains_key(name) {
+                return self.const_scopes[idx].contains(name);
+            }
+        }
+        false
     }
 
     pub fn set_var(&mut self, name: &str, ty: TypeNode) -> bool {
@@ -70,16 +281,117 @@ impl TypeEnv {
         None
     }
 
+    pub fn is_local_var(&self, name: &str) -> bool {
+        for idx in (1..self.scopes.len()).rev() {
+            if self.scopes[idx].contains_key(name) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn define_type_alias(&mut self, name: String, params: Vec<String>, ty: TypeNode) {
         self.type_aliases.insert(name, (params, ty));
     }
 
     pub fn define_struct(&mut self, name: String, fields: Vec<(String, TypeNode)>) {
+        self.define_struct_with_composed(name, Vec::new(), fields);
+    }
+
+    pub fn define_struct_with_composed(
+        &mut self,
+        name: String,
+        composed: Vec<String>,
+        fields: Vec<(String, TypeNode)>,
+    ) {
+        self.struct_composed.insert(name.clone(), composed);
         self.structs.insert(name, fields);
+    }
+
+    pub fn define_struct_method(&mut self, struct_name: &str, method_name: String, fn_ty: TypeNode) {
+        self.struct_methods
+            .entry(struct_name.to_string())
+            .or_default()
+            .insert(method_name, fn_ty);
+    }
+
+    pub fn get_struct_method(&self, struct_name: &str, method_name: &str) -> Option<&TypeNode> {
+        if let Some(m) = self.struct_methods.get(struct_name).and_then(|map| map.get(method_name)) {
+            return Some(m);
+        }
+        if let Some(parents) = self.struct_composed.get(struct_name) {
+            for p in parents {
+                if let Some(m) = self.get_struct_method(p, method_name) {
+                    return Some(m);
+                }
+            }
+        }
+        None
     }
 
     pub fn get_struct(&self, name: &str) -> Option<&Vec<(String, TypeNode)>> {
         self.structs.get(name)
+    }
+
+    pub fn get_flattened_struct_fields(&self, name: &str) -> Option<Vec<(String, TypeNode)>> {
+        let mut visited = HashSet::new();
+        self.collect_flattened_fields(name, &mut visited)
+    }
+
+    fn collect_flattened_fields(
+        &self,
+        name: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<Vec<(String, TypeNode)>> {
+        if !visited.insert(name.to_string()) {
+            return None;
+        }
+        let own = self.structs.get(name)?;
+        let mut out: Vec<(String, TypeNode)> = Vec::new();
+        if let Some(parents) = self.struct_composed.get(name) {
+            for parent in parents {
+                if let Some(parent_fields) = self.collect_flattened_fields(parent, visited) {
+                    for pf in parent_fields {
+                        if !out.iter().any(|(n, _)| n == &pf.0) {
+                            out.push(pf);
+                        }
+                    }
+                }
+            }
+        }
+        for f in own {
+            if let Some(idx) = out.iter().position(|(n, _)| n == &f.0) {
+                out[idx] = f.clone();
+            } else {
+                out.push(f.clone());
+            }
+        }
+        visited.remove(name);
+        Some(out)
+    }
+
+    pub fn struct_names(&self) -> Vec<String> {
+        self.structs.keys().cloned().collect()
+    }
+
+    pub fn to_layout_inputs(&self) -> HashMap<String, StructLayoutInput> {
+        self.structs
+            .iter()
+            .map(|(name, fields)| {
+                let composed = self.struct_composed.get(name).cloned().unwrap_or_default();
+                let resolved_fields = fields
+                    .iter()
+                    .map(|(fn_name, fty)| (fn_name.clone(), self.resolve_type(fty)))
+                    .collect();
+                (
+                    name.clone(),
+                    StructLayoutInput {
+                        composed,
+                        fields: resolved_fields,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn define_interface(&mut self, name: String, fields: Vec<(String, TypeNode)>) {
@@ -111,7 +423,9 @@ impl TypeEnv {
             TypeNode::Array(elem) => TypeNode::Array(Box::new(self.resolve_type(elem))),
             TypeNode::Pointer(elem) => TypeNode::Pointer(Box::new(self.resolve_type(elem))),
             TypeNode::Slice(elem) => TypeNode::Slice(Box::new(self.resolve_type(elem))),
-            TypeNode::FixedArray(elem, len) => TypeNode::FixedArray(Box::new(self.resolve_type(elem)), *len),
+            TypeNode::FixedArray(elem, len) => {
+                TypeNode::FixedArray(Box::new(self.resolve_type(elem)), *len)
+            }
             TypeNode::Union(members) => {
                 TypeNode::Union(members.iter().map(|m| self.resolve_type(m)).collect())
             }
@@ -137,7 +451,9 @@ fn substitute_type(ty: &TypeNode, subst: &HashMap<&str, &TypeNode>) -> TypeNode 
         TypeNode::Array(elem) => TypeNode::Array(Box::new(substitute_type(elem, subst))),
         TypeNode::Pointer(elem) => TypeNode::Pointer(Box::new(substitute_type(elem, subst))),
         TypeNode::Slice(elem) => TypeNode::Slice(Box::new(substitute_type(elem, subst))),
-        TypeNode::FixedArray(elem, len) => TypeNode::FixedArray(Box::new(substitute_type(elem, subst)), *len),
+        TypeNode::FixedArray(elem, len) => {
+            TypeNode::FixedArray(Box::new(substitute_type(elem, subst)), *len)
+        }
         TypeNode::Tuple(elems) => {
             TypeNode::Tuple(elems.iter().map(|e| substitute_type(e, subst)).collect())
         }

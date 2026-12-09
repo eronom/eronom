@@ -98,8 +98,14 @@ pub fn is_assignable(expected: &TypeNode, actual: &TypeNode, env: &TypeEnv) -> b
     {
         return true;
     }
+    // RawStr borrows cleanly as str
+    if matches!(exp_resolved, TypeNode::Primitive(p) if p.is_string_like())
+        && matches!(&act_resolved, TypeNode::Named(n, _) if n == "RawStr")
+    {
+        return true;
+    }
 
-    // 10. Arrays, Pointers, Slices
+    // 10. Arrays, Pointers, Slices, FixedArrays
     if let (TypeNode::Array(exp_elem), TypeNode::Array(act_elem)) = (&exp_resolved, &act_resolved) {
         return is_assignable(exp_elem, act_elem, env);
     }
@@ -113,6 +119,14 @@ pub fn is_assignable(expected: &TypeNode, actual: &TypeNode, env: &TypeEnv) -> b
     }
     if let (TypeNode::Slice(exp_elem), TypeNode::Slice(act_elem)) = (&exp_resolved, &act_resolved) {
         return is_assignable(exp_elem, act_elem, env);
+    }
+    if let (TypeNode::Slice(exp_elem), TypeNode::FixedArray(act_elem, _)) = (&exp_resolved, &act_resolved) {
+        return is_assignable(exp_elem, act_elem, env);
+    }
+    if let (TypeNode::FixedArray(exp_elem, exp_len), TypeNode::FixedArray(act_elem, act_len)) =
+        (&exp_resolved, &act_resolved)
+    {
+        return exp_len == act_len && is_assignable(exp_elem, act_elem, env);
     }
 
     // 11. Tuples

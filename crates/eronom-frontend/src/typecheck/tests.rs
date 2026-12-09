@@ -175,3 +175,180 @@ fn test_short_var_decl_and_undeclared_assignment() {
     "#;
     assert!(parse_and_check(invalid_let_colon_eq).is_err());
 }
+
+#[test]
+fn test_manual_memory_valid_examples_typecheck() {
+    let packet_code = r#"
+        struct Stats {
+            packets_processed: int,
+        }
+
+        fn processNetworkPacket(buffer_size: usize): Stats {
+            let mut stats: Stats = Stats { packets_processed: 0 };
+
+            raw {
+                let ptr: *i32 = Memory.alloc(buffer_size);
+                defer Memory.free(ptr);
+
+                ptr[0] = 0x12345678;
+                ptr[1] = 100;
+
+                let magic: i32 = ptr[0];
+                if (magic == 0x12345678) {
+                    stats.packets_processed += 1;
+                }
+            }
+
+            return stats;
+        }
+    "#;
+    if let Err(e) = parse_and_check(packet_code) {
+        panic!("packet_code failed: {}", e);
+    }
+
+    let obj_and_str_code = r#"
+        struct Person {
+            name: str,
+            age: i32,
+        }
+
+        fn run() {
+            raw {
+                let people: *Person = Memory.alloc<Person>(2);
+                defer Memory.free(people);
+
+                people.name = "vishnu";
+                people.age = 25;
+                people[1].name = "arun";
+                people[1].age = 30;
+
+                let name: str = "vishnu";
+                let msg: RawStr = String.concat("hello ", name);
+                defer msg.free();
+                print(msg);
+            }
+        }
+    "#;
+    if let Err(e) = parse_and_check(obj_and_str_code) {
+        panic!("obj_and_str_code failed: {}", e);
+    }
+}
+
+#[test]
+fn test_manual_memory_safety_diagnostics() {
+    // E0501: pointer indexing outside raw block
+    let outside_raw = r#"
+        fn bad(ptr: *i32) {
+            let x: i32 = ptr[0];
+        }
+    "#;
+    let err = parse_and_check(outside_raw).expect_err("Expected E0501");
+    assert!(err.contains("E0501"));
+
+    // E0502: nullable pointer deref before null check
+    let nullable_ptr = r#"
+        fn bad(ptr: ?*i32) {
+            raw {
+                let x: i32 = *ptr;
+            }
+        }
+    "#;
+    let err = parse_and_check(nullable_ptr).expect_err("Expected E0502");
+    assert!(err.contains("E0502"));
+
+    // Narrowed nullable pointer succeeds
+    let narrowed_ptr = r#"
+        fn ok(ptr: ?*i32) {
+            raw {
+                if (ptr != null) {
+                    let x: i32 = *ptr;
+                }
+            }
+        }
+    "#;
+    assert!(parse_and_check(narrowed_ptr).is_ok());
+
+    // E0505: GC object literal inside raw
+    let gc_in_raw = r#"
+        raw {
+            let obj = { a: 1 };
+        }
+    "#;
+    let err = parse_and_check(gc_in_raw).expect_err("Expected E0505");
+    assert!(err.contains("E0505"));
+
+    // E0506: return address of local variable
+    let escape_local = r#"
+        fn bad(): *i32 {
+            let x: i32 = 10;
+            raw {
+                return &x;
+            }
+        }
+    "#;
+    let err = parse_and_check(escape_local).expect_err("Expected E0506");
+    assert!(err.contains("E0506"));
+
+    // E0507: store raw pointer in GC array
+    let ptr_in_gc_arr = r#"
+        fn bad(ptr: *i32) {
+            let arr = [ptr];
+        }
+    "#;
+    let err = parse_and_check(ptr_in_gc_arr).expect_err("Expected E0507");
+    assert!(err.contains("E0507"));
+
+    // E0403: cyclic struct value containment vs self-pointer allowed
+    let cyclic_value = r#"
+        struct A { b: B }
+        struct B { a: A }
+    "#;
+    let err = parse_and_check(cyclic_value).expect_err("Expected E0403");
+    assert!(err.contains("E0403"));
+
+    let self_ptr_node = r#"
+        struct Node {
+            val: i32,
+            next: ?*Node,
+        }
+    "#;
+    assert!(parse_and_check(self_ptr_node).is_ok());
+
+    // E0308: const reassignment rejected
+    let const_reassign = r#"
+        const x: i32 = 1;
+        x = 2;
+    "#;
+    let err = parse_and_check(const_reassign).expect_err("Expected E0308");
+    assert!(err.contains("E0308"));
+}
+
+#[test]
+fn test_packed_struct_layout_offsets_and_alignment() {
+    use std::collections::{HashMap, HashSet};
+    use crate::frontend::ast::TypeNode;
+    use crate::frontend::layout::{compute_struct_layout, StructLayoutInput};
+
+    let mut structs = HashMap::new();
+    structs.insert(
+        "Mixed".to_string(),
+        StructLayoutInput {
+            composed: vec![],
+            fields: vec![
+                ("tag".to_string(), TypeNode::from_type_str("u8")),     // offset 0, size 1
+                ("count".to_string(), TypeNode::from_type_str("i32")),  // offset 4 (align 4), size 4
+                ("ptr".to_string(), TypeNode::from_type_str("*u8")),    // offset 8 (align 8), size 8
+                ("tail".to_string(), TypeNode::from_type_str("u8")),    // offset 16, size 1 -> total 24 (align 8)
+            ],
+        },
+    );
+    let mut visiting = HashSet::new();
+    let layout = compute_struct_layout("Mixed", &structs, &mut visiting).unwrap();
+    assert!(layout.is_unmanaged);
+    assert_eq!(layout.align_bytes, 8);
+    assert_eq!(layout.size_bytes, 24);
+    assert_eq!(layout.fields[0].offset, 0);
+    assert_eq!(layout.fields[1].offset, 4);
+    assert_eq!(layout.fields[2].offset, 8);
+    assert_eq!(layout.fields[3].offset, 16);
+}

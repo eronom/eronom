@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use crate::frontend::ast::{
     Expr, LiteralValue, PrimitiveType, PropertySignature, SourceLocation, Stmt, TypeNode,
 };
+use crate::frontend::layout::{compute_struct_layout, compute_type_layout};
 use crate::frontend::token::TokenType;
 use super::assignability::is_assignable;
 use super::env::TypeEnv;
@@ -9,6 +11,7 @@ use super::TypeError;
 pub struct TypeChecker {
     pub env: TypeEnv,
     pub errors: Vec<TypeError>,
+    pub raw_depth: usize,
 }
 
 impl Default for TypeChecker {
@@ -22,6 +25,7 @@ impl TypeChecker {
         Self {
             env: TypeEnv::new(),
             errors: Vec::new(),
+            raw_depth: 0,
         }
     }
 
@@ -32,12 +36,19 @@ impl TypeChecker {
                 Stmt::TypeAlias(name, params, ty, _) => {
                     self.env.define_type_alias(name.clone(), params.clone(), ty.clone());
                 }
-                Stmt::Struct(name, _, fields, _, _) => {
+                Stmt::Struct(name, composed, fields, methods, _) => {
                     let parsed_fields = fields
                         .iter()
                         .map(|(n, t_str)| (n.clone(), TypeNode::from_type_str(t_str)))
                         .collect();
-                    self.env.define_struct(name.clone(), parsed_fields);
+                    self.env.define_struct_with_composed(name.clone(), composed.clone(), parsed_fields);
+                    for (m_name, m_params, _) in methods {
+                        let fn_ty = TypeNode::Function {
+                            params: vec![TypeNode::Primitive(PrimitiveType::Any); m_params.len()],
+                            return_type: Box::new(TypeNode::Primitive(PrimitiveType::Any)),
+                        };
+                        self.env.define_struct_method(name, m_name.clone(), fn_ty);
+                    }
                 }
                 Stmt::Interface(name, fields, _, _) => {
                     let parsed_fields = fields
@@ -75,6 +86,15 @@ impl TypeChecker {
             }
         }
 
+        // Validate struct value-containment cycles and ABI layouts
+        let layout_inputs = self.env.to_layout_inputs();
+        for struct_name in self.env.struct_names() {
+            let mut visiting = HashSet::new();
+            if let Err(msg) = compute_struct_layout(&struct_name, &layout_inputs, &mut visiting) {
+                self.errors.push(TypeError::new("E0403", msg, SourceLocation::default()));
+            }
+        }
+
         // Pass 2: Check all statements sequentially
         for stmt in stmts {
             self.check_stmt(stmt);
@@ -83,7 +103,7 @@ impl TypeChecker {
 
     pub fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::VarDecl(name, type_ann, _is_const, init, loc) => {
+            Stmt::VarDecl(name, type_ann, is_const, init, loc) => {
                 let init_ty = self.infer_expr(init);
 
                 if let Some(expected_ty) = type_ann {
@@ -102,9 +122,9 @@ impl TypeChecker {
                             ))
                         );
                     }
-                    self.env.define_var(name.clone(), expected_ty.clone());
+                    self.env.define_var_with_const(name.clone(), expected_ty.clone(), *is_const);
                 } else {
-                    self.env.define_var(name.clone(), init_ty);
+                    self.env.define_var_with_const(name.clone(), init_ty, *is_const);
                 }
             }
             Stmt::Expr(expr) => {
@@ -177,6 +197,17 @@ impl TypeChecker {
                 self.env.pop_scope();
             }
             Stmt::Return(expr_opt, loc) => {
+                if let Some(Expr::AddrOf(inner, addr_loc)) = expr_opt {
+                    if let Some(var_name) = Self::root_var_name(inner) {
+                        if self.env.is_local_var(var_name) {
+                            self.errors.push(TypeError::new(
+                                "E0506",
+                                format!("Cannot return address of local stack variable '{}'", var_name),
+                                addr_loc.clone(),
+                            ));
+                        }
+                    }
+                }
                 let ret_ty = if let Some(e) = expr_opt {
                     self.infer_expr(e)
                 } else {
@@ -219,8 +250,26 @@ impl TypeChecker {
             Stmt::Export(inner) => {
                 self.check_stmt(inner);
             }
-            Stmt::Concurrent(body) | Stmt::Sync(body) | Stmt::RawBlock(body, _) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
+            Stmt::Concurrent(body) | Stmt::Sync(body) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
                 self.check_stmt(body);
+            }
+            Stmt::RawBlock(body, _) => {
+                self.raw_depth += 1;
+                self.check_stmt(body);
+                self.raw_depth -= 1;
+            }
+            Stmt::Struct(name, _, _, methods, _) => {
+                for (_, params, body) in methods {
+                    self.env.push_scope();
+                    let prev_ret = self.env.current_return_type.take();
+                    self.env.define_var("this".to_string(), TypeNode::Named(name.clone(), Vec::new()));
+                    for p in params {
+                        self.env.define_var(p.clone(), TypeNode::Primitive(PrimitiveType::Any));
+                    }
+                    self.check_stmt(body);
+                    self.env.current_return_type = prev_ret;
+                    self.env.pop_scope();
+                }
             }
             _ => {}
         }
@@ -259,6 +308,13 @@ impl TypeChecker {
             }
             Expr::Assign(name, val, loc) => {
                 let val_ty = self.infer_expr(val);
+                if self.env.is_const_var(name) {
+                    self.errors.push(TypeError::new(
+                        "E0308",
+                        format!("Cannot assign to constant variable '{}'", name),
+                        loc.clone(),
+                    ));
+                }
                 if let Some(var_ty) = self.env.get_var(name).cloned() {
                     if !is_assignable(&var_ty, &val_ty, &self.env) {
                         self.errors.push(
@@ -292,24 +348,68 @@ impl TypeChecker {
             Expr::Binary(left, op, right) => {
                 let left_ty = self.infer_expr(left);
                 let right_ty = self.infer_expr(right);
+                let left_res = self.env.resolve_type(&left_ty);
+                let right_res = self.env.resolve_type(&right_ty);
 
                 match op {
                     TokenType::Plus => {
-                        if matches!(left_ty, TypeNode::Primitive(PrimitiveType::String))
-                            || matches!(right_ty, TypeNode::Primitive(PrimitiveType::String))
+                        if matches!(left_res, TypeNode::Primitive(p) if p.is_string_like())
+                            || matches!(right_res, TypeNode::Primitive(p) if p.is_string_like())
                         {
+                            if self.raw_depth > 0 {
+                                self.errors.push(TypeError::new(
+                                    "E0505",
+                                    "Cannot use '+' for dynamic string concatenation inside 'raw' block; use String.concat(...) returning RawStr",
+                                    SourceLocation::default(),
+                                ));
+                            }
                             TypeNode::Primitive(PrimitiveType::String)
-                        } else if matches!(left_ty, TypeNode::Primitive(PrimitiveType::Float))
-                            || matches!(right_ty, TypeNode::Primitive(PrimitiveType::Float))
+                        } else if let TypeNode::Pointer(_) = left_res {
+                            self.require_raw("Pointer arithmetic", SourceLocation::default());
+                            left_res
+                        } else if let TypeNode::Pointer(_) = right_res {
+                            self.require_raw("Pointer arithmetic", SourceLocation::default());
+                            right_res
+                        } else if matches!(left_res, TypeNode::Primitive(p) if p.is_float())
+                            || matches!(right_res, TypeNode::Primitive(p) if p.is_float())
                         {
-                            TypeNode::Primitive(PrimitiveType::Float)
+                            if matches!(left_res, TypeNode::Primitive(PrimitiveType::F32))
+                                && matches!(right_res, TypeNode::Primitive(PrimitiveType::F32))
+                            {
+                                TypeNode::Primitive(PrimitiveType::F32)
+                            } else {
+                                TypeNode::Primitive(PrimitiveType::Float)
+                            }
+                        } else if matches!(left_res, TypeNode::Primitive(p) if p.is_integer())
+                            && left_res == right_res
+                        {
+                            left_res
                         } else {
                             TypeNode::Primitive(PrimitiveType::Int)
                         }
                     }
-                    TokenType::Minus | TokenType::Star | TokenType::Slash | TokenType::Percent => {
-                        if matches!(left_ty, TypeNode::Primitive(PrimitiveType::Float))
-                            || matches!(right_ty, TypeNode::Primitive(PrimitiveType::Float))
+                    TokenType::Minus => {
+                        if let (TypeNode::Pointer(_), TypeNode::Pointer(_)) = (&left_res, &right_res) {
+                            self.require_raw("Pointer subtraction", SourceLocation::default());
+                            TypeNode::Primitive(PrimitiveType::Isize)
+                        } else if let TypeNode::Pointer(_) = left_res {
+                            self.require_raw("Pointer arithmetic", SourceLocation::default());
+                            left_res
+                        } else if matches!(left_res, TypeNode::Primitive(p) if p.is_float())
+                            || matches!(right_res, TypeNode::Primitive(p) if p.is_float())
+                        {
+                            TypeNode::Primitive(PrimitiveType::Float)
+                        } else if matches!(left_res, TypeNode::Primitive(p) if p.is_integer())
+                            && left_res == right_res
+                        {
+                            left_res
+                        } else {
+                            TypeNode::Primitive(PrimitiveType::Int)
+                        }
+                    }
+                    TokenType::Star | TokenType::Slash | TokenType::Percent => {
+                        if matches!(left_res, TypeNode::Primitive(p) if p.is_float())
+                            || matches!(right_res, TypeNode::Primitive(p) if p.is_float())
                         {
                             TypeNode::Primitive(PrimitiveType::Float)
                         } else {
@@ -358,24 +458,63 @@ impl TypeChecker {
                 }
             }
             Expr::Array(items) => {
+                if self.raw_depth > 0 {
+                    self.errors.push(TypeError::new(
+                        "E0505",
+                        "Cannot allocate GC array inside 'raw' block; use a fixed array or manual buffer",
+                        SourceLocation::default(),
+                    ));
+                }
                 if items.is_empty() {
                     TypeNode::Array(Box::new(TypeNode::Primitive(PrimitiveType::Any)))
                 } else {
                     let first_ty = self.infer_expr(&items[0]);
+                    if self.contains_raw_pointer(&first_ty) {
+                        self.errors.push(TypeError::new(
+                            "E0507",
+                            "Cannot store raw pointer inside GC-managed array",
+                            SourceLocation::default(),
+                        ));
+                    }
+                    let mut mixed = false;
                     for item in items.iter().skip(1) {
                         let item_ty = self.infer_expr(item);
+                        if self.contains_raw_pointer(&item_ty) {
+                            self.errors.push(TypeError::new(
+                                "E0507",
+                                "Cannot store raw pointer inside GC-managed array",
+                                SourceLocation::default(),
+                            ));
+                        }
                         if !is_assignable(&first_ty, &item_ty, &self.env) {
-                            // Heterogeneous array becomes union
-                            return TypeNode::Array(Box::new(TypeNode::Primitive(PrimitiveType::Any)));
+                            mixed = true;
                         }
                     }
-                    TypeNode::Array(Box::new(first_ty))
+                    if mixed {
+                        TypeNode::Array(Box::new(TypeNode::Primitive(PrimitiveType::Any)))
+                    } else {
+                        TypeNode::Array(Box::new(first_ty))
+                    }
                 }
             }
             Expr::Object(pairs) => {
+                if self.raw_depth > 0 {
+                    self.errors.push(TypeError::new(
+                        "E0505",
+                        "Cannot allocate GC object inside 'raw' block; use a 'struct' instead",
+                        SourceLocation::default(),
+                    ));
+                }
                 let mut props = Vec::new();
                 for (k, v) in pairs {
                     let v_ty = self.infer_expr(v);
+                    if self.contains_raw_pointer(&v_ty) {
+                        self.errors.push(TypeError::new(
+                            "E0507",
+                            format!("Cannot store raw pointer in GC-managed object property '{}'", k),
+                            SourceLocation::default(),
+                        ));
+                    }
                     props.push(PropertySignature {
                         name: k.clone(),
                         ty: v_ty,
@@ -410,7 +549,19 @@ impl TypeChecker {
                     ),
                 }
             }
-            Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
+            Expr::Call(callee, args) => {
+                if let Expr::Get(target, method) = callee.as_ref() {
+                    if let Expr::Variable(var_name, loc) = target.as_ref() {
+                        if var_name == "Memory"
+                            && matches!(
+                                method.as_str(),
+                                "alloc" | "zeroed" | "realloc" | "free" | "copy" | "move" | "set"
+                            )
+                        {
+                            self.require_raw("Memory allocator operation", loc.clone());
+                        }
+                    }
+                }
                 let callee_ty = self.infer_expr(callee);
                 let arg_types: Vec<TypeNode> = args.iter().map(|a| self.infer_expr(a)).collect();
 
@@ -443,9 +594,50 @@ impl TypeChecker {
                     _ => TypeNode::Primitive(PrimitiveType::Any),
                 }
             }
+            Expr::GenericCall(callee, type_args, args) => {
+                let mut is_memory_call = false;
+                if let Expr::Get(target, method) = callee.as_ref() {
+                    if let Expr::Variable(var_name, loc) = target.as_ref() {
+                        if var_name == "Memory" {
+                            is_memory_call = true;
+                            self.require_raw("Memory allocator operation", loc.clone());
+                        }
+                    }
+                    let callee_ty = self.infer_expr(callee);
+                    let _arg_types: Vec<TypeNode> = args.iter().map(|a| self.infer_expr(a)).collect();
+                    if let Some(elem_ty) = type_args.first() {
+                        if matches!(method.as_str(), "alloc" | "zeroed" | "realloc") {
+                            return TypeNode::Pointer(Box::new(elem_ty.clone()));
+                        }
+                    }
+                    let _ = is_memory_call;
+                    match self.env.resolve_type(&callee_ty) {
+                        TypeNode::Function { return_type, .. } => *return_type,
+                        _ => TypeNode::Primitive(PrimitiveType::Any),
+                    }
+                } else {
+                    let callee_ty = self.infer_expr(callee);
+                    for a in args {
+                        self.infer_expr(a);
+                    }
+                    match self.env.resolve_type(&callee_ty) {
+                        TypeNode::Function { return_type, .. } => *return_type,
+                        _ => TypeNode::Primitive(PrimitiveType::Any),
+                    }
+                }
+            }
             Expr::Get(obj, prop) => {
                 let obj_ty = self.infer_expr(obj);
-                match self.env.resolve_type(&obj_ty) {
+                let resolved = self.env.resolve_type(&obj_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot access field '{}' on nullable pointer '{}' without checking for null", prop, obj_ty),
+                        SourceLocation::default(),
+                    ));
+                    return TypeNode::Primitive(PrimitiveType::Any);
+                }
+                match resolved {
                     TypeNode::Object(props) => {
                         for p in props {
                             if &p.name == prop {
@@ -455,54 +647,189 @@ impl TypeChecker {
                         TypeNode::Primitive(PrimitiveType::Any)
                     }
                     TypeNode::Named(ref struct_name, _) => {
-                        if let Some(fields) = self.env.get_struct(struct_name) {
+                        if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
                             for (f_name, f_ty) in fields {
-                                if f_name == prop {
-                                    return f_ty.clone();
+                                if &f_name == prop {
+                                    return f_ty;
                                 }
                             }
                         }
+                        if let Some(m_ty) = self.env.get_struct_method(struct_name, prop) {
+                            return m_ty.clone();
+                        }
                         TypeNode::Primitive(PrimitiveType::Any)
                     }
+                    TypeNode::Pointer(inner) => {
+                        self.require_raw("Pointer field access", SourceLocation::default());
+                        match self.env.resolve_type(&inner) {
+                            TypeNode::Named(ref struct_name, _) => {
+                                if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
+                                    for (f_name, f_ty) in fields {
+                                        if &f_name == prop {
+                                            return f_ty;
+                                        }
+                                    }
+                                }
+                                if let Some(m_ty) = self.env.get_struct_method(struct_name, prop) {
+                                    return m_ty.clone();
+                                }
+                                TypeNode::Primitive(PrimitiveType::Any)
+                            }
+                            TypeNode::Primitive(PrimitiveType::Str) => match prop.as_str() {
+                                "len" => TypeNode::Primitive(PrimitiveType::Usize),
+                                "ptr" => TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::U8))),
+                                _ => TypeNode::Primitive(PrimitiveType::Any),
+                            },
+                            _ => TypeNode::Primitive(PrimitiveType::Any),
+                        }
+                    }
+                    TypeNode::Primitive(PrimitiveType::Str) => match prop.as_str() {
+                        "len" => TypeNode::Primitive(PrimitiveType::Usize),
+                        "ptr" => TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::U8))),
+                        _ => TypeNode::Primitive(PrimitiveType::Any),
+                    },
+                    TypeNode::Slice(elem) => match prop.as_str() {
+                        "len" => TypeNode::Primitive(PrimitiveType::Usize),
+                        "ptr" => TypeNode::Pointer(elem),
+                        _ => TypeNode::Primitive(PrimitiveType::Any),
+                    },
                     _ => TypeNode::Primitive(PrimitiveType::Any),
                 }
             }
             Expr::Set(obj, prop, val) => {
                 let obj_ty = self.infer_expr(obj);
                 let val_ty = self.infer_expr(val);
+                let resolved = self.env.resolve_type(&obj_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot mutate field '{}' on nullable pointer '{}' without checking for null", prop, obj_ty),
+                        SourceLocation::default(),
+                    ));
+                    return val_ty;
+                }
 
-                if let TypeNode::Object(props) = self.env.resolve_type(&obj_ty) {
-                    for p in props {
-                        if &p.name == prop && !is_assignable(&p.ty, &val_ty, &self.env) {
-                            self.errors.push(
-                                TypeError::new(
-                                    "E0306",
-                                    format!(
-                                        "Cannot assign type '{}' to property '{}' of type '{}'",
-                                        val_ty, prop, p.ty
-                                    ),
-                                    SourceLocation::default(),
-                                ).with_explanation(format!(
-                                    "Object property '{}' is typed as '{}'",
-                                    prop, p.ty
-                                ))
-                            );
+                match resolved {
+                    TypeNode::Object(props) => {
+                        for p in props {
+                            if &p.name == prop && !is_assignable(&p.ty, &val_ty, &self.env) {
+                                self.errors.push(
+                                    TypeError::new(
+                                        "E0306",
+                                        format!(
+                                            "Cannot assign type '{}' to property '{}' of type '{}'",
+                                            val_ty, prop, p.ty
+                                        ),
+                                        SourceLocation::default(),
+                                    ).with_explanation(format!(
+                                        "Object property '{}' is typed as '{}'",
+                                        prop, p.ty
+                                    ))
+                                );
+                            }
                         }
+                    }
+                    TypeNode::Named(ref struct_name, _) => {
+                        if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
+                            for (f_name, f_ty) in fields {
+                                if &f_name == prop && !is_assignable(&f_ty, &val_ty, &self.env) {
+                                    self.errors.push(TypeError::new(
+                                        "E0306",
+                                        format!(
+                                            "Cannot assign type '{}' to field '{}.{}' of type '{}'",
+                                            val_ty, struct_name, prop, f_ty
+                                        ),
+                                        SourceLocation::default(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    TypeNode::Pointer(inner) => {
+                        self.require_raw("Pointer field assignment", SourceLocation::default());
+                        if let TypeNode::Named(ref struct_name, _) = self.env.resolve_type(&inner) {
+                            if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
+                                for (f_name, f_ty) in fields {
+                                    if &f_name == prop && !is_assignable(&f_ty, &val_ty, &self.env) {
+                                        self.errors.push(TypeError::new(
+                                            "E0306",
+                                            format!(
+                                                "Cannot assign type '{}' to field '{}.{}' of type '{}'",
+                                                val_ty, struct_name, prop, f_ty
+                                            ),
+                                            SourceLocation::default(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                val_ty
+            }
+            Expr::GetIndex(obj, idx) => {
+                let obj_ty = self.infer_expr(obj);
+                let _idx_ty = self.infer_expr(idx);
+                let resolved = self.env.resolve_type(&obj_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot index nullable pointer '{}' without checking for null", obj_ty),
+                        SourceLocation::default(),
+                    ));
+                    return TypeNode::Primitive(PrimitiveType::Any);
+                }
+                match resolved {
+                    TypeNode::Array(elem) | TypeNode::Slice(elem) | TypeNode::FixedArray(elem, _) => *elem,
+                    TypeNode::Pointer(elem) => {
+                        self.require_raw("Pointer indexing", SourceLocation::default());
+                        *elem
+                    }
+                    TypeNode::Primitive(PrimitiveType::Str) => TypeNode::Primitive(PrimitiveType::U8),
+                    _ => TypeNode::Primitive(PrimitiveType::Any),
+                }
+            }
+            Expr::SetIndex(obj, idx, val) => {
+                let obj_ty = self.infer_expr(obj);
+                let _idx_ty = self.infer_expr(idx);
+                let val_ty = self.infer_expr(val);
+                let resolved = self.env.resolve_type(&obj_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot write index on nullable pointer '{}' without checking for null", obj_ty),
+                        SourceLocation::default(),
+                    ));
+                    return val_ty;
+                }
+                let expected_elem = match resolved {
+                    TypeNode::Pointer(elem) => {
+                        self.require_raw("Pointer index assignment", SourceLocation::default());
+                        Some(*elem)
+                    }
+                    TypeNode::Array(elem) | TypeNode::Slice(elem) | TypeNode::FixedArray(elem, _) => {
+                        Some(*elem)
+                    }
+                    _ => None,
+                };
+                if let Some(elem_ty) = expected_elem {
+                    if !is_assignable(&elem_ty, &val_ty, &self.env) {
+                        self.errors.push(TypeError::new(
+                            "E0306",
+                            format!(
+                                "Cannot store value of type '{}' into element of type '{}'",
+                                val_ty, elem_ty
+                            ),
+                            SourceLocation::default(),
+                        ));
                     }
                 }
                 val_ty
             }
-            Expr::GetIndex(obj, _) => {
-                let obj_ty = self.infer_expr(obj);
-                match self.env.resolve_type(&obj_ty) {
-                    TypeNode::Array(elem) => *elem,
-                    _ => TypeNode::Primitive(PrimitiveType::Any),
-                }
-            }
-            Expr::SetIndex(_, _, val) => self.infer_expr(val),
             Expr::TypeCast(_, target_type, _) => target_type.clone(),
             Expr::StructInst(name, pairs, loc) => {
-                if let Some(fields) = self.env.get_struct(name).cloned() {
+                if let Some(fields) = self.env.get_flattened_struct_fields(name) {
                     let field_map: std::collections::HashMap<&str, &TypeNode> =
                         fields.iter().map(|(n, t)| (n.as_str(), t)).collect();
 
@@ -550,28 +877,118 @@ impl TypeChecker {
                     self.infer_expr(e);
                 }
                 match self.env.resolve_type(&t_ty) {
-                    TypeNode::Pointer(elem) | TypeNode::Slice(elem) | TypeNode::Array(elem) | TypeNode::FixedArray(elem, _) => {
+                    TypeNode::Pointer(elem) => {
+                        self.require_raw("Pointer slicing", SourceLocation::default());
+                        TypeNode::Slice(elem)
+                    }
+                    TypeNode::Slice(elem) | TypeNode::Array(elem) | TypeNode::FixedArray(elem, _) => {
                         TypeNode::Slice(elem)
                     }
                     _ => t_ty,
                 }
             }
-            Expr::Deref(inner, _) => {
+            Expr::Deref(inner, loc) => {
+                self.require_raw("Pointer dereference", loc.clone());
                 let inner_ty = self.infer_expr(inner);
-                match self.env.resolve_type(&inner_ty) {
+                let resolved = self.env.resolve_type(&inner_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot dereference nullable pointer '{}' without checking for null", inner_ty),
+                        loc.clone(),
+                    ));
+                    return TypeNode::Primitive(PrimitiveType::Any);
+                }
+                match resolved {
                     TypeNode::Pointer(elem) => *elem,
-                    _ => TypeNode::Primitive(PrimitiveType::Any),
+                    TypeNode::Primitive(PrimitiveType::Any) => TypeNode::Primitive(PrimitiveType::Any),
+                    other => {
+                        self.errors.push(TypeError::new(
+                            "E0503",
+                            format!("Cannot dereference non-pointer type '{}'", other),
+                            loc.clone(),
+                        ));
+                        TypeNode::Primitive(PrimitiveType::Any)
+                    }
                 }
             }
-            Expr::SetDeref(ptr_expr, val, _) => {
-                self.infer_expr(ptr_expr);
-                self.infer_expr(val)
+            Expr::SetDeref(ptr_expr, val, loc) => {
+                self.require_raw("Pointer dereference assignment", loc.clone());
+                let ptr_ty = self.infer_expr(ptr_expr);
+                let val_ty = self.infer_expr(val);
+                let resolved = self.env.resolve_type(&ptr_ty);
+                if Self::is_nullable_pointer(&resolved) {
+                    self.errors.push(TypeError::new(
+                        "E0502",
+                        format!("Cannot write through nullable pointer '{}' without checking for null", ptr_ty),
+                        loc.clone(),
+                    ));
+                    return val_ty;
+                }
+                match resolved {
+                    TypeNode::Pointer(elem) => {
+                        if !is_assignable(&elem, &val_ty, &self.env) {
+                            self.errors.push(TypeError::new(
+                                "E0306",
+                                format!(
+                                    "Cannot assign value of type '{}' through pointer of type '*{}'",
+                                    val_ty, elem
+                                ),
+                                loc.clone(),
+                            ));
+                        }
+                    }
+                    TypeNode::Primitive(PrimitiveType::Any) => {}
+                    other => {
+                        self.errors.push(TypeError::new(
+                            "E0503",
+                            format!("Cannot dereference non-pointer type '{}'", other),
+                            loc.clone(),
+                        ));
+                    }
+                }
+                val_ty
             }
-            Expr::AddrOf(inner, _) => {
+            Expr::AddrOf(inner, loc) => {
+                self.require_raw("Address-of operator '&'", loc.clone());
+                if !matches!(
+                    inner.as_ref(),
+                    Expr::Variable(_, _) | Expr::Get(_, _) | Expr::GetIndex(_, _) | Expr::Deref(_, _)
+                ) {
+                    self.errors.push(TypeError::new(
+                        "E0504",
+                        "Cannot take address '&' of a temporary rvalue expression",
+                        loc.clone(),
+                    ));
+                }
                 let inner_ty = self.infer_expr(inner);
                 TypeNode::Pointer(Box::new(inner_ty))
             }
-            Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {
+            Expr::SizeOf(ty, loc) | Expr::AlignOf(ty, loc) => {
+                let layout_inputs = self.env.to_layout_inputs();
+                let mut visiting = HashSet::new();
+                if let Err(msg) = compute_type_layout(&self.env.resolve_type(ty), &layout_inputs, &mut visiting) {
+                    self.errors.push(TypeError::new("E0403", msg, loc.clone()));
+                }
+                TypeNode::Primitive(PrimitiveType::Usize)
+            }
+            Expr::OffsetOf(struct_name, field_name, loc) => {
+                let layout_inputs = self.env.to_layout_inputs();
+                let mut visiting = HashSet::new();
+                match compute_struct_layout(struct_name, &layout_inputs, &mut visiting) {
+                    Ok(layout) => {
+                        if !layout.fields.iter().any(|f| &f.name == field_name) {
+                            self.errors.push(TypeError::new(
+                                "E0402",
+                                format!("Unknown field '{}' for struct '{}'", field_name, struct_name),
+                                loc.clone(),
+                            ));
+                        }
+                    }
+                    Err(msg) => {
+                        self.errors.push(TypeError::new("E0403", msg, loc.clone()));
+                    }
+                }
                 TypeNode::Primitive(PrimitiveType::Usize)
             }
         }
@@ -629,6 +1046,44 @@ impl TypeChecker {
                     self.env.set_var(name, TypeNode::Union(non_null_members));
                 }
             }
+        }
+    }
+
+    fn require_raw(&mut self, op_desc: &str, loc: SourceLocation) {
+        if self.raw_depth == 0 {
+            self.errors.push(TypeError::new(
+                "E0501",
+                format!("{} requires a 'raw' block", op_desc),
+                loc,
+            ));
+        }
+    }
+
+    fn is_nullable_pointer(resolved: &TypeNode) -> bool {
+        match resolved {
+            TypeNode::Nullable(inner) => matches!(inner.as_ref(), TypeNode::Pointer(_)),
+            TypeNode::Union(members) => {
+                members.iter().any(|m| matches!(m, TypeNode::Pointer(_)))
+                    && members
+                        .iter()
+                        .any(|m| matches!(m, TypeNode::Primitive(PrimitiveType::Null)))
+            }
+            _ => false,
+        }
+    }
+
+    fn contains_raw_pointer(&self, ty: &TypeNode) -> bool {
+        let resolved = self.env.resolve_type(ty);
+        matches!(resolved, TypeNode::Pointer(_))
+            || Self::is_nullable_pointer(&resolved)
+            || matches!(&resolved, TypeNode::Named(n, _) if n == "RawStr" || n == "RawVec")
+    }
+
+    fn root_var_name(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Variable(name, _) => Some(name.as_str()),
+            Expr::Get(inner, _) | Expr::GetIndex(inner, _) => Self::root_var_name(inner),
+            _ => None,
         }
     }
 }
