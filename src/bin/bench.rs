@@ -749,6 +749,41 @@ function main() {
 }
 "#,
         },
+        BenchmarkDef {
+            id: "manual_alloc",
+            aliases: &["manual", "raw", "arena"],
+            name: "Manual Memory & Arena Allocation (Zero-GC)",
+            description: "50,000 loop iterations with stack structs, Arena bump allocator, and RawVec<i32>",
+            default_iterations: 30,
+            er_source: r#"
+struct VecItem {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+raw {
+    let mut arena: Arena = Arena.new(65536);
+    defer arena.destroy();
+    let mut sum: i64 = 0;
+    let mut tick: i64 = 0;
+    for i in 1..50000 {
+        let item: *VecItem = arena.alloc<VecItem>(1);
+        item.a = i;
+        item.b = i + 1;
+        item.c = i + 2;
+        sum = sum + item.c;
+        tick = tick + 1;
+        if (tick == 512) {
+            arena.reset();
+            tick = 0;
+        }
+    }
+}
+"#,
+            js_source: "",
+            tov_source: "",
+        },
     ]
 }
 
@@ -946,16 +981,18 @@ console.log((performance.now() - start) / 1000);
 
     let mut bun_pure_avg = std::time::Duration::from_secs(0);
     let mut bun_pure_rss = None;
-    if let Ok((output, rss)) = run_bun_file(&[], &bun_pure_source) {
-        if let Ok(secs) = output.trim().parse::<f64>() {
-            bun_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
-            bun_pure_rss = rss;
+    if !bench.js_source.is_empty() {
+        if let Ok((output, rss)) = run_bun_file(&[], &bun_pure_source) {
+            if let Ok(secs) = output.trim().parse::<f64>() {
+                bun_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
+                bun_pure_rss = rss;
+            }
         }
     }
 
     let mut bun_cli_avg = std::time::Duration::from_secs(0);
     let mut bun_cli_rss = None;
-    if std::process::Command::new("bun").arg("-v").output().is_ok() {
+    if !bench.js_source.is_empty() && std::process::Command::new("bun").arg("-v").output().is_ok() {
         let temp_filename = format!("temp_bench_bun_cli_{}.js", bench.id);
         if std::fs::write(&temp_filename, bench.js_source).is_ok() {
             let start = Instant::now();
@@ -1014,16 +1051,18 @@ console.log((perf.now() - start) / 1000);
 
     let mut node_pure_avg = std::time::Duration::from_secs(0);
     let mut node_pure_rss = None;
-    if let Ok((output, rss)) = run_node_file(&[], &node_pure_source) {
-        if let Ok(secs) = output.trim().parse::<f64>() {
-            node_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
-            node_pure_rss = rss;
+    if !bench.js_source.is_empty() {
+        if let Ok((output, rss)) = run_node_file(&[], &node_pure_source) {
+            if let Ok(secs) = output.trim().parse::<f64>() {
+                node_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
+                node_pure_rss = rss;
+            }
         }
     }
 
     let mut node_cli_avg = std::time::Duration::from_secs(0);
     let mut node_cli_rss = None;
-    if std::process::Command::new("node").arg("-v").output().is_ok() {
+    if !bench.js_source.is_empty() && std::process::Command::new("node").arg("-v").output().is_ok() {
         let temp_filename = format!("temp_bench_node_cli_{}.js", bench.id);
         if std::fs::write(&temp_filename, bench.js_source).is_ok() {
             let start = Instant::now();
@@ -1082,16 +1121,18 @@ console.log((performance.now() - start) / 1000);
 
     let mut deno_pure_avg = std::time::Duration::from_secs(0);
     let mut deno_pure_rss = None;
-    if let Ok((output, rss)) = run_deno_file(&[], &deno_pure_source) {
-        if let Ok(secs) = output.trim().parse::<f64>() {
-            deno_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
-            deno_pure_rss = rss;
+    if !bench.js_source.is_empty() {
+        if let Ok((output, rss)) = run_deno_file(&[], &deno_pure_source) {
+            if let Ok(secs) = output.trim().parse::<f64>() {
+                deno_pure_avg = std::time::Duration::from_secs_f64(secs / iterations as f64);
+                deno_pure_rss = rss;
+            }
         }
     }
 
     let mut deno_cli_avg = std::time::Duration::from_secs(0);
     let mut deno_cli_rss = None;
-    if std::process::Command::new("deno").arg("--version").output().is_ok() {
+    if !bench.js_source.is_empty() && std::process::Command::new("deno").arg("--version").output().is_ok() {
         let temp_filename = format!("temp_bench_deno_cli_{}.js", bench.id);
         if std::fs::write(&temp_filename, bench.js_source).is_ok() {
             let start = Instant::now();
@@ -1177,7 +1218,8 @@ console.log((performance.now() - start) / 1000);
         None
     };
 
-    if let Some(ref cmd_name) = tov_cmd {
+    if !bench.tov_source.is_empty() {
+        if let Some(ref cmd_name) = tov_cmd {
         let temp_tov_dir = std::env::temp_dir();
         let temp_tov_src = temp_tov_dir.join(format!("bench_tov_{}_{}.tov", bench.id, std::process::id()));
         let temp_tov_bin = temp_tov_dir.join(format!("bench_tov_{}_{}", bench.id, std::process::id()));
@@ -1210,6 +1252,7 @@ console.log((performance.now() - start) / 1000);
                 let _ = std::fs::remove_file(&temp_tov_bin);
             }
             let _ = std::fs::remove_file(&temp_tov_src);
+        }
         }
     }
 

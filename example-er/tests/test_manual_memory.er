@@ -1,0 +1,82 @@
+import { pageSize, alignForward } from "../../std/mem.er"
+
+print("--- Testing Manual Memory & Allocators ---")
+
+struct Stats {
+    packets_processed: int,
+}
+
+struct Person {
+    name: str,
+    age: i32,
+}
+
+struct RawTransform {
+    x: i32,
+    y: i32,
+}
+
+struct RawPlayer embed RawTransform {
+    hp: i32,
+}
+
+fn processNetworkPacket(buffer_size: int): Stats {
+    let mut stats: Stats = Stats { packets_processed: 0 };
+
+    raw {
+        let ptr: *i32 = Memory.alloc(buffer_size);
+        defer Memory.free(ptr);
+
+        ptr[0] = 0x12345678;
+        ptr[1] = 100;
+
+        let magic: i32 = ptr[0];
+        if (magic == 0x12345678) {
+            stats.packets_processed += 1;
+        }
+    }
+
+    return stats;
+}
+
+let pkt = processNetworkPacket(256);
+if (pkt.packets_processed != 1) {
+    throw "processNetworkPacket failed";
+}
+
+raw {
+    let people: *Person = Memory.alloc<Person>(2);
+    defer Memory.free(people);
+
+    people.name = "vishnu";
+    people.age = 25;
+    people[1].name = "arjun";
+    people[1].age = 30;
+
+    let msg: RawStr = String.concat("hello ", people.name);
+    defer msg.free();
+    print(msg);
+
+    let mut arena: Arena = Arena.new(512);
+    defer arena.destroy();
+    let p_arr: *RawPlayer = arena.alloc<RawPlayer>(2);
+    p_arr[0].x = 12;
+    p_arr[0].hp = 99;
+    if (p_arr[0].x + p_arr[0].hp != 111) {
+        throw "Embedded raw struct failed";
+    }
+
+    let mut vec: RawVec<i32> = RawVec.init<i32>();
+    defer vec.free();
+    vec.push(10);
+    vec.push(20);
+    if (vec.len != 2 || vec[1] != 20) {
+        throw "RawVec test failed";
+    }
+}
+
+if (pageSize() != 4096 || alignForward(19, 8) != 24) {
+    throw "std/mem helpers failed";
+}
+
+print("--- Manual memory tests completed successfully ---")
