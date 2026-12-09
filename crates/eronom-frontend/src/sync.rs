@@ -178,13 +178,16 @@ impl<'a> SyncChecker<'a> {
                 }
                 self.check_stmt(body);
             }
+            Stmt::RawBlock(body, _) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
+                self.check_stmt(body);
+            }
             _ => {}
         }
     }
 
     pub fn check_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
                 // Check if call suspends inside a @sync context
                 if self.in_sync_context {
                     let call_rung = infer_expr_effect(expr, self.fe);
@@ -258,8 +261,21 @@ impl<'a> SyncChecker<'a> {
                 self.check_expr(left);
                 self.check_expr(right);
             }
-            Expr::Unary(_, inner) | Expr::Prefix(_, inner) | Expr::Postfix(_, inner) | Expr::TypeCast(inner, _, _) | Expr::New(inner) => {
+            Expr::Unary(_, inner) | Expr::Prefix(_, inner) | Expr::Postfix(_, inner) | Expr::TypeCast(inner, _, _) | Expr::New(inner) | Expr::Deref(inner, _) | Expr::AddrOf(inner, _) => {
                 self.check_expr(inner);
+            }
+            Expr::SetDeref(ptr_expr, val, _) => {
+                self.check_expr(ptr_expr);
+                self.check_expr(val);
+            }
+            Expr::Slice(target, start, end) => {
+                self.check_expr(target);
+                if let Some(s) = start {
+                    self.check_expr(s);
+                }
+                if let Some(e) = end {
+                    self.check_expr(e);
+                }
             }
             Expr::Ternary(cond, then_b, else_b) => {
                 self.check_expr(cond);

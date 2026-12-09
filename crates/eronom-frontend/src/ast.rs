@@ -38,12 +38,25 @@ impl SourceLocation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimitiveType {
     Int,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Isize,
+    Usize,
     Float,
+    F32,
+    F64,
     Number,
     String,
+    Str,
     Bool,
     Void,
     Any,
@@ -52,13 +65,56 @@ pub enum PrimitiveType {
     Null,
 }
 
+impl PrimitiveType {
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            PrimitiveType::Int
+                | PrimitiveType::I8
+                | PrimitiveType::U8
+                | PrimitiveType::I16
+                | PrimitiveType::U16
+                | PrimitiveType::I32
+                | PrimitiveType::U32
+                | PrimitiveType::I64
+                | PrimitiveType::U64
+                | PrimitiveType::Isize
+                | PrimitiveType::Usize
+        )
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(
+            self,
+            PrimitiveType::Float | PrimitiveType::F32 | PrimitiveType::F64
+        )
+    }
+
+    pub fn is_string_like(&self) -> bool {
+        matches!(self, PrimitiveType::String | PrimitiveType::Str)
+    }
+}
+
 impl fmt::Display for PrimitiveType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PrimitiveType::Int => write!(f, "int"),
+            PrimitiveType::I8 => write!(f, "i8"),
+            PrimitiveType::U8 => write!(f, "u8"),
+            PrimitiveType::I16 => write!(f, "i16"),
+            PrimitiveType::U16 => write!(f, "u16"),
+            PrimitiveType::I32 => write!(f, "i32"),
+            PrimitiveType::U32 => write!(f, "u32"),
+            PrimitiveType::I64 => write!(f, "i64"),
+            PrimitiveType::U64 => write!(f, "u64"),
+            PrimitiveType::Isize => write!(f, "isize"),
+            PrimitiveType::Usize => write!(f, "usize"),
             PrimitiveType::Float => write!(f, "float"),
+            PrimitiveType::F32 => write!(f, "f32"),
+            PrimitiveType::F64 => write!(f, "f64"),
             PrimitiveType::Number => write!(f, "number"),
             PrimitiveType::String => write!(f, "string"),
+            PrimitiveType::Str => write!(f, "str"),
             PrimitiveType::Bool => write!(f, "bool"),
             PrimitiveType::Void => write!(f, "void"),
             PrimitiveType::Any => write!(f, "any"),
@@ -80,6 +136,9 @@ pub struct PropertySignature {
 pub enum TypeNode {
     Primitive(PrimitiveType),
     Array(Box<TypeNode>),
+    Pointer(Box<TypeNode>),
+    Slice(Box<TypeNode>),
+    FixedArray(Box<TypeNode>, usize),
     Tuple(Vec<TypeNode>),
     Object(Vec<PropertySignature>),
     Function {
@@ -96,10 +155,23 @@ pub enum TypeNode {
 impl TypeNode {
     pub fn from_ident(name: &str) -> Self {
         match name {
-            "int" | "i32" | "i64" => TypeNode::Primitive(PrimitiveType::Int),
-            "float" | "f32" | "f64" => TypeNode::Primitive(PrimitiveType::Float),
+            "int" => TypeNode::Primitive(PrimitiveType::Int),
+            "i8" => TypeNode::Primitive(PrimitiveType::I8),
+            "u8" => TypeNode::Primitive(PrimitiveType::U8),
+            "i16" => TypeNode::Primitive(PrimitiveType::I16),
+            "u16" => TypeNode::Primitive(PrimitiveType::U16),
+            "i32" => TypeNode::Primitive(PrimitiveType::I32),
+            "u32" => TypeNode::Primitive(PrimitiveType::U32),
+            "i64" => TypeNode::Primitive(PrimitiveType::I64),
+            "u64" => TypeNode::Primitive(PrimitiveType::U64),
+            "isize" => TypeNode::Primitive(PrimitiveType::Isize),
+            "usize" => TypeNode::Primitive(PrimitiveType::Usize),
+            "float" => TypeNode::Primitive(PrimitiveType::Float),
+            "f32" => TypeNode::Primitive(PrimitiveType::F32),
+            "f64" => TypeNode::Primitive(PrimitiveType::F64),
             "number" => TypeNode::Primitive(PrimitiveType::Number),
-            "string" | "str" => TypeNode::Primitive(PrimitiveType::String),
+            "string" => TypeNode::Primitive(PrimitiveType::String),
+            "str" => TypeNode::Primitive(PrimitiveType::Str),
             "bool" | "boolean" => TypeNode::Primitive(PrimitiveType::Bool),
             "void" => TypeNode::Primitive(PrimitiveType::Void),
             "any" => TypeNode::Primitive(PrimitiveType::Any),
@@ -109,6 +181,40 @@ impl TypeNode {
             other => TypeNode::Named(other.to_string(), Vec::new()),
         }
     }
+
+    /// Parses a serialized type string (e.g. `*i32`, `?*Person`, `[]u8`, `[16]u8`, `int[]`).
+    pub fn from_type_str(raw: &str) -> Self {
+        let s = raw.trim();
+        if let Some(rest) = s.strip_prefix("?*") {
+            return TypeNode::Nullable(Box::new(TypeNode::Pointer(Box::new(
+                Self::from_type_str(rest),
+            ))));
+        }
+        if let Some(rest) = s.strip_prefix('*') {
+            return TypeNode::Pointer(Box::new(Self::from_type_str(rest)));
+        }
+        if let Some(rest) = s.strip_prefix("[]") {
+            return TypeNode::Slice(Box::new(Self::from_type_str(rest)));
+        }
+        if let Some(after_open) = s.strip_prefix('[') {
+            if let Some(close_idx) = after_open.find(']') {
+                let len_str = after_open[..close_idx].trim();
+                let rest = &after_open[close_idx + 1..];
+                if let Ok(count) = len_str.parse::<usize>() {
+                    if !rest.is_empty() {
+                        return TypeNode::FixedArray(Box::new(Self::from_type_str(rest)), count);
+                    }
+                }
+            }
+        }
+        if let Some(inner) = s.strip_suffix("[]") {
+            return TypeNode::Array(Box::new(Self::from_type_str(inner)));
+        }
+        if let Some(inner) = s.strip_suffix('?') {
+            return TypeNode::Nullable(Box::new(Self::from_type_str(inner)));
+        }
+        Self::from_ident(s)
+    }
 }
 
 impl fmt::Display for TypeNode {
@@ -116,6 +222,9 @@ impl fmt::Display for TypeNode {
         match self {
             TypeNode::Primitive(p) => write!(f, "{}", p),
             TypeNode::Array(elem) => write!(f, "{}[]", elem),
+            TypeNode::Pointer(elem) => write!(f, "*{}", elem),
+            TypeNode::Slice(elem) => write!(f, "[]{}", elem),
+            TypeNode::FixedArray(elem, len) => write!(f, "[{}]{}", len, elem),
             TypeNode::Tuple(elements) => {
                 let inner = elements.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", ");
                 write!(f, "[{}]", inner)
@@ -140,7 +249,13 @@ impl fmt::Display for TypeNode {
                 let inner = members.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(" & ");
                 write!(f, "{}", inner)
             }
-            TypeNode::Nullable(inner) => write!(f, "{}?", inner),
+            TypeNode::Nullable(inner) => {
+                if matches!(inner.as_ref(), TypeNode::Pointer(_)) {
+                    write!(f, "?{}", inner)
+                } else {
+                    write!(f, "{}?", inner)
+                }
+            }
             TypeNode::Named(name, args) => {
                 if args.is_empty() {
                     write!(f, "{}", name)
@@ -172,6 +287,7 @@ pub enum Expr {
     Postfix(TokenType, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
+    GenericCall(Box<Expr>, Vec<TypeNode>, Vec<Expr>),
     Get(Box<Expr>, String),
     Set(Box<Expr>, String, Box<Expr>),
     Array(Vec<Expr>),
@@ -179,6 +295,13 @@ pub enum Expr {
     Function(Vec<FnParam>, Option<TypeNode>, Box<Stmt>, bool, bool), // params, return_type, body, is_async, is_sync
     GetIndex(Box<Expr>, Box<Expr>),
     SetIndex(Box<Expr>, Box<Expr>, Box<Expr>),
+    Slice(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>),
+    Deref(Box<Expr>, SourceLocation),
+    SetDeref(Box<Expr>, Box<Expr>, SourceLocation),
+    AddrOf(Box<Expr>, SourceLocation),
+    SizeOf(TypeNode, SourceLocation),
+    AlignOf(TypeNode, SourceLocation),
+    OffsetOf(String, String, SourceLocation),
     StructInst(String, Vec<(String, Expr)>, SourceLocation),
     Spawn(Box<Expr>),
     TypeCast(Box<Expr>, TypeNode, SourceLocation),
@@ -222,6 +345,9 @@ pub enum Stmt {
     Interface(String, Vec<(String, String)>, Vec<(String, Vec<String>)>, SourceLocation), // name, fields (name, type), methods (name, params), location
     Concurrent(Box<Stmt>),
     Sync(Box<Stmt>),
+    RawBlock(Box<Stmt>, SourceLocation),
+    Defer(Box<Stmt>, SourceLocation),
+    ErrDefer(Box<Stmt>, SourceLocation),
     TypeAlias(String, Vec<String>, TypeNode, SourceLocation), // name, type_params, type_node, location
     Enum(String, Vec<(String, Option<LiteralValue>)>, SourceLocation), // name, variants (name, value), location
 }

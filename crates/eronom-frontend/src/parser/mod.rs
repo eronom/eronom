@@ -82,6 +82,14 @@ impl Parser {
             || (matches!(next_ty, Some(TokenType::Identifier(_))) && matches!(next_next_ty, Some(TokenType::Arrow)))
     }
 
+    pub(crate) fn is_raw_block(&self) -> bool {
+        self.peek().ty == TokenType::Raw
+            && self
+                .tokens
+                .get(self.current + 1)
+                .map_or(false, |t| t.ty == TokenType::LeftBrace)
+    }
+
     pub(crate) fn check_ident(&self) -> bool {
         if self.is_at_end() {
             return false;
@@ -94,6 +102,7 @@ impl Parser {
             || self.peek().ty == TokenType::From
             || self.peek().ty == TokenType::Default
             || self.peek().ty == TokenType::Typeof
+            || (self.peek().ty == TokenType::Raw && !self.is_raw_block())
             || (self.peek().ty == TokenType::Async && !self.is_async_function_or_arrow())
     }
 
@@ -127,6 +136,7 @@ impl Parser {
                 TokenType::From => return Ok("from".to_string()),
                 TokenType::Default => return Ok("default".to_string()),
                 TokenType::Typeof => return Ok("typeof".to_string()),
+                TokenType::Raw => return Ok("raw".to_string()),
                 TokenType::Async => return Ok("async".to_string()),
                 _ => {}
             }
@@ -151,6 +161,13 @@ impl Parser {
             TokenType::Typeof => "typeof".to_string(),
             TokenType::Async => "async".to_string(),
             TokenType::Sync => "sync".to_string(),
+            TokenType::Raw => "raw".to_string(),
+            TokenType::Defer => "defer".to_string(),
+            TokenType::ErrDefer => "errdefer".to_string(),
+            TokenType::Mut => "mut".to_string(),
+            TokenType::Sizeof => "sizeof".to_string(),
+            TokenType::Alignof => "alignof".to_string(),
+            TokenType::Offsetof => "offsetof".to_string(),
             TokenType::As => "as".to_string(),
             TokenType::Is => "is".to_string(),
             TokenType::In => "in".to_string(),
@@ -207,5 +224,179 @@ impl Parser {
             statements.push(self.declaration()?);
         }
         Ok(statements)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::ast::{Expr, PrimitiveType, TypeNode};
+    use crate::frontend::lexer::lex;
+
+    fn parse_src(src: &str) -> Vec<Stmt> {
+        let tokens = lex(src);
+        let mut parser = Parser::new(tokens);
+        parser.parse().expect("Failed to parse source")
+    }
+
+    #[test]
+    fn test_parse_manual_memory_packet_example() {
+        let src = r#"
+            struct Stats {
+                packets_processed: int,
+            }
+
+            fn processNetworkPacket(buffer_size: int): Stats {
+                let mut stats: Stats = Stats { packets_processed: 0 };
+
+                raw {
+                    let ptr: *i32 = Memory.alloc(buffer_size);
+                    defer Memory.free(ptr);
+
+                    ptr[0] = 0x12345678;
+                    ptr[1] = 100;
+
+                    let magic: i32 = ptr[0];
+                    if (magic == 0x12345678) {
+                        stats.packets_processed += 1;
+                    }
+                }
+
+                return stats;
+            }
+        "#;
+        let stmts = parse_src(src);
+        assert_eq!(stmts.len(), 2);
+        if let Stmt::VarDecl(fn_name, _, _, Expr::Function(_, ret, body, _, _), _) = &stmts[1] {
+            assert_eq!(fn_name, "processNetworkPacket");
+            assert_eq!(ret, &Some(TypeNode::Named("Stats".to_string(), vec![])));
+            if let Stmt::Block(inner) = body.as_ref() {
+                assert!(matches!(inner[1], Stmt::RawBlock(_, _)));
+                if let Stmt::RawBlock(raw_body, _) = &inner[1] {
+                    if let Stmt::Block(raw_stmts) = raw_body.as_ref() {
+                        assert!(matches!(raw_stmts[1], Stmt::Defer(_, _)));
+                    } else {
+                        panic!("Expected block inside raw");
+                    }
+                }
+            } else {
+                panic!("Expected function body block");
+            }
+        } else {
+            panic!("Expected function declaration");
+        }
+    }
+
+    #[test]
+    fn test_parse_pointer_slice_fixed_array_and_struct_fields() {
+        let src = r#"
+            struct RawBuffer {
+                ptr: *u8,
+                opt: ?*i32,
+                view: []u8,
+                fixed: [16]u8,
+                len: usize,
+                fn free(): void {
+                    raw {
+                        if (this.ptr != null) {
+                            Memory.free(this.ptr);
+                        }
+                    }
+                }
+            }
+        "#;
+        let stmts = parse_src(src);
+        if let Stmt::Struct(name, _, fields, methods, _) = &stmts[0] {
+            assert_eq!(name, "RawBuffer");
+            assert_eq!(fields[0], ("ptr".to_string(), "*u8".to_string()));
+            assert_eq!(fields[1], ("opt".to_string(), "?*i32".to_string()));
+            assert_eq!(fields[2], ("view".to_string(), "[]u8".to_string()));
+            assert_eq!(fields[3], ("fixed".to_string(), "[16]u8".to_string()));
+            assert_eq!(fields[4], ("len".to_string(), "usize".to_string()));
+            assert_eq!(methods.len(), 1);
+            assert_eq!(methods[0].0, "free");
+        } else {
+            panic!("Expected struct declaration");
+        }
+    }
+
+    #[test]
+    fn test_parse_generic_alloc_deref_addr_intrinsics_and_slices() {
+        let src = r#"
+            raw {
+                let people: *Person = Memory.alloc<Person>(2);
+                errdefer Memory.free(people);
+
+                let first_ptr: *Person = &people[0];
+                let val: Person = *first_ptr;
+                *first_ptr = val;
+
+                let s1: usize = sizeof(Person);
+                let a1: usize = alignof(i32);
+                let o1: usize = offsetof(Person, age);
+                let sub = people[0..2];
+                let head = people[..1];
+                let tail = people[1..];
+                let ok: bool = a1 < s1;
+                let bits: u32 = 0b1010_0101;
+                let oct: u32 = 0o755;
+            }
+        "#;
+        let stmts = parse_src(src);
+        assert_eq!(stmts.len(), 1);
+        if let Stmt::RawBlock(body, _) = &stmts[0] {
+            if let Stmt::Block(inner) = body.as_ref() {
+                assert!(matches!(inner[0], Stmt::VarDecl(_, Some(TypeNode::Pointer(_)), false, Expr::GenericCall(_, _, _), _)));
+                assert!(matches!(inner[1], Stmt::ErrDefer(_, _)));
+                assert!(matches!(inner[2], Stmt::VarDecl(_, _, _, Expr::AddrOf(_, _), _)));
+                assert!(matches!(inner[3], Stmt::VarDecl(_, _, _, Expr::Deref(_, _), _)));
+                assert!(matches!(inner[4], Stmt::Expr(Expr::SetDeref(_, _, _))));
+                assert!(matches!(inner[5], Stmt::VarDecl(_, Some(TypeNode::Primitive(PrimitiveType::Usize)), _, Expr::SizeOf(_, _), _)));
+                assert!(matches!(inner[6], Stmt::VarDecl(_, _, _, Expr::AlignOf(_, _), _)));
+                assert!(matches!(inner[7], Stmt::VarDecl(_, _, _, Expr::OffsetOf(_, _, _), _)));
+                assert!(matches!(inner[8], Stmt::VarDecl(_, _, _, Expr::Slice(_, Some(_), Some(_)), _)));
+                assert!(matches!(inner[9], Stmt::VarDecl(_, _, _, Expr::Slice(_, None, Some(_)), _)));
+                assert!(matches!(inner[10], Stmt::VarDecl(_, _, _, Expr::Slice(_, Some(_), None), _)));
+                assert!(matches!(inner[11], Stmt::VarDecl(_, _, _, Expr::Binary(_, _, _), _)));
+            } else {
+                panic!("Expected block inside raw");
+            }
+        } else {
+            panic!("Expected raw block");
+        }
+    }
+
+    #[test]
+    fn test_contextual_raw_variable_backward_compat() {
+        let src = r#"
+            const raw = "\{\"ok\":true\}";
+            let parsed = parse(raw);
+            let mut count = 1;
+            count += 2;
+        "#;
+        let stmts = parse_src(src);
+        assert_eq!(stmts.len(), 4);
+
+        // Verify multiline deref assignment without semicolons doesn't merge with previous expression
+        let multiline = r#"
+            raw {
+                let a = *p
+                *p = a
+                let b = a
+                * b
+            }
+        "#;
+        let m_stmts = parse_src(multiline);
+        if let Stmt::RawBlock(body, _) = &m_stmts[0] {
+            if let Stmt::Block(inner) = body.as_ref() {
+                assert!(matches!(inner[0], Stmt::VarDecl(_, _, _, Expr::Deref(_, _), _)));
+                assert!(matches!(inner[1], Stmt::Expr(Expr::SetDeref(_, _, _))));
+                assert!(matches!(inner[2], Stmt::VarDecl(_, _, _, Expr::Binary(_, _, _), _)));
+            } else {
+                panic!("Expected block");
+            }
+        } else {
+            panic!("Expected raw block");
+        }
     }
 }

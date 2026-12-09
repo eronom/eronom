@@ -86,6 +86,47 @@ impl Parser {
             return Ok(Expr::Literal(LiteralValue::Null));
         }
 
+        if self.match_token(&[TokenType::Sizeof]) {
+            let tok = self.previous().clone();
+            self.consume(TokenType::LeftParen, "Expected '(' after 'sizeof'.")?;
+            let ty = self.parse_type()?;
+            self.consume(TokenType::RightParen, "Expected ')' after type in 'sizeof'.")?;
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: tok.line,
+                col: tok.col,
+            };
+            return Ok(Expr::SizeOf(ty, loc));
+        }
+
+        if self.match_token(&[TokenType::Alignof]) {
+            let tok = self.previous().clone();
+            self.consume(TokenType::LeftParen, "Expected '(' after 'alignof'.")?;
+            let ty = self.parse_type()?;
+            self.consume(TokenType::RightParen, "Expected ')' after type in 'alignof'.")?;
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: tok.line,
+                col: tok.col,
+            };
+            return Ok(Expr::AlignOf(ty, loc));
+        }
+
+        if self.match_token(&[TokenType::Offsetof]) {
+            let tok = self.previous().clone();
+            self.consume(TokenType::LeftParen, "Expected '(' after 'offsetof'.")?;
+            let struct_name = self.consume_ident("Expected struct name in 'offsetof'.")?;
+            self.consume(TokenType::Comma, "Expected ',' after struct name in 'offsetof'.")?;
+            let field_name = self.consume_property_name()?;
+            self.consume(TokenType::RightParen, "Expected ')' after field name in 'offsetof'.")?;
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: tok.line,
+                col: tok.col,
+            };
+            return Ok(Expr::OffsetOf(struct_name, field_name, loc));
+        }
+
         if let TokenType::Number(n) = self.peek().ty.clone() {
             self.advance();
             return Ok(Expr::Literal(LiteralValue::Number(n)));

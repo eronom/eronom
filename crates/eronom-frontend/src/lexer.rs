@@ -6,6 +6,7 @@ pub struct Lexer<'a> {
     chars: Peekable<Chars<'a>>,
     line: usize,
     col: usize,
+    saw_semicolon: bool,
     buffer: Vec<Token>,
 }
 
@@ -15,6 +16,7 @@ impl<'a> Lexer<'a> {
             chars: source.chars().peekable(),
             line: 1,
             col: 1,
+            saw_semicolon: false,
             buffer: Vec::new(),
         }
     }
@@ -46,7 +48,10 @@ impl<'a> Lexer<'a> {
 
     fn skip_whitespace(&mut self) {
         while let Some(&c) = self.peek() {
-            if c.is_whitespace() || c == ';' {
+            if c == ';' {
+                self.saw_semicolon = true;
+                self.advance();
+            } else if c.is_whitespace() {
                 self.advance();
             } else if c == '/' {
                 // Peek ahead to see if it's a comment
@@ -76,6 +81,7 @@ impl<'a> Lexer<'a> {
         self.skip_whitespace();
         let line = self.line;
         let col = self.col;
+        let after_semicolon = std::mem::take(&mut self.saw_semicolon);
 
         let c = match self.advance() {
             Some(c) => c,
@@ -84,6 +90,7 @@ impl<'a> Lexer<'a> {
                     ty: TokenType::Eof,
                     line,
                     col,
+                    after_semicolon,
                 };
             }
         };
@@ -229,11 +236,13 @@ impl<'a> Lexer<'a> {
                             ty: TokenType::String(string.clone()),
                             line: self.line,
                             col: self.col,
+                            after_semicolon: false,
                         });
                         tokens.push(Token {
                             ty: TokenType::Plus,
                             line: self.line,
                             col: self.col,
+                            after_semicolon: false,
                         });
                         string.clear();
 
@@ -257,6 +266,7 @@ impl<'a> Lexer<'a> {
                             ty: TokenType::Plus,
                             line: self.line,
                             col: self.col,
+                            after_semicolon: false,
                         });
                     } else {
                         string.push(nc);
@@ -273,7 +283,11 @@ impl<'a> Lexer<'a> {
                             ty: TokenType::String(string),
                             line: self.line,
                             col: self.col,
+                            after_semicolon: false,
                         });
+                    }
+                    if let Some(first_tok) = tokens.first_mut() {
+                        first_tok.after_semicolon = after_semicolon;
                     }
                     self.buffer.extend(tokens.into_iter().rev());
                     let first = self.buffer.pop().unwrap();
@@ -281,9 +295,41 @@ impl<'a> Lexer<'a> {
                 }
             }
             _ if c.is_ascii_digit() => {
+                if c == '0' {
+                    if let Some(&radix_c) = self.peek() {
+                        if matches!(radix_c, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
+                            self.advance();
+                            let radix = match radix_c {
+                                'x' | 'X' => 16,
+                                'b' | 'B' => 2,
+                                _ => 8,
+                            };
+                            let mut digits = String::new();
+                            while let Some(&nc) = self.peek() {
+                                if nc == '_' {
+                                    self.advance();
+                                } else if nc.is_digit(radix) {
+                                    digits.push(self.advance().unwrap());
+                                } else {
+                                    break;
+                                }
+                            }
+                            let val = u64::from_str_radix(&digits, radix).unwrap_or(0);
+                            return Token {
+                                ty: TokenType::Number(val as f64),
+                                line,
+                                col,
+                                after_semicolon,
+                            };
+                        }
+                    }
+                }
+
                 let mut num = String::from(c);
                 while let Some(&nc) = self.peek() {
-                    if nc.is_ascii_digit() {
+                    if nc == '_' {
+                        self.advance();
+                    } else if nc.is_ascii_digit() {
                         num.push(self.advance().unwrap());
                     } else if nc == '.' {
                         // Check if it's the `..` operator
@@ -351,6 +397,13 @@ impl<'a> Lexer<'a> {
                     "enum" => TokenType::Enum,
                     "async" => TokenType::Async,
                     "sync" => TokenType::Sync,
+                    "raw" => TokenType::Raw,
+                    "defer" => TokenType::Defer,
+                    "errdefer" => TokenType::ErrDefer,
+                    "mut" => TokenType::Mut,
+                    "sizeof" => TokenType::Sizeof,
+                    "alignof" => TokenType::Alignof,
+                    "offsetof" => TokenType::Offsetof,
                     "await" => TokenType::Await,
                     "new" => TokenType::New,
                     "_" => TokenType::Underscore,
@@ -360,7 +413,12 @@ impl<'a> Lexer<'a> {
             _ => TokenType::Eof, // Or an error token, but for simplicity...
         };
 
-        Token { ty, line, col }
+        Token {
+            ty,
+            line,
+            col,
+            after_semicolon,
+        }
     }
 }
 

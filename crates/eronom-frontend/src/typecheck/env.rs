@@ -109,6 +109,9 @@ impl TypeEnv {
                 TypeNode::Union(vec![resolved_inner, TypeNode::Primitive(PrimitiveType::Null)])
             }
             TypeNode::Array(elem) => TypeNode::Array(Box::new(self.resolve_type(elem))),
+            TypeNode::Pointer(elem) => TypeNode::Pointer(Box::new(self.resolve_type(elem))),
+            TypeNode::Slice(elem) => TypeNode::Slice(Box::new(self.resolve_type(elem))),
+            TypeNode::FixedArray(elem, len) => TypeNode::FixedArray(Box::new(self.resolve_type(elem)), *len),
             TypeNode::Union(members) => {
                 TypeNode::Union(members.iter().map(|m| self.resolve_type(m)).collect())
             }
@@ -132,6 +135,9 @@ fn substitute_type(ty: &TypeNode, subst: &HashMap<&str, &TypeNode>) -> TypeNode 
             )
         }
         TypeNode::Array(elem) => TypeNode::Array(Box::new(substitute_type(elem, subst))),
+        TypeNode::Pointer(elem) => TypeNode::Pointer(Box::new(substitute_type(elem, subst))),
+        TypeNode::Slice(elem) => TypeNode::Slice(Box::new(substitute_type(elem, subst))),
+        TypeNode::FixedArray(elem, len) => TypeNode::FixedArray(Box::new(substitute_type(elem, subst)), *len),
         TypeNode::Tuple(elems) => {
             TypeNode::Tuple(elems.iter().map(|e| substitute_type(e, subst)).collect())
         }

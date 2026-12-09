@@ -35,14 +35,14 @@ impl TypeChecker {
                 Stmt::Struct(name, _, fields, _, _) => {
                     let parsed_fields = fields
                         .iter()
-                        .map(|(n, t_str)| (n.clone(), TypeNode::from_ident(t_str)))
+                        .map(|(n, t_str)| (n.clone(), TypeNode::from_type_str(t_str)))
                         .collect();
                     self.env.define_struct(name.clone(), parsed_fields);
                 }
                 Stmt::Interface(name, fields, _, _) => {
                     let parsed_fields = fields
                         .iter()
-                        .map(|(n, t_str)| (n.clone(), TypeNode::from_ident(t_str)))
+                        .map(|(n, t_str)| (n.clone(), TypeNode::from_type_str(t_str)))
                         .collect();
                     self.env.define_interface(name.clone(), parsed_fields);
                 }
@@ -219,7 +219,7 @@ impl TypeChecker {
             Stmt::Export(inner) => {
                 self.check_stmt(inner);
             }
-            Stmt::Concurrent(body) | Stmt::Sync(body) => {
+            Stmt::Concurrent(body) | Stmt::Sync(body) | Stmt::RawBlock(body, _) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
                 self.check_stmt(body);
             }
             _ => {}
@@ -410,7 +410,7 @@ impl TypeChecker {
                     ),
                 }
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
                 let callee_ty = self.infer_expr(callee);
                 let arg_types: Vec<TypeNode> = args.iter().map(|a| self.infer_expr(a)).collect();
 
@@ -541,6 +541,39 @@ impl TypeChecker {
                 TypeNode::Named(name.clone(), Vec::new())
             }
             Expr::Spawn(inner) | Expr::Await(inner) | Expr::New(inner) => self.infer_expr(inner),
+            Expr::Slice(target, start, end) => {
+                let t_ty = self.infer_expr(target);
+                if let Some(s) = start {
+                    self.infer_expr(s);
+                }
+                if let Some(e) = end {
+                    self.infer_expr(e);
+                }
+                match self.env.resolve_type(&t_ty) {
+                    TypeNode::Pointer(elem) | TypeNode::Slice(elem) | TypeNode::Array(elem) | TypeNode::FixedArray(elem, _) => {
+                        TypeNode::Slice(elem)
+                    }
+                    _ => t_ty,
+                }
+            }
+            Expr::Deref(inner, _) => {
+                let inner_ty = self.infer_expr(inner);
+                match self.env.resolve_type(&inner_ty) {
+                    TypeNode::Pointer(elem) => *elem,
+                    _ => TypeNode::Primitive(PrimitiveType::Any),
+                }
+            }
+            Expr::SetDeref(ptr_expr, val, _) => {
+                self.infer_expr(ptr_expr);
+                self.infer_expr(val)
+            }
+            Expr::AddrOf(inner, _) => {
+                let inner_ty = self.infer_expr(inner);
+                TypeNode::Pointer(Box::new(inner_ty))
+            }
+            Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {
+                TypeNode::Primitive(PrimitiveType::Usize)
+            }
         }
     }
 

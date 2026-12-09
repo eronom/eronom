@@ -85,6 +85,9 @@ impl Parser {
                             }
                         }
                         self.consume(TokenType::RightParen, "Expected ')' after parameters.")?;
+                        if self.match_token(&[TokenType::Colon]) {
+                            let _ = self.parse_type()?;
+                        }
                         self.push_scope();
                         self.declare_variable("this".to_string());
                         for param in &params {
@@ -102,7 +105,7 @@ impl Parser {
                     } else {
                         let field_name = self.consume_property_name()?;
                         self.consume(TokenType::Colon, "Expected ':' after field name.")?;
-                        let field_type = self.consume_property_name()?;
+                        let field_type = self.parse_type()?.to_string();
                         fields.push((field_name, field_type));
                     }
                     self.match_token(&[TokenType::Comma]);
@@ -145,7 +148,7 @@ impl Parser {
                     } else {
                         let field_name = self.consume_property_name()?;
                         self.consume(TokenType::Colon, "Expected ':' after field name.")?;
-                        let field_type = self.consume_property_name()?;
+                        let field_type = self.parse_type()?.to_string();
                         fields.push((field_name, field_type));
                     }
                     self.match_token(&[TokenType::Comma]);
@@ -220,6 +223,20 @@ impl Parser {
             Ok(Stmt::Enum(name, variants, loc))
         } else if self.match_token(&[TokenType::Let, TokenType::Const]) {
             let is_const = self.previous().ty == TokenType::Const;
+            if self.check(&TokenType::Mut)
+                && self
+                    .tokens
+                    .get(self.current + 1)
+                    .map_or(false, |t| matches!(t.ty, TokenType::Identifier(_)))
+            {
+                if is_const {
+                    return Err(format!(
+                        "Error at line {}: Cannot combine 'const' with 'mut'.",
+                        self.peek().line
+                    ));
+                }
+                self.advance();
+            }
             let name_tok = self.peek().clone();
             let name = self.consume_ident("Expected variable name.")?;
 

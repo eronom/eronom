@@ -259,8 +259,11 @@ impl Compiler {
                 self.compile_await_handles(handles_reg)?;
                 self.end_scope();
             }
-            Stmt::Sync(body) => {
+            Stmt::Sync(body) | Stmt::RawBlock(body, _) => {
                 self.compile_stmt(body)?;
+            }
+            Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
+                let _ = body;
             }
         }
         Ok(())

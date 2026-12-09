@@ -86,6 +86,13 @@ pub enum TokenType {
     New,
     Underscore,
     Sync,
+    Raw,
+    Defer,
+    ErrDefer,
+    Mut,
+    Sizeof,
+    Alignof,
+    Offsetof,
     At,
     Eof,
 }
@@ -95,4 +102,5 @@ pub struct Token {
     pub ty: TokenType,
     pub line: usize,
     pub col: usize,
+    pub after_semicolon: bool,
 }

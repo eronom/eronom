@@ -392,7 +392,7 @@ impl Compiler {
                     self.patch_jump(jump_to_end);
                 }
             }
-            Expr::Call(callee, args) => {
+            Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
                 self.compile_call(callee, args, dest)?;
             }
             Expr::Get(obj, name) => {
@@ -674,6 +674,22 @@ impl Compiler {
             }
             Expr::New(inner) => {
                 self.compile_expr(inner, dest)?;
+            }
+            Expr::Slice(target, _, _) | Expr::Deref(target, _) | Expr::AddrOf(target, _) => {
+                self.compile_expr(target, dest)?;
+            }
+            Expr::SetDeref(ptr_expr, val, _) => {
+                self.compile_expr(ptr_expr, dest)?;
+                self.compile_expr(val, dest)?;
+            }
+            Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {
+                self.current_chunk().write_instruction(
+                    OpCode::LoadNull,
+                    dest as u8,
+                    0,
+                    0,
+                    0,
+                );
             }
         }
         Ok(())

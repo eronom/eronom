@@ -61,7 +61,12 @@ pub fn is_assignable(expected: &TypeNode, actual: &TypeNode, env: &TypeEnv) -> b
 
     // 8. Literal types assignable to their base primitive
     if let TypeNode::Literal(lit) = &act_resolved {
-        if lit.starts_with('"') && matches!(exp_resolved, TypeNode::Primitive(PrimitiveType::String)) {
+        if lit.starts_with('"')
+            && matches!(
+                exp_resolved,
+                TypeNode::Primitive(PrimitiveType::String) | TypeNode::Primitive(PrimitiveType::Str)
+            )
+        {
             return true;
         }
         if (lit == "true" || lit == "false") && matches!(exp_resolved, TypeNode::Primitive(PrimitiveType::Bool)) {
@@ -70,38 +75,43 @@ pub fn is_assignable(expected: &TypeNode, actual: &TypeNode, env: &TypeEnv) -> b
         if lit.parse::<f64>().is_ok()
             && matches!(
                 exp_resolved,
-                TypeNode::Primitive(PrimitiveType::Int)
-                    | TypeNode::Primitive(PrimitiveType::Float)
-                    | TypeNode::Primitive(PrimitiveType::Number)
+                TypeNode::Primitive(p) if p.is_integer() || p.is_float() || matches!(p, PrimitiveType::Number)
             )
         {
             return true;
         }
     }
 
-    // 9. Numeric subtyping: int and float are assignable to number
+    // 9. Numeric and string interoperability
     if matches!(exp_resolved, TypeNode::Primitive(PrimitiveType::Number))
-        && matches!(
-            act_resolved,
-            TypeNode::Primitive(PrimitiveType::Int) | TypeNode::Primitive(PrimitiveType::Float)
-        )
+        && matches!(act_resolved, TypeNode::Primitive(p) if p.is_integer() || p.is_float())
     {
         return true;
     }
-    // int <-> float interoperability in scripts
-    if matches!(exp_resolved, TypeNode::Primitive(PrimitiveType::Float))
-        && matches!(act_resolved, TypeNode::Primitive(PrimitiveType::Int))
+    if matches!(exp_resolved, TypeNode::Primitive(p) if p.is_integer() || p.is_float())
+        && matches!(act_resolved, TypeNode::Primitive(p) if p.is_integer() || p.is_float())
     {
         return true;
     }
-    if matches!(exp_resolved, TypeNode::Primitive(PrimitiveType::Int))
-        && matches!(act_resolved, TypeNode::Primitive(PrimitiveType::Float))
+    if matches!(exp_resolved, TypeNode::Primitive(p) if p.is_string_like())
+        && matches!(act_resolved, TypeNode::Primitive(p) if p.is_string_like())
     {
         return true;
     }
 
-    // 10. Arrays
+    // 10. Arrays, Pointers, Slices
     if let (TypeNode::Array(exp_elem), TypeNode::Array(act_elem)) = (&exp_resolved, &act_resolved) {
+        return is_assignable(exp_elem, act_elem, env);
+    }
+    if let (TypeNode::Pointer(exp_elem), TypeNode::Pointer(act_elem)) = (&exp_resolved, &act_resolved) {
+        if matches!(exp_elem.as_ref(), TypeNode::Primitive(PrimitiveType::Void))
+            || matches!(act_elem.as_ref(), TypeNode::Primitive(PrimitiveType::Void))
+        {
+            return true;
+        }
+        return is_assignable(exp_elem, act_elem, env);
+    }
+    if let (TypeNode::Slice(exp_elem), TypeNode::Slice(act_elem)) = (&exp_resolved, &act_resolved) {
         return is_assignable(exp_elem, act_elem, env);
     }
 

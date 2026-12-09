@@ -20,15 +20,45 @@ impl Parser {
     }
 
     fn parse_intersection_type(&mut self) -> Result<TypeNode, String> {
-        let mut members = vec![self.parse_postfix_type()?];
+        let mut members = vec![self.parse_prefix_type()?];
         while self.match_token(&[TokenType::Ampersand]) {
-            members.push(self.parse_postfix_type()?);
+            members.push(self.parse_prefix_type()?);
         }
         if members.len() == 1 {
             Ok(members.pop().unwrap())
         } else {
             Ok(TypeNode::Intersection(members))
         }
+    }
+
+    fn parse_prefix_type(&mut self) -> Result<TypeNode, String> {
+        if self.match_token(&[TokenType::Star]) {
+            let inner = self.parse_prefix_type()?;
+            return Ok(TypeNode::Pointer(Box::new(inner)));
+        }
+        if self.match_token(&[TokenType::Question]) {
+            let inner = self.parse_prefix_type()?;
+            return Ok(TypeNode::Nullable(Box::new(inner)));
+        }
+        if self.check(&TokenType::LeftBracket) {
+            let next_ty = self.tokens.get(self.current + 1).map(|t| &t.ty);
+            let next_next_ty = self.tokens.get(self.current + 2).map(|t| &t.ty);
+            if matches!(next_ty, Some(TokenType::RightBracket)) {
+                self.advance();
+                self.advance();
+                let elem = self.parse_prefix_type()?;
+                return Ok(TypeNode::Slice(Box::new(elem)));
+            }
+            if let (Some(TokenType::Number(n)), Some(TokenType::RightBracket)) = (next_ty, next_next_ty) {
+                let len = *n as usize;
+                self.advance();
+                self.advance();
+                self.advance();
+                let elem = self.parse_prefix_type()?;
+                return Ok(TypeNode::FixedArray(Box::new(elem), len));
+            }
+        }
+        self.parse_postfix_type()
     }
 
     fn parse_postfix_type(&mut self) -> Result<TypeNode, String> {

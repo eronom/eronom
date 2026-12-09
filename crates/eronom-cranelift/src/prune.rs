@@ -112,7 +112,7 @@ fn scan_stmt_info(stmt: &Stmt, is_top_level: bool, info: &mut AstScanInfo) {
                 scan_stmt_info(def_b, false, info);
             }
         }
-        Stmt::Concurrent(inner) | Stmt::Sync(inner) => {
+        Stmt::Concurrent(inner) | Stmt::Sync(inner) | Stmt::RawBlock(inner, _) | Stmt::Defer(inner, _) | Stmt::ErrDefer(inner, _) => {
             scan_stmt_info(inner, false, info);
         }
         Stmt::Struct(_, _, _, methods, _) => {
@@ -162,9 +162,23 @@ fn scan_expr_info(expr: &Expr, info: &mut AstScanInfo) {
             scan_expr_info(l, info);
             scan_expr_info(r, info);
         }
-        Expr::Unary(_, inner) | Expr::Spawn(inner) | Expr::Await(inner) | Expr::New(inner) => {
+        Expr::Unary(_, inner) | Expr::Spawn(inner) | Expr::Await(inner) | Expr::New(inner) | Expr::Deref(inner, _) | Expr::AddrOf(inner, _) => {
             scan_expr_info(inner, info);
         }
+        Expr::SetDeref(ptr_expr, val, _) => {
+            scan_expr_info(ptr_expr, info);
+            scan_expr_info(val, info);
+        }
+        Expr::Slice(target, start, end) => {
+            scan_expr_info(target, info);
+            if let Some(s) = start {
+                scan_expr_info(s, info);
+            }
+            if let Some(e) = end {
+                scan_expr_info(e, info);
+            }
+        }
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {}
         Expr::Prefix(_, inner) | Expr::Postfix(_, inner) => {
             if let Expr::Variable(name, _) = &**inner {
                 info.mutated_vars.insert(name.clone());
@@ -178,7 +192,7 @@ fn scan_expr_info(expr: &Expr, info: &mut AstScanInfo) {
             scan_expr_info(t, info);
             scan_expr_info(e, info);
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
             scan_expr_info(callee, info);
             for arg in args {
                 scan_expr_info(arg, info);
@@ -220,7 +234,7 @@ fn collect_stmt_refs(stmt: &Stmt, refs: &mut RefSet) {
             }
         }
         Stmt::VarDecl(_, _, _, init, _) => collect_expr_refs(init, refs),
-        Stmt::Export(inner) | Stmt::Concurrent(inner) | Stmt::Sync(inner) => {
+        Stmt::Export(inner) | Stmt::Concurrent(inner) | Stmt::Sync(inner) | Stmt::RawBlock(inner, _) | Stmt::Defer(inner, _) | Stmt::ErrDefer(inner, _) => {
             collect_stmt_refs(inner, refs);
         }
         Stmt::Block(stmts) => {
@@ -317,15 +331,31 @@ fn collect_expr_refs(expr: &Expr, refs: &mut RefSet) {
         | Expr::Spawn(inner)
         | Expr::Await(inner)
         | Expr::New(inner)
+        | Expr::Deref(inner, _)
+        | Expr::AddrOf(inner, _)
         | Expr::TypeCast(inner, _, _) => {
             collect_expr_refs(inner, refs);
         }
+        Expr::SetDeref(ptr_expr, val, _) => {
+            collect_expr_refs(ptr_expr, refs);
+            collect_expr_refs(val, refs);
+        }
+        Expr::Slice(target, start, end) => {
+            collect_expr_refs(target, refs);
+            if let Some(s) = start {
+                collect_expr_refs(s, refs);
+            }
+            if let Some(e) = end {
+                collect_expr_refs(e, refs);
+            }
+        }
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {}
         Expr::Ternary(c, t, e) | Expr::SetIndex(c, t, e) => {
             collect_expr_refs(c, refs);
             collect_expr_refs(t, refs);
             collect_expr_refs(e, refs);
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
             collect_expr_refs(callee, refs);
             for arg in args {
                 collect_expr_refs(arg, refs);
