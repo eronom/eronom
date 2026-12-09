@@ -1,0 +1,28 @@
+// Standard Manual Memory & Allocator Utilities for Eronom (`std/mem`)
+//
+// The compiler natively lowers `Memory`, `Arena`, `FixedBuffer`, `RawStr`,
+// `RawVec<T>`, `String.concat`, `String.fromSlice`, and `DebugAllocator` into
+// direct zero-GC register operations inside `raw` blocks and unmanaged functions.
+
+export fn pageSize(): usize {
+  return 4096
+}
+
+export fn alignForward(value: usize, align: usize): usize {
+  if (align <= 1) {
+    return value
+  }
+  let rem: usize = value % align
+  if (rem == 0) {
+    return value
+  }
+  return value + (align - rem)
+}
+
+export fn checkLeaks(): usize {
+  return DebugAllocator.leakCount()
+}
+
+export fn resetTracker() {
+  DebugAllocator.reset()
+}

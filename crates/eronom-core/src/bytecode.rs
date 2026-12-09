@@ -109,8 +109,18 @@ pub enum OpCode {
     RawStore,
     /// Scaled pointer arithmetic (`ra` = dest ptr, `rb` = base ptr, `rc` = index/offset reg, `operand` = elem size).
     RawPtrAdd,
-    /// Raw memory copy (`operand == 0`: copy `rc` bytes from `rb` to `ra`) or fill (`operand == 1`: set `rc` bytes at `ra` to `rb as u8`).
+    /// Raw memory copy (`operand == 0`: copy `rc` bytes from `rb` to `ra`), fill (`operand == 1`: set `rc` bytes at `ra` to `rb as u8`), or overlap-safe move (`operand == 2`).
     RawMemCopy,
+    /// Reallocate manual heap memory (`ra` = dest ptr, `rb` = old ptr reg, `rc` = count/bytes reg, `operand` = elem size).
+    RawRealloc,
+    /// Unmanaged string helper (`operand`: 0=concat, 1=fromSlice(str), 2=asStr, 3=free, 4=fromSlice([]u8)).
+    RawStrOp,
+    /// Bump arena allocator operation (`operand` encodes subop `0=new,1=alloc,2=reset,3=destroy`, align, elem_size).
+    RawArenaOp,
+    /// Fixed-buffer bump allocator operation (`operand` encodes subop `0=init_slice,1=init_raw,2=alloc,3=reset`, align, elem_size).
+    RawFixedBufOp,
+    /// DebugAllocator inspection/reset (`ra` = dest, `operand`: 0=leakCount, 1=liveBytes, 2=reset).
+    RawDebugOp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +178,20 @@ impl RawScalarKind {
             _ => None,
         }
     }
+}
+
+#[inline]
+pub const fn pack_raw_pool_op(subop: u8, align: u8, elem_size: u32) -> u32 {
+    ((subop as u32 & 0xf) << 28) | ((align as u32 & 0xff) << 20) | (elem_size & 0xf_ffff)
+}
+
+#[inline]
+pub const fn unpack_raw_pool_op(operand: u32) -> (u8, usize, usize) {
+    (
+        ((operand >> 28) & 0xf) as u8,
+        ((operand >> 20) & 0xff) as usize,
+        (operand & 0xf_ffff) as usize,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

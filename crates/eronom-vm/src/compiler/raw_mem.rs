@@ -4,8 +4,8 @@ use eronom_frontend::layout::{
     align_up, builtin_type_layout, compute_struct_layout, compute_type_layout, StructByteLayout,
     StructLayoutInput, TypeByteLayout,
 };
+use eronom_core::bytecode::{pack_raw_pool_op, OpCode, RawOpMeta, RawScalarKind};
 use crate::frontend::{Expr, LiteralValue, PrimitiveType, Stmt, TokenType, TypeNode};
-use crate::vm::bytecode::{OpCode, RawOpMeta, RawScalarKind};
 use crate::vm::value::Value;
 
 use super::Compiler;
@@ -713,6 +713,7 @@ fn builtin_struct_field_layout(type_name: &str, field: &str) -> Option<(usize, T
         ("RawVec", "ptr") => Some((0, TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::Void))))),
         ("RawVec", "len") => Some((8, TypeNode::Primitive(PrimitiveType::Usize))),
         ("RawVec", "cap") => Some((16, TypeNode::Primitive(PrimitiveType::Usize))),
+        ("FixedBuffer", "ptr") => Some((0, TypeNode::Pointer(Box::new(TypeNode::Primitive(PrimitiveType::U8))))),
         ("FixedBuffer", "len") => Some((8, TypeNode::Primitive(PrimitiveType::Usize))),
         ("FixedBuffer", "offset") => Some((16, TypeNode::Primitive(PrimitiveType::Usize))),
         _ => None,
@@ -945,6 +946,9 @@ impl Compiler {
                     TypeNode::Primitive(PrimitiveType::Str) => {
                         Some(TypeNode::Primitive(PrimitiveType::U8))
                     }
+                    TypeNode::Named(ref s_name, ref type_args) if s_name == "RawVec" => {
+                        type_args.first().cloned()
+                    }
                     _ => None,
                 }
             }
@@ -968,7 +972,12 @@ impl Compiler {
                 let target_ty = self.unwrap_pointer_target(&obj_ty).unwrap_or(obj_ty);
                 let resolved = self.resolve_alias_type(&target_ty);
                 match resolved {
-                    TypeNode::Named(ref s_name, _) => {
+                    TypeNode::Named(ref s_name, ref type_args) => {
+                        if s_name == "RawVec" && field == "ptr" {
+                            if let Some(elem) = type_args.first() {
+                                return Some(TypeNode::Pointer(Box::new(elem.clone())));
+                            }
+                        }
                         if let Some((_, f_ty)) = builtin_struct_field_layout(s_name, field) {
                             return Some(f_ty);
                         }
@@ -992,18 +1001,24 @@ impl Compiler {
             Expr::GenericCall(callee, type_args, _) => {
                 if let Expr::Get(obj, method) = callee.as_ref() {
                     if let Expr::Variable(v, _) = obj.as_ref() {
-                        if matches!(v.as_str(), "Memory" | "Arena")
-                            && matches!(method.as_str(), "alloc" | "zeroed")
+                        if v == "Memory"
+                            && matches!(method.as_str(), "alloc" | "zeroed" | "realloc")
                             && type_args.len() == 1
                         {
                             return Some(TypeNode::Pointer(Box::new(type_args[0].clone())));
                         }
+                        if v_is_raw_vec(obj) && matches!(method.as_str(), "init" | "withCapacity") {
+                            return Some(TypeNode::Named("RawVec".to_string(), type_args.clone()));
+                        }
                     }
                     if method == "alloc" && type_args.len() == 1 {
-                        return Some(TypeNode::Pointer(Box::new(type_args[0].clone())));
-                    }
-                    if v_is_raw_vec(obj) && method == "init" {
-                        return Some(TypeNode::Named("RawVec".to_string(), type_args.clone()));
+                        let ptr_ty = TypeNode::Pointer(Box::new(type_args[0].clone()));
+                        if let Some(target_ty) = self.infer_type_node(obj) {
+                            if self.is_raw_struct_or_ptr(&target_ty).as_deref() == Some("FixedBuffer") {
+                                return Some(TypeNode::Nullable(Box::new(ptr_ty)));
+                            }
+                        }
+                        return Some(ptr_ty);
                     }
                 }
                 self.infer_call_return_type(callee)
@@ -1026,7 +1041,40 @@ impl Compiler {
                             ("FixedBuffer", "init") => {
                                 return Some(TypeNode::Named("FixedBuffer".to_string(), Vec::new()));
                             }
+                            ("DebugAllocator", "leakCount" | "liveBytes") => {
+                                return Some(TypeNode::Primitive(PrimitiveType::Usize));
+                            }
                             _ => {}
+                        }
+                    }
+                    if let Some(obj_ty) = self.infer_type_node(obj) {
+                        let inner_ty = self.unwrap_pointer_target(&obj_ty).unwrap_or(obj_ty);
+                        if let TypeNode::Named(ref s_name, ref type_args) = self.resolve_alias_type(&inner_ty) {
+                            if s_name == "RawStr" && method == "asStr" {
+                                return Some(TypeNode::Primitive(PrimitiveType::Str));
+                            }
+                            if s_name == "Arena" && method == "alloc" {
+                                return Some(TypeNode::Pointer(Box::new(TypeNode::Primitive(
+                                    PrimitiveType::Void,
+                                ))));
+                            }
+                            if s_name == "FixedBuffer" && method == "alloc" {
+                                return Some(TypeNode::Nullable(Box::new(TypeNode::Pointer(Box::new(
+                                    TypeNode::Primitive(PrimitiveType::Void),
+                                )))));
+                            }
+                            if s_name == "RawVec" {
+                                let elem_ty = type_args
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or(TypeNode::Primitive(PrimitiveType::Any));
+                                if method == "pop" {
+                                    return Some(elem_ty);
+                                }
+                                if method == "asSlice" {
+                                    return Some(TypeNode::Slice(Box::new(elem_ty)));
+                                }
+                            }
                         }
                     }
                 }
@@ -1295,48 +1343,111 @@ impl Compiler {
         Ok(())
     }
 
+    fn resolve_indirect_index_elem(&self, arr_expr: &Expr) -> Option<TypeNode> {
+        let arr_ty = self.infer_type_node(arr_expr)?;
+        let resolved = self.resolve_alias_type(&arr_ty);
+        match resolved {
+            TypeNode::Slice(elem_ty) => Some(*elem_ty),
+            TypeNode::Named(ref s_name, ref type_args) if s_name == "RawVec" => {
+                type_args.first().cloned()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn compile_raw_get(&mut self, expr: &Expr, dest: usize) -> Result<bool, String> {
-        // Special case: indexing a `[]T` slice local/expression (`slice[i]` loads data ptr from offset 0 first).
-        if let Expr::GetIndex(arr_expr, idx_expr) = expr {
-            if let Some(arr_ty) = self.infer_type_node(arr_expr) {
-                let resolved = self.resolve_alias_type(&arr_ty);
-                if let TypeNode::Slice(elem_ty) = resolved {
-                    if let Some(kind) = self.scalar_kind_of_type(&elem_ty) {
-                        let elem_size = self.type_byte_layout(&elem_ty).map(|l| l.size).unwrap_or(8).max(1);
-                        let slice_reg = std::cmp::max(self.next_reg, dest + 1);
-                        let data_ptr_reg = slice_reg;
-                        let idx_reg = slice_reg + 1;
-                        self.compile_expr(arr_expr, slice_reg)?;
-                        let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
-                            elem_size: 0,
-                            field_offset: 0,
-                            kind: RawScalarKind::Ptr,
-                            has_index: false,
-                        });
-                        self.current_chunk().write_instruction(
-                            OpCode::RawLoad,
-                            data_ptr_reg as u8,
-                            slice_reg as u8,
-                            0,
-                            ptr_meta,
-                        );
-                        self.compile_expr(idx_expr, idx_reg)?;
-                        let elem_meta = self.emit_raw_op_meta(RawOpMeta {
-                            elem_size,
-                            field_offset: 0,
-                            kind,
-                            has_index: true,
-                        });
-                        self.current_chunk().write_instruction(
-                            OpCode::RawLoad,
-                            dest as u8,
-                            data_ptr_reg as u8,
-                            idx_reg as u8,
-                            elem_meta,
-                        );
-                        return Ok(true);
+        // Special case: indexing a `[]T` slice or `RawVec<T>` (`container[i]` or `container[i].field`).
+        if let Expr::Get(target_obj, field) = expr {
+            if let Expr::GetIndex(arr_expr, idx_expr) = target_obj.as_ref() {
+                if let Some(elem_ty) = self.resolve_indirect_index_elem(arr_expr) {
+                    if let TypeNode::Named(ref elem_struct, _) = self.resolve_alias_type(&elem_ty) {
+                        if let Some(elem_layout) = self.struct_byte_layout(elem_struct) {
+                            if let Some(field_layout) = elem_layout.fields.iter().find(|f| f.name == *field) {
+                                let scratch = std::cmp::max(self.next_reg, dest + 1);
+                                let data_ptr_reg = scratch;
+                                let idx_reg = scratch + 1;
+                                self.compile_expr(arr_expr, data_ptr_reg)?;
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    data_ptr_reg as u8,
+                                    data_ptr_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                self.compile_expr(idx_expr, idx_reg)?;
+                                if let Some(kind) = self.scalar_kind_of_type(&field_layout.ty) {
+                                    let meta = self.emit_raw_op_meta(RawOpMeta {
+                                        elem_size: elem_layout.size_bytes.max(1),
+                                        field_offset: field_layout.offset,
+                                        kind,
+                                        has_index: true,
+                                    });
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawLoad,
+                                        dest as u8,
+                                        data_ptr_reg as u8,
+                                        idx_reg as u8,
+                                        meta,
+                                    );
+                                    return Ok(true);
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
+        if let Expr::GetIndex(arr_expr, idx_expr) = expr {
+            if let Some(elem_ty) = self.resolve_indirect_index_elem(arr_expr) {
+                let elem_size = self.type_byte_layout(&elem_ty).map(|l| l.size).unwrap_or(8).max(1);
+                let slice_reg = std::cmp::max(self.next_reg, dest + 1);
+                let data_ptr_reg = slice_reg;
+                let idx_reg = slice_reg + 1;
+                self.compile_expr(arr_expr, slice_reg)?;
+                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                    elem_size: 0,
+                    field_offset: 0,
+                    kind: RawScalarKind::Ptr,
+                    has_index: false,
+                });
+                self.current_chunk().write_instruction(
+                    OpCode::RawLoad,
+                    data_ptr_reg as u8,
+                    slice_reg as u8,
+                    0,
+                    ptr_meta,
+                );
+                self.compile_expr(idx_expr, idx_reg)?;
+                if let Some(kind) = self.scalar_kind_of_type(&elem_ty) {
+                    let elem_meta = self.emit_raw_op_meta(RawOpMeta {
+                        elem_size,
+                        field_offset: 0,
+                        kind,
+                        has_index: true,
+                    });
+                    self.current_chunk().write_instruction(
+                        OpCode::RawLoad,
+                        dest as u8,
+                        data_ptr_reg as u8,
+                        idx_reg as u8,
+                        elem_meta,
+                    );
+                } else {
+                    self.current_chunk().write_instruction(
+                        OpCode::RawPtrAdd,
+                        dest as u8,
+                        data_ptr_reg as u8,
+                        idx_reg as u8,
+                        elem_size as u32,
+                    );
+                }
+                return Ok(true);
             }
         }
 
@@ -1419,6 +1530,61 @@ impl Compiler {
         val: &Expr,
         dest: usize,
     ) -> Result<bool, String> {
+        if let Expr::GetIndex(arr_expr, idx_expr) = obj {
+            if let Some(elem_ty) = self.resolve_indirect_index_elem(arr_expr) {
+                if let TypeNode::Named(ref elem_struct, _) = self.resolve_alias_type(&elem_ty) {
+                    if let Some(elem_layout) = self.struct_byte_layout(elem_struct) {
+                        if let Some(field_layout) = elem_layout.fields.iter().find(|f| f.name == field) {
+                            if let Some(kind) = self.scalar_kind_of_type(&field_layout.ty) {
+                                let scratch = std::cmp::max(self.next_reg, dest + 1);
+                                let data_ptr_reg = scratch;
+                                let idx_reg = scratch + 1;
+                                let val_reg = scratch + 2;
+                                self.compile_expr(arr_expr, data_ptr_reg)?;
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    data_ptr_reg as u8,
+                                    data_ptr_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                self.compile_expr(idx_expr, idx_reg)?;
+                                self.compile_expr(val, val_reg)?;
+                                let meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: elem_layout.size_bytes.max(1),
+                                    field_offset: field_layout.offset,
+                                    kind,
+                                    has_index: true,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    data_ptr_reg as u8,
+                                    val_reg as u8,
+                                    idx_reg as u8,
+                                    meta,
+                                );
+                                if dest != val_reg {
+                                    self.current_chunk().write_instruction(
+                                        OpCode::Move,
+                                        dest as u8,
+                                        val_reg as u8,
+                                        0,
+                                        0,
+                                    );
+                                }
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Some(access) = self.resolve_raw_field_access(obj, field) else {
             return Ok(false);
         };
@@ -1433,55 +1599,77 @@ impl Compiler {
         val: &Expr,
         dest: usize,
     ) -> Result<bool, String> {
-        if let Some(arr_ty) = self.infer_type_node(arr_expr) {
-            let resolved = self.resolve_alias_type(&arr_ty);
-            if let TypeNode::Slice(elem_ty) = resolved {
-                if let Some(kind) = self.scalar_kind_of_type(&elem_ty) {
-                    let elem_size = self.type_byte_layout(&elem_ty).map(|l| l.size).unwrap_or(8).max(1);
-                    let slice_reg = std::cmp::max(self.next_reg, dest + 1);
-                    let idx_reg = slice_reg + 1;
-                    let val_reg = slice_reg + 2;
-                    self.compile_expr(arr_expr, slice_reg)?;
-                    let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
-                        elem_size: 0,
-                        field_offset: 0,
-                        kind: RawScalarKind::Ptr,
-                        has_index: false,
-                    });
-                    self.current_chunk().write_instruction(
-                        OpCode::RawLoad,
-                        slice_reg as u8,
-                        slice_reg as u8,
-                        0,
-                        ptr_meta,
-                    );
-                    self.compile_expr(idx_expr, idx_reg)?;
-                    self.compile_expr(val, val_reg)?;
-                    let elem_meta = self.emit_raw_op_meta(RawOpMeta {
-                        elem_size,
-                        field_offset: 0,
-                        kind,
-                        has_index: true,
-                    });
-                    self.current_chunk().write_instruction(
-                        OpCode::RawStore,
-                        slice_reg as u8,
-                        val_reg as u8,
-                        idx_reg as u8,
-                        elem_meta,
-                    );
-                    if dest != val_reg {
-                        self.current_chunk().write_instruction(
-                            OpCode::Move,
-                            dest as u8,
-                            val_reg as u8,
-                            0,
-                            0,
-                        );
-                    }
-                    return Ok(true);
-                }
+        if let Some(elem_ty) = self.resolve_indirect_index_elem(arr_expr) {
+            let elem_size = self.type_byte_layout(&elem_ty).map(|l| l.size).unwrap_or(8).max(1);
+            let slice_reg = std::cmp::max(self.next_reg, dest + 1);
+            let idx_reg = slice_reg + 1;
+            let val_reg = slice_reg + 2;
+            self.compile_expr(arr_expr, slice_reg)?;
+            let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                elem_size: 0,
+                field_offset: 0,
+                kind: RawScalarKind::Ptr,
+                has_index: false,
+            });
+            self.current_chunk().write_instruction(
+                OpCode::RawLoad,
+                slice_reg as u8,
+                slice_reg as u8,
+                0,
+                ptr_meta,
+            );
+            self.compile_expr(idx_expr, idx_reg)?;
+            self.compile_expr(val, val_reg)?;
+            if let Some(kind) = self.scalar_kind_of_type(&elem_ty) {
+                let elem_meta = self.emit_raw_op_meta(RawOpMeta {
+                    elem_size,
+                    field_offset: 0,
+                    kind,
+                    has_index: true,
+                });
+                self.current_chunk().write_instruction(
+                    OpCode::RawStore,
+                    slice_reg as u8,
+                    val_reg as u8,
+                    idx_reg as u8,
+                    elem_meta,
+                );
+            } else {
+                let dst_slot = slice_reg + 3;
+                let sz_reg = slice_reg + 4;
+                self.current_chunk().write_instruction(
+                    OpCode::RawPtrAdd,
+                    dst_slot as u8,
+                    slice_reg as u8,
+                    idx_reg as u8,
+                    elem_size as u32,
+                );
+                let sz_const = self.current_chunk().add_constant(Value::number(elem_size as f64));
+                self.current_chunk().write_instruction(
+                    OpCode::LoadConst,
+                    sz_reg as u8,
+                    0,
+                    0,
+                    sz_const as u32,
+                );
+                self.current_chunk().write_instruction(
+                    OpCode::RawMemCopy,
+                    dst_slot as u8,
+                    val_reg as u8,
+                    sz_reg as u8,
+                    0,
+                );
             }
+            if dest != val_reg {
+                self.current_chunk().write_instruction(
+                    OpCode::Move,
+                    dest as u8,
+                    val_reg as u8,
+                    0,
+                    0,
+                );
+            }
+            return Ok(true);
         }
 
         let Some(access) = self.resolve_raw_index_access(arr_expr, idx_expr) else {
@@ -2172,6 +2360,101 @@ impl Compiler {
         Ok(())
     }
 
+    pub(crate) fn compile_print_arg_expr(&mut self, expr: &Expr, dest: usize) -> Result<(), String> {
+        if let Some(ty) = self.infer_type_node(expr) {
+            if self.is_raw_struct_or_ptr(&ty).as_deref() == Some("RawStr") {
+                self.compile_expr(expr, dest)?;
+                self.current_chunk()
+                    .write_instruction(OpCode::RawStrOp, dest as u8, dest as u8, 0, 2);
+                return Ok(());
+            }
+        }
+        self.compile_expr(expr, dest)
+    }
+
+    pub(crate) fn compile_fixed_array_init(
+        &mut self,
+        dest: usize,
+        elem_ty: &TypeNode,
+        count: usize,
+        items: &[Expr],
+    ) -> Result<(), String> {
+        let layout = self.type_byte_layout(elem_ty);
+        let elem_size = layout.as_ref().map(|l| l.size).unwrap_or(1).max(1);
+        let elem_align = layout.as_ref().map(|l| l.align).unwrap_or(1).clamp(1, 128);
+        let total_bytes = count.saturating_mul(elem_size).max(1);
+        self.current_chunk().write_instruction(
+            OpCode::StackAlloc,
+            dest as u8,
+            elem_align as u8,
+            0,
+            total_bytes as u32,
+        );
+        let scratch = std::cmp::max(self.next_reg, dest + 1);
+        if items.len() < count {
+            let zero_reg = scratch;
+            let len_reg = scratch + 1;
+            let zc = self.current_chunk().add_constant(Value::number(0.0));
+            let lc = self.current_chunk().add_constant(Value::number(total_bytes as f64));
+            self.current_chunk()
+                .write_instruction(OpCode::LoadConst, zero_reg as u8, 0, 0, zc as u32);
+            self.current_chunk()
+                .write_instruction(OpCode::LoadConst, len_reg as u8, 0, 0, lc as u32);
+            self.current_chunk().write_instruction(
+                OpCode::RawMemCopy,
+                dest as u8,
+                zero_reg as u8,
+                len_reg as u8,
+                1,
+            );
+        }
+        let kind_opt = self.scalar_kind_of_type(elem_ty);
+        for (i, item) in items.iter().take(count).enumerate() {
+            let idx_reg = scratch;
+            let val_reg = scratch + 1;
+            let ic = self.current_chunk().add_constant(Value::number(i as f64));
+            self.current_chunk()
+                .write_instruction(OpCode::LoadConst, idx_reg as u8, 0, 0, ic as u32);
+            self.compile_expr(item, val_reg)?;
+            if let Some(kind) = kind_opt {
+                let meta = self.emit_raw_op_meta(RawOpMeta {
+                    elem_size,
+                    field_offset: 0,
+                    kind,
+                    has_index: true,
+                });
+                self.current_chunk().write_instruction(
+                    OpCode::RawStore,
+                    dest as u8,
+                    val_reg as u8,
+                    idx_reg as u8,
+                    meta,
+                );
+            } else {
+                let dst_slot = scratch + 2;
+                let sz_reg = scratch + 3;
+                self.current_chunk().write_instruction(
+                    OpCode::RawPtrAdd,
+                    dst_slot as u8,
+                    dest as u8,
+                    idx_reg as u8,
+                    elem_size as u32,
+                );
+                let sz_c = self.current_chunk().add_constant(Value::number(elem_size as f64));
+                self.current_chunk()
+                    .write_instruction(OpCode::LoadConst, sz_reg as u8, 0, 0, sz_c as u32);
+                self.current_chunk().write_instruction(
+                    OpCode::RawMemCopy,
+                    dst_slot as u8,
+                    val_reg as u8,
+                    sz_reg as u8,
+                    0,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_compile_raw_call(
         &mut self,
         callee: &Expr,
@@ -2184,8 +2467,8 @@ impl Compiler {
         };
 
         if let Expr::Variable(ns, _) = obj.as_ref() {
-            if ns == "Memory" {
-                match method.as_str() {
+            match ns.as_str() {
+                "Memory" => match method.as_str() {
                     "alloc" | "zeroed" => {
                         let zeroed_flag = if method == "zeroed" { 1u8 } else { 0u8 };
                         let elem_size = if let Some(t) = type_args.first() {
@@ -2215,6 +2498,31 @@ impl Compiler {
                         );
                         return Ok(true);
                     }
+                    "realloc" => {
+                        if args.len() >= 2 {
+                            let elem_size = if let Some(t) = type_args.first() {
+                                self.type_byte_layout(t).map(|l| l.size).unwrap_or(1).max(1)
+                            } else {
+                                1usize
+                            };
+                            let scratch = std::cmp::max(self.next_reg, dest + 1);
+                            let old_ptr_reg = scratch;
+                            let count_reg = scratch + 1;
+                            self.compile_expr(&args[0], old_ptr_reg)?;
+                            self.compile_expr(&args[1], count_reg)?;
+                            self.current_chunk().write_instruction(
+                                OpCode::RawRealloc,
+                                dest as u8,
+                                old_ptr_reg as u8,
+                                count_reg as u8,
+                                elem_size as u32,
+                            );
+                        } else {
+                            self.current_chunk()
+                                .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                        }
+                        return Ok(true);
+                    }
                     "free" => {
                         let ptr_reg = std::cmp::max(self.next_reg, dest + 1);
                         if let Some(arg0) = args.first() {
@@ -2226,7 +2534,7 @@ impl Compiler {
                             .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
                         return Ok(true);
                     }
-                    "copy" | "set" => {
+                    "copy" | "set" | "move" => {
                         if args.len() >= 3 {
                             let r0 = std::cmp::max(self.next_reg, dest + 1);
                             let r1 = r0 + 1;
@@ -2234,7 +2542,11 @@ impl Compiler {
                             self.compile_expr(&args[0], r0)?;
                             self.compile_expr(&args[1], r1)?;
                             self.compile_expr(&args[2], r2)?;
-                            let opnd = if method == "set" { 1u32 } else { 0u32 };
+                            let opnd = match method.as_str() {
+                                "set" => 1u32,
+                                "move" => 2u32,
+                                _ => 0u32,
+                            };
                             self.current_chunk().write_instruction(
                                 OpCode::RawMemCopy,
                                 r0 as u8,
@@ -2248,13 +2560,846 @@ impl Compiler {
                         return Ok(true);
                     }
                     _ => {}
+                },
+                "String" => match method.as_str() {
+                    "concat" if args.len() >= 2 => {
+                        let scratch = std::cmp::max(self.next_reg, dest + 1);
+                        let r0 = scratch;
+                        let r1 = scratch + 1;
+                        self.compile_print_arg_expr(&args[0], r0)?;
+                        self.compile_print_arg_expr(&args[1], r1)?;
+                        self.current_chunk()
+                            .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                        self.current_chunk().write_instruction(
+                            OpCode::RawStrOp,
+                            dest as u8,
+                            r0 as u8,
+                            r1 as u8,
+                            0,
+                        );
+                        return Ok(true);
+                    }
+                    "fromSlice" if !args.is_empty() => {
+                        let scratch = std::cmp::max(self.next_reg, dest + 1);
+                        let r0 = scratch;
+                        let is_byte_slice = self
+                            .infer_type_node(&args[0])
+                            .is_some_and(|t| matches!(self.resolve_alias_type(&t), TypeNode::Slice(_)));
+                        if is_byte_slice {
+                            self.compile_expr(&args[0], r0)?;
+                            self.current_chunk()
+                                .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                            self.current_chunk().write_instruction(
+                                OpCode::RawStrOp,
+                                dest as u8,
+                                r0 as u8,
+                                0,
+                                4,
+                            );
+                        } else {
+                            self.compile_print_arg_expr(&args[0], r0)?;
+                            self.current_chunk()
+                                .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                            self.current_chunk().write_instruction(
+                                OpCode::RawStrOp,
+                                dest as u8,
+                                r0 as u8,
+                                0,
+                                1,
+                            );
+                        }
+                        return Ok(true);
+                    }
+                    _ => {}
+                },
+                "Arena" if method == "new" => {
+                    let scratch = std::cmp::max(self.next_reg, dest + 1);
+                    let slab_reg = scratch;
+                    if let Some(arg0) = args.first() {
+                        self.compile_expr(arg0, slab_reg)?;
+                    } else {
+                        let c = self.current_chunk().add_constant(Value::number(4096.0));
+                        self.current_chunk()
+                            .write_instruction(OpCode::LoadConst, slab_reg as u8, 0, 0, c as u32);
+                    }
+                    self.current_chunk()
+                        .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 32);
+                    self.current_chunk().write_instruction(
+                        OpCode::RawArenaOp,
+                        dest as u8,
+                        slab_reg as u8,
+                        0,
+                        pack_raw_pool_op(0, 8, 1),
+                    );
+                    return Ok(true);
                 }
+                "FixedBuffer" if method == "init" => {
+                    let scratch = std::cmp::max(self.next_reg, dest + 1);
+                    if args.len() >= 2 {
+                        let ptr_reg = scratch;
+                        let len_reg = scratch + 1;
+                        self.compile_expr(&args[0], ptr_reg)?;
+                        self.compile_expr(&args[1], len_reg)?;
+                        self.current_chunk()
+                            .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                        self.current_chunk().write_instruction(
+                            OpCode::RawFixedBufOp,
+                            dest as u8,
+                            ptr_reg as u8,
+                            len_reg as u8,
+                            pack_raw_pool_op(1, 1, 1),
+                        );
+                    } else if let Some(arg0) = args.first() {
+                        let arg_ty = self.infer_type_node(arg0).map(|t| self.resolve_alias_type(&t));
+                        if let Some(TypeNode::FixedArray(elem_ty, fixed_len)) = arg_ty {
+                            let elem_sz = self.type_byte_layout(&elem_ty).map(|l| l.size).unwrap_or(1).max(1);
+                            let total = fixed_len.saturating_mul(elem_sz);
+                            let ptr_reg = scratch;
+                            let len_reg = scratch + 1;
+                            self.compile_expr(arg0, ptr_reg)?;
+                            let lc = self.current_chunk().add_constant(Value::number(total as f64));
+                            self.current_chunk()
+                                .write_instruction(OpCode::LoadConst, len_reg as u8, 0, 0, lc as u32);
+                            self.current_chunk()
+                                .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                            self.current_chunk().write_instruction(
+                                OpCode::RawFixedBufOp,
+                                dest as u8,
+                                ptr_reg as u8,
+                                len_reg as u8,
+                                pack_raw_pool_op(1, 1, 1),
+                            );
+                        } else {
+                            let slice_reg = scratch;
+                            self.compile_expr(arg0, slice_reg)?;
+                            self.current_chunk()
+                                .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                            self.current_chunk().write_instruction(
+                                OpCode::RawFixedBufOp,
+                                dest as u8,
+                                slice_reg as u8,
+                                0,
+                                pack_raw_pool_op(0, 1, 1),
+                            );
+                        }
+                    }
+                    return Ok(true);
+                }
+                "RawVec" => match method.as_str() {
+                    "init" | "withCapacity" => {
+                        let scratch = std::cmp::max(self.next_reg, dest + 1);
+                        let elem_size = type_args
+                            .first()
+                            .and_then(|t| self.type_byte_layout(t))
+                            .map(|l| l.size)
+                            .unwrap_or(8)
+                            .max(1);
+                        self.current_chunk()
+                            .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 24);
+                        let z_reg = scratch;
+                        let sz_reg = scratch + 1;
+                        let zc = self.current_chunk().add_constant(Value::number(0.0));
+                        let szc = self.current_chunk().add_constant(Value::number(24.0));
+                        self.current_chunk()
+                            .write_instruction(OpCode::LoadConst, z_reg as u8, 0, 0, zc as u32);
+                        self.current_chunk()
+                            .write_instruction(OpCode::LoadConst, sz_reg as u8, 0, 0, szc as u32);
+                        self.current_chunk().write_instruction(
+                            OpCode::RawMemCopy,
+                            dest as u8,
+                            z_reg as u8,
+                            sz_reg as u8,
+                            1,
+                        );
+                        if method == "withCapacity" {
+                            if let Some(arg0) = args.first() {
+                                let cap_reg = scratch;
+                                let ptr_reg = scratch + 1;
+                                let z2_reg = scratch + 2;
+                                let eq_reg = scratch + 3;
+                                self.compile_expr(arg0, cap_reg)?;
+                                let z2c = self.current_chunk().add_constant(Value::number(0.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    z2_reg as u8,
+                                    0,
+                                    0,
+                                    z2c as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Greater,
+                                    eq_reg as u8,
+                                    cap_reg as u8,
+                                    z2_reg as u8,
+                                    0,
+                                );
+                                let j_skip = self.emit_jump(OpCode::JumpIfFalse, eq_reg);
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawAlloc,
+                                    ptr_reg as u8,
+                                    cap_reg as u8,
+                                    0,
+                                    elem_size as u32,
+                                );
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    dest as u8,
+                                    ptr_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                let cap_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 16,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    dest as u8,
+                                    cap_reg as u8,
+                                    0,
+                                    cap_meta,
+                                );
+                                self.patch_jump(j_skip);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    _ => {}
+                },
+                "DebugAllocator" => {
+                    let subop = match method.as_str() {
+                        "leakCount" => Some(0u32),
+                        "liveBytes" => Some(1u32),
+                        "reset" => Some(2u32),
+                        _ => None,
+                    };
+                    if let Some(op) = subop {
+                        self.current_chunk()
+                            .write_instruction(OpCode::RawDebugOp, dest as u8, 0, 0, op);
+                        return Ok(true);
+                    }
+                }
+                _ => {}
             }
         }
 
-        // Direct static dispatch for methods defined on unmanaged raw structs.
+        // Instance method lowering for built-in manual containers/allocators & unmanaged structs.
         if let Some(obj_ty) = self.infer_type_node(obj) {
             if let Some(s_name) = self.is_raw_struct_or_ptr(&obj_ty) {
+                match s_name.as_str() {
+                    "RawStr" => match method.as_str() {
+                        "asStr" => {
+                            let recv_reg = std::cmp::max(self.next_reg, dest + 1);
+                            self.compile_expr(obj, recv_reg)?;
+                            self.current_chunk().write_instruction(
+                                OpCode::RawStrOp,
+                                dest as u8,
+                                recv_reg as u8,
+                                0,
+                                2,
+                            );
+                            return Ok(true);
+                        }
+                        "free" => {
+                            let recv_reg = std::cmp::max(self.next_reg, dest + 1);
+                            self.compile_expr(obj, recv_reg)?;
+                            self.current_chunk().write_instruction(
+                                OpCode::RawStrOp,
+                                dest as u8,
+                                recv_reg as u8,
+                                0,
+                                3,
+                            );
+                            self.current_chunk()
+                                .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                            return Ok(true);
+                        }
+                        _ => {}
+                    },
+                    "Arena" => match method.as_str() {
+                        "alloc" => {
+                            let (elem_size, elem_align) = if let Some(t) = type_args.first() {
+                                let l = self.type_byte_layout(t);
+                                (
+                                    l.as_ref().map(|v| v.size).unwrap_or(1).max(1),
+                                    l.as_ref().map(|v| v.align).unwrap_or(8).clamp(1, 16),
+                                )
+                            } else {
+                                (1usize, 8usize)
+                            };
+                            let scratch = std::cmp::max(self.next_reg, dest + 1);
+                            let arena_reg = scratch;
+                            let count_reg = scratch + 1;
+                            self.compile_expr(obj, arena_reg)?;
+                            if let Some(arg0) = args.first() {
+                                self.compile_expr(arg0, count_reg)?;
+                            } else {
+                                let c = self.current_chunk().add_constant(Value::number(1.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    count_reg as u8,
+                                    0,
+                                    0,
+                                    c as u32,
+                                );
+                            }
+                            self.current_chunk().write_instruction(
+                                OpCode::RawArenaOp,
+                                dest as u8,
+                                arena_reg as u8,
+                                count_reg as u8,
+                                pack_raw_pool_op(1, elem_align as u8, elem_size as u32),
+                            );
+                            return Ok(true);
+                        }
+                        "reset" | "destroy" => {
+                            let subop = if method == "reset" { 2u8 } else { 3u8 };
+                            let arena_reg = std::cmp::max(self.next_reg, dest + 1);
+                            self.compile_expr(obj, arena_reg)?;
+                            self.current_chunk().write_instruction(
+                                OpCode::RawArenaOp,
+                                dest as u8,
+                                arena_reg as u8,
+                                0,
+                                pack_raw_pool_op(subop, 8, 1),
+                            );
+                            self.current_chunk()
+                                .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                            return Ok(true);
+                        }
+                        _ => {}
+                    },
+                    "FixedBuffer" => match method.as_str() {
+                        "alloc" => {
+                            let (elem_size, elem_align) = if let Some(t) = type_args.first() {
+                                let l = self.type_byte_layout(t);
+                                (
+                                    l.as_ref().map(|v| v.size).unwrap_or(1).max(1),
+                                    l.as_ref().map(|v| v.align).unwrap_or(1).clamp(1, 16),
+                                )
+                            } else {
+                                (1usize, 0usize)
+                            };
+                            let scratch = std::cmp::max(self.next_reg, dest + 1);
+                            let fb_reg = scratch;
+                            let count_reg = scratch + 1;
+                            self.compile_expr(obj, fb_reg)?;
+                            if let Some(arg0) = args.first() {
+                                self.compile_expr(arg0, count_reg)?;
+                            } else {
+                                let c = self.current_chunk().add_constant(Value::number(1.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    count_reg as u8,
+                                    0,
+                                    0,
+                                    c as u32,
+                                );
+                            }
+                            self.current_chunk().write_instruction(
+                                OpCode::RawFixedBufOp,
+                                dest as u8,
+                                fb_reg as u8,
+                                count_reg as u8,
+                                pack_raw_pool_op(2, elem_align as u8, elem_size as u32),
+                            );
+                            return Ok(true);
+                        }
+                        "reset" => {
+                            let fb_reg = std::cmp::max(self.next_reg, dest + 1);
+                            self.compile_expr(obj, fb_reg)?;
+                            self.current_chunk().write_instruction(
+                                OpCode::RawFixedBufOp,
+                                dest as u8,
+                                fb_reg as u8,
+                                0,
+                                pack_raw_pool_op(3, 1, 1),
+                            );
+                            self.current_chunk()
+                                .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                            return Ok(true);
+                        }
+                        _ => {}
+                    },
+                    "RawVec" => {
+                        let inner_ty = self.unwrap_pointer_target(&obj_ty).unwrap_or(obj_ty.clone());
+                        let elem_ty = match self.resolve_alias_type(&inner_ty) {
+                            TypeNode::Named(_, targs) => targs
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeNode::Primitive(PrimitiveType::I64)),
+                            _ => TypeNode::Primitive(PrimitiveType::I64),
+                        };
+                        let elem_layout = self.type_byte_layout(&elem_ty);
+                        let elem_size = elem_layout.as_ref().map(|l| l.size).unwrap_or(8).max(1);
+                        let elem_align = elem_layout.as_ref().map(|l| l.align).unwrap_or(8).clamp(1, 128);
+                        let elem_kind = self.scalar_kind_of_type(&elem_ty);
+                        let scratch = std::cmp::max(self.next_reg, dest + 1);
+
+                        match method.as_str() {
+                            "push" if !args.is_empty() => {
+                                let v_reg = scratch;
+                                let item_reg = scratch + 1;
+                                let r_ptr = scratch + 2;
+                                let r_len = scratch + 3;
+                                let r_cap = scratch + 4;
+                                let r_tmp = scratch + 5;
+                                let r_cond = scratch + 6;
+                                self.compile_expr(obj, v_reg)?;
+                                self.compile_expr(&args[0], item_reg)?;
+
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                let len_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 8,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                let cap_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 16,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_ptr as u8,
+                                    v_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_len as u8,
+                                    v_reg as u8,
+                                    0,
+                                    len_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_cap as u8,
+                                    v_reg as u8,
+                                    0,
+                                    cap_meta,
+                                );
+
+                                self.current_chunk().write_instruction(
+                                    OpCode::Equal,
+                                    r_cond as u8,
+                                    r_len as u8,
+                                    r_cap as u8,
+                                    0,
+                                );
+                                let j_no_grow = self.emit_jump(OpCode::JumpIfFalse, r_cond);
+
+                                // Compute new_cap = cap == 0 ? 8 : cap * 2
+                                let c0 = self.current_chunk().add_constant(Value::number(0.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_tmp as u8,
+                                    0,
+                                    0,
+                                    c0 as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Equal,
+                                    r_cond as u8,
+                                    r_cap as u8,
+                                    r_tmp as u8,
+                                    0,
+                                );
+                                let j_not_empty = self.emit_jump(OpCode::JumpIfFalse, r_cond);
+                                let c8 = self.current_chunk().add_constant(Value::number(8.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_cap as u8,
+                                    0,
+                                    0,
+                                    c8 as u32,
+                                );
+                                let j_after_cap = self.emit_jump(OpCode::Jump, 0);
+                                self.patch_jump(j_not_empty);
+                                let c2 = self.current_chunk().add_constant(Value::number(2.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_tmp as u8,
+                                    0,
+                                    0,
+                                    c2 as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Mul,
+                                    r_cap as u8,
+                                    r_cap as u8,
+                                    r_tmp as u8,
+                                    0,
+                                );
+                                self.patch_jump(j_after_cap);
+
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawRealloc,
+                                    r_ptr as u8,
+                                    r_ptr as u8,
+                                    r_cap as u8,
+                                    elem_size as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    v_reg as u8,
+                                    r_ptr as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    v_reg as u8,
+                                    r_cap as u8,
+                                    0,
+                                    cap_meta,
+                                );
+                                self.patch_jump(j_no_grow);
+
+                                if let Some(kind) = elem_kind {
+                                    let slot_meta = self.emit_raw_op_meta(RawOpMeta {
+                                        elem_size,
+                                        field_offset: 0,
+                                        kind,
+                                        has_index: true,
+                                    });
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawStore,
+                                        r_ptr as u8,
+                                        item_reg as u8,
+                                        r_len as u8,
+                                        slot_meta,
+                                    );
+                                } else {
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawPtrAdd,
+                                        r_tmp as u8,
+                                        r_ptr as u8,
+                                        r_len as u8,
+                                        elem_size as u32,
+                                    );
+                                    let sz_c = self
+                                        .current_chunk()
+                                        .add_constant(Value::number(elem_size as f64));
+                                    self.current_chunk().write_instruction(
+                                        OpCode::LoadConst,
+                                        r_cap as u8,
+                                        0,
+                                        0,
+                                        sz_c as u32,
+                                    );
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawMemCopy,
+                                        r_tmp as u8,
+                                        item_reg as u8,
+                                        r_cap as u8,
+                                        0,
+                                    );
+                                }
+
+                                let c1 = self.current_chunk().add_constant(Value::number(1.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_tmp as u8,
+                                    0,
+                                    0,
+                                    c1 as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Add,
+                                    r_len as u8,
+                                    r_len as u8,
+                                    r_tmp as u8,
+                                    0,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    v_reg as u8,
+                                    r_len as u8,
+                                    0,
+                                    len_meta,
+                                );
+                                self.current_chunk()
+                                    .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                                return Ok(true);
+                            }
+                            "pop" => {
+                                let v_reg = scratch;
+                                let r_ptr = scratch + 1;
+                                let r_len = scratch + 2;
+                                let r_one = scratch + 3;
+                                self.compile_expr(obj, v_reg)?;
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                let len_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 8,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_len as u8,
+                                    v_reg as u8,
+                                    0,
+                                    len_meta,
+                                );
+                                let c0 = self.current_chunk().add_constant(Value::number(0.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_one as u8,
+                                    0,
+                                    0,
+                                    c0 as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Greater,
+                                    r_ptr as u8,
+                                    r_len as u8,
+                                    r_one as u8,
+                                    0,
+                                );
+                                let j_non_empty = self.emit_jump(OpCode::JumpIfFalse, r_ptr);
+                                let j_do_pop = self.emit_jump(OpCode::Jump, 0);
+
+                                self.patch_jump(j_non_empty);
+                                self.current_chunk()
+                                    .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                                let j_done = self.emit_jump(OpCode::Jump, 0);
+
+                                self.patch_jump(j_do_pop);
+                                let c1 = self.current_chunk().add_constant(Value::number(1.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    r_one as u8,
+                                    0,
+                                    0,
+                                    c1 as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::Sub,
+                                    r_len as u8,
+                                    r_len as u8,
+                                    r_one as u8,
+                                    0,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    v_reg as u8,
+                                    r_len as u8,
+                                    0,
+                                    len_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_ptr as u8,
+                                    v_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                if let Some(kind) = elem_kind {
+                                    let slot_meta = self.emit_raw_op_meta(RawOpMeta {
+                                        elem_size,
+                                        field_offset: 0,
+                                        kind,
+                                        has_index: true,
+                                    });
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawLoad,
+                                        dest as u8,
+                                        r_ptr as u8,
+                                        r_len as u8,
+                                        slot_meta,
+                                    );
+                                } else {
+                                    self.current_chunk().write_instruction(
+                                        OpCode::StackAlloc,
+                                        dest as u8,
+                                        elem_align as u8,
+                                        0,
+                                        elem_size as u32,
+                                    );
+                                    let src_slot = scratch + 4;
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawPtrAdd,
+                                        src_slot as u8,
+                                        r_ptr as u8,
+                                        r_len as u8,
+                                        elem_size as u32,
+                                    );
+                                    let sz_c = self
+                                        .current_chunk()
+                                        .add_constant(Value::number(elem_size as f64));
+                                    self.current_chunk().write_instruction(
+                                        OpCode::LoadConst,
+                                        r_one as u8,
+                                        0,
+                                        0,
+                                        sz_c as u32,
+                                    );
+                                    self.current_chunk().write_instruction(
+                                        OpCode::RawMemCopy,
+                                        dest as u8,
+                                        src_slot as u8,
+                                        r_one as u8,
+                                        0,
+                                    );
+                                }
+                                self.patch_jump(j_done);
+                                return Ok(true);
+                            }
+                            "clear" => {
+                                let v_reg = scratch;
+                                let z_reg = scratch + 1;
+                                self.compile_expr(obj, v_reg)?;
+                                let zc = self.current_chunk().add_constant(Value::number(0.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    z_reg as u8,
+                                    0,
+                                    0,
+                                    zc as u32,
+                                );
+                                let len_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 8,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    v_reg as u8,
+                                    z_reg as u8,
+                                    0,
+                                    len_meta,
+                                );
+                                self.current_chunk()
+                                    .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                                return Ok(true);
+                            }
+                            "free" => {
+                                let v_reg = scratch;
+                                let r_ptr = scratch + 1;
+                                let z_reg = scratch + 2;
+                                let sz_reg = scratch + 3;
+                                self.compile_expr(obj, v_reg)?;
+                                let ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_ptr as u8,
+                                    v_reg as u8,
+                                    0,
+                                    ptr_meta,
+                                );
+                                self.current_chunk()
+                                    .write_instruction(OpCode::RawFree, r_ptr as u8, 0, 0, 0);
+                                let zc = self.current_chunk().add_constant(Value::number(0.0));
+                                let szc = self.current_chunk().add_constant(Value::number(24.0));
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    z_reg as u8,
+                                    0,
+                                    0,
+                                    zc as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::LoadConst,
+                                    sz_reg as u8,
+                                    0,
+                                    0,
+                                    szc as u32,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawMemCopy,
+                                    v_reg as u8,
+                                    z_reg as u8,
+                                    sz_reg as u8,
+                                    1,
+                                );
+                                self.current_chunk()
+                                    .write_instruction(OpCode::LoadNull, dest as u8, 0, 0, 0);
+                                return Ok(true);
+                            }
+                            "asSlice" => {
+                                let v_reg = scratch;
+                                let r_ptr = scratch + 1;
+                                let r_len = scratch + 2;
+                                self.compile_expr(obj, v_reg)?;
+                                let vec_ptr_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 0,
+                                    kind: RawScalarKind::Ptr,
+                                    has_index: false,
+                                });
+                                let vec_len_meta = self.emit_raw_op_meta(RawOpMeta {
+                                    elem_size: 0,
+                                    field_offset: 8,
+                                    kind: RawScalarKind::U64,
+                                    has_index: false,
+                                });
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_ptr as u8,
+                                    v_reg as u8,
+                                    0,
+                                    vec_ptr_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawLoad,
+                                    r_len as u8,
+                                    v_reg as u8,
+                                    0,
+                                    vec_len_meta,
+                                );
+                                self.current_chunk()
+                                    .write_instruction(OpCode::StackAlloc, dest as u8, 8, 0, 16);
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    dest as u8,
+                                    r_ptr as u8,
+                                    0,
+                                    vec_ptr_meta,
+                                );
+                                self.current_chunk().write_instruction(
+                                    OpCode::RawStore,
+                                    dest as u8,
+                                    r_len as u8,
+                                    0,
+                                    vec_len_meta,
+                                );
+                                return Ok(true);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+
                 let found_method = self
                     .raw_struct_methods
                     .borrow()

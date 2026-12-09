@@ -154,7 +154,13 @@ pub enum EirInst {
     },
     PtrAdd { dest: usize, base: usize, index: usize, elem_size: usize },
     MemCopy { dst: usize, src: usize, bytes: usize },
+    MemMove { dst: usize, src: usize, bytes: usize },
     MemSet { dst: usize, val: usize, bytes: usize },
+    RawRealloc { dest: usize, old_ptr: usize, count: usize, elem_size: usize },
+    RawStrOp { dest: usize, arg0: usize, arg1: usize, subop: u32 },
+    RawArenaOp { dest: usize, arg0: usize, arg1: usize, operand: u32 },
+    RawFixedBufOp { dest: usize, arg0: usize, arg1: usize, operand: u32 },
+    RawDebugOp { dest: usize, subop: u32 },
     DefineStruct {
         name: String,
         fields: Vec<String>,

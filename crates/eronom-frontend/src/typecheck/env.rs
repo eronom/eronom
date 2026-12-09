@@ -113,7 +113,7 @@ impl TypeEnv {
             "alloc".to_string(),
             TypeNode::Function {
                 params: vec![usize_ty.clone()],
-                return_type: Box::new(ptr_void.clone()),
+                return_type: Box::new(TypeNode::Nullable(Box::new(ptr_void.clone()))),
             },
         );
         fixed_buf_methods.insert(
@@ -123,7 +123,14 @@ impl TypeEnv {
                 return_type: Box::new(void_ty.clone()),
             },
         );
-        env.define_struct("FixedBuffer".to_string(), vec![]);
+        env.define_struct(
+            "FixedBuffer".to_string(),
+            vec![
+                ("ptr".to_string(), ptr_u8.clone()),
+                ("len".to_string(), usize_ty.clone()),
+                ("offset".to_string(), usize_ty.clone()),
+            ],
+        );
         env.struct_methods.insert("FixedBuffer".to_string(), fixed_buf_methods);
         env.define_var(
             "FixedBuffer".to_string(),
@@ -135,6 +142,104 @@ impl TypeEnv {
                 },
                 optional: false,
             }]),
+        );
+
+        let any_ty = TypeNode::Primitive(PrimitiveType::Any);
+        let mut raw_vec_methods = HashMap::new();
+        raw_vec_methods.insert(
+            "push".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone()],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        raw_vec_methods.insert(
+            "pop".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(any_ty.clone()),
+            },
+        );
+        raw_vec_methods.insert(
+            "clear".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        raw_vec_methods.insert(
+            "free".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+        raw_vec_methods.insert(
+            "asSlice".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(TypeNode::Slice(Box::new(any_ty.clone()))),
+            },
+        );
+        env.define_struct(
+            "RawVec".to_string(),
+            vec![
+                ("ptr".to_string(), ptr_void.clone()),
+                ("len".to_string(), usize_ty.clone()),
+                ("cap".to_string(), usize_ty.clone()),
+            ],
+        );
+        env.struct_methods.insert("RawVec".to_string(), raw_vec_methods);
+        env.define_var(
+            "RawVec".to_string(),
+            TypeNode::Object(vec![
+                crate::frontend::ast::PropertySignature {
+                    name: "init".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![],
+                        return_type: Box::new(TypeNode::Named("RawVec".to_string(), vec![any_ty.clone()])),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "withCapacity".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![usize_ty.clone()],
+                        return_type: Box::new(TypeNode::Named("RawVec".to_string(), vec![any_ty])),
+                    },
+                    optional: false,
+                },
+            ]),
+        );
+
+        env.define_var(
+            "DebugAllocator".to_string(),
+            TypeNode::Object(vec![
+                crate::frontend::ast::PropertySignature {
+                    name: "leakCount".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![],
+                        return_type: Box::new(usize_ty.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "liveBytes".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![],
+                        return_type: Box::new(usize_ty.clone()),
+                    },
+                    optional: false,
+                },
+                crate::frontend::ast::PropertySignature {
+                    name: "reset".to_string(),
+                    ty: TypeNode::Function {
+                        params: vec![],
+                        return_type: Box::new(void_ty.clone()),
+                    },
+                    optional: false,
+                },
+            ]),
         );
 
         env.define_var(
@@ -213,7 +318,10 @@ impl TypeEnv {
                 crate::frontend::ast::PropertySignature {
                     name: "fromSlice".to_string(),
                     ty: TypeNode::Function {
-                        params: vec![str_ty],
+                        params: vec![TypeNode::Union(vec![
+                            str_ty,
+                            TypeNode::Slice(Box::new(TypeNode::Primitive(PrimitiveType::U8))),
+                        ])],
                         return_type: Box::new(TypeNode::Named("RawStr".to_string(), vec![])),
                     },
                     optional: false,

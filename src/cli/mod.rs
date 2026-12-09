@@ -11,6 +11,7 @@ pub use init::init_project;
 pub use build::build_project;
 
 pub const ROOT_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::concat_params!(eronom_clap::params!(
+    "--debug-alloc  Enable manual memory leak, double-free, and UAF tracking",
     "-v, --version  Print version information",
     "-h, --help     Print help information",
 ));

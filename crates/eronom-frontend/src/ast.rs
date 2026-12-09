@@ -213,6 +213,34 @@ impl TypeNode {
         if let Some(inner) = s.strip_suffix('?') {
             return TypeNode::Nullable(Box::new(Self::from_type_str(inner)));
         }
+        if let Some(lt) = s.find('<') {
+            if s.ends_with('>') {
+                let base = s[..lt].trim();
+                let args_str = &s[lt + 1..s.len() - 1];
+                let mut args = Vec::new();
+                let mut depth = 0usize;
+                let mut start = 0usize;
+                for (i, ch) in args_str.char_indices() {
+                    match ch {
+                        '<' | '[' | '(' => depth += 1,
+                        '>' | ']' | ')' => depth = depth.saturating_sub(1),
+                        ',' if depth == 0 => {
+                            let part = args_str[start..i].trim();
+                            if !part.is_empty() {
+                                args.push(Self::from_type_str(part));
+                            }
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let tail = args_str[start..].trim();
+                if !tail.is_empty() {
+                    args.push(Self::from_type_str(tail));
+                }
+                return TypeNode::Named(base.to_string(), args);
+            }
+        }
         Self::from_ident(s)
     }
 }

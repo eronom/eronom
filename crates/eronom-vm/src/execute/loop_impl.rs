@@ -491,8 +491,43 @@ impl VM {
                             dst_val,
                             src_or_val,
                             bytes_val,
-                            instruction.operand == 1,
+                            instruction.operand,
                         )?;
+                    }
+                    OpCode::RawRealloc => {
+                        let old_val = *frame_slots.add(instruction.rb as usize);
+                        let count_val = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_realloc_op(
+                            old_val,
+                            count_val,
+                            instruction.operand as usize,
+                        )?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawStrOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_str_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawArenaOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_arena_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawFixedBufOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_fb_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawDebugOp => {
+                        let val = Self::raw_debug_op(instruction.operand);
+                        *frame_slots.add(instruction.ra as usize) = val;
                     }
                     _ => {}
                 }

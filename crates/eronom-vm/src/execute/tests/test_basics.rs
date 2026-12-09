@@ -693,3 +693,233 @@ fn test_raw_pointer_vm_and_jit_parity() {
         gc_free_all();
     }
 }
+
+#[test]
+fn test_allocators_containers_and_debug_alloc_parity() {
+    struct DebugAllocGuard;
+    impl Drop for DebugAllocGuard {
+        fn drop(&mut self) {
+            eronom_core::debug_alloc::set_enabled(false);
+            eronom_core::debug_alloc::reset();
+        }
+    }
+
+    let source = r#"
+        import { pageSize, alignForward } from "std/mem"
+
+        struct Item {
+            id: i32,
+            val: i64,
+        }
+
+        let mut out_greeting = "";
+        let mut out_from_slice = "";
+        let mut out_arena_sum = 0;
+        let mut out_arena_reused = 0;
+        let mut out_fb_oom = false;
+        let mut out_fb_reset_val = 0;
+        let mut out_vec_len = 0;
+        let mut out_vec_sum = 0;
+        let mut out_vec_pop = 0;
+        let mut out_item_id = 0;
+        let mut out_realloc_ok = false;
+        let mut out_move_ok = false;
+        let mut out_leaks = 999;
+
+        raw {
+            DebugAllocator.reset();
+
+            let msg: RawStr = String.concat("hello ", "eronom");
+            out_greeting = msg.asStr();
+            msg.free();
+
+            let bytes: *u8 = Memory.alloc(5);
+            defer Memory.free(bytes);
+            bytes[0] = 65; // 'A'
+            bytes[1] = 66; // 'B'
+            bytes[2] = 67; // 'C'
+            bytes[3] = 68; // 'D'
+            bytes[4] = 69; // 'E'
+            Memory.move(bytes + 1, bytes, 3); // "AABCE"
+            if (bytes[0] == 65 && bytes[1] == 65 && bytes[2] == 66 && bytes[3] == 67) {
+                out_move_ok = true;
+            }
+            let slice_str: RawStr = String.fromSlice(bytes[0..4]);
+            out_from_slice = slice_str.asStr();
+            slice_str.free();
+
+            // Memory.realloc growth preserving existing contents
+            let mut rbuf: *i32 = Memory.alloc<i32>(2);
+            rbuf[0] = 11;
+            rbuf[1] = 22;
+            rbuf = Memory.realloc<i32>(rbuf, 4);
+            rbuf[2] = 33;
+            rbuf[3] = 44;
+            if (rbuf[0] == 11 && rbuf[1] == 22 && rbuf[2] == 33 && rbuf[3] == 44) {
+                out_realloc_ok = true;
+            }
+            Memory.free(rbuf);
+
+            // Arena slab chaining, reset, and destroy
+            let mut arena: Arena = Arena.new(64);
+            let a1: *i64 = arena.alloc<i64>(6); // 48 bytes
+            a1[0] = 100;
+            a1[5] = 200;
+            let a2: *i64 = arena.alloc<i64>(6); // triggers chained slab
+            a2[0] = 300;
+            out_arena_sum = a1[0] + a1[5] + a2[0];
+            arena.reset();
+            let a3: *i64 = arena.alloc<i64>(2);
+            a3[0] = 777;
+            out_arena_reused = a3[0];
+            arena.destroy();
+
+            // FixedBuffer stack backing + OOM null return + reset
+            let mut stack_buf: [16]u8 = [];
+            let mut fb: FixedBuffer = FixedBuffer.init(stack_buf);
+            let p1: ?*i64 = fb.alloc<i64>(1);
+            let p2: ?*i64 = fb.alloc<i64>(1);
+            let p3: ?*i64 = fb.alloc<i64>(1);
+            if (p3 == null) {
+                out_fb_oom = true;
+            }
+            fb.reset();
+            let p4: ?*i64 = fb.alloc<i64>(1);
+            if (p4 != null) {
+                *p4 = 909;
+                out_fb_reset_val = *p4;
+            }
+
+            // RawVec<i32> dynamic growth, indexing, pop, and free
+            let mut vec: RawVec<i32> = RawVec.withCapacity<i32>(2);
+            vec.push(10);
+            vec.push(20);
+            vec.push(30);
+            vec.push(40);
+            vec[1] = 25;
+            out_vec_len = vec.len;
+            out_vec_sum = vec[0] + vec[1] + vec[2];
+            out_vec_pop = vec.pop();
+            vec.free();
+
+            // RawVec<Item> with unmanaged struct elements
+            let mut items: RawVec<Item> = RawVec.init<Item>();
+            let item0: Item = Item { id: 55, val: 1234 };
+            items.push(item0);
+            out_item_id = items[0].id;
+            items.free();
+        }
+        out_leaks = DebugAllocator.leakCount();
+        let mem_page = pageSize();
+        let mem_aligned = alignForward(13, 8);
+    "#;
+
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DebugAllocGuard;
+    crate::jit::init_jit_hooks();
+
+    for (use_jit, threshold) in [(false, 20usize), (true, 0usize)] {
+        crate::jit::reset_jit_state();
+        gc_free_all();
+        eronom_core::debug_alloc::set_enabled(true);
+        eronom_core::debug_alloc::reset();
+
+        let std_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../std/mem.er");
+        let _ = std_path;
+        let stmts = {
+            let tokens = crate::frontend::lex(source);
+            let mut parser = crate::frontend::Parser::new(tokens);
+            let parsed = parser.parse().unwrap();
+            // Filter std/mem import locally for unit parse or resolve against workspace root.
+            let root_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let tmp = std::env::temp_dir().join("eronom_phase6_vm_jit_test.er");
+            let rewritten = source.replace(
+                "import { pageSize, alignForward } from \"std/mem\"",
+                &format!(
+                    "import {{ pageSize, alignForward }} from \"{}\"",
+                    root_dir.join("std/mem.er").display()
+                ),
+            );
+            std::fs::write(&tmp, &rewritten).unwrap();
+            let resolved = crate::frontend::parse_and_resolve_imports(&tmp).unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            let _ = parsed;
+            resolved
+        };
+
+        let function = Compiler::new().compile(&stmts).unwrap();
+        let mut vm = VM::new();
+        vm.use_jit = use_jit;
+        vm.jit_threshold = threshold;
+        vm.run(function).unwrap();
+
+        assert_eq!(vm.get_global("out_greeting").unwrap().as_str().unwrap(), "hello eronom");
+        assert_eq!(vm.get_global("out_from_slice").unwrap().as_str().unwrap(), "AABC");
+        assert!(vm.get_global("out_realloc_ok").unwrap().as_boolean());
+        assert!(vm.get_global("out_move_ok").unwrap().as_boolean());
+        assert_eq!(vm.get_global("out_arena_sum").unwrap().as_number(), 600.0);
+        assert_eq!(vm.get_global("out_arena_reused").unwrap().as_number(), 777.0);
+        assert!(vm.get_global("out_fb_oom").unwrap().as_boolean());
+        assert_eq!(vm.get_global("out_fb_reset_val").unwrap().as_number(), 909.0);
+        assert_eq!(vm.get_global("out_vec_len").unwrap().as_number(), 4.0);
+        assert_eq!(vm.get_global("out_vec_sum").unwrap().as_number(), 65.0);
+        assert_eq!(vm.get_global("out_vec_pop").unwrap().as_number(), 40.0);
+        assert_eq!(vm.get_global("out_item_id").unwrap().as_number(), 55.0);
+        assert_eq!(vm.get_global("out_leaks").unwrap().as_number(), 0.0);
+        assert_eq!(vm.get_global("mem_page").unwrap().as_number(), 4096.0);
+        assert_eq!(vm.get_global("mem_aligned").unwrap().as_number(), 16.0);
+
+        // Verify DebugAllocator catches leak, double-free, and use-after-free cleanly.
+        eronom_core::debug_alloc::reset();
+        let leak_src = r#"
+            raw {
+                let p: *i32 = Memory.alloc<i32>(4);
+                p[0] = 1;
+            }
+        "#;
+        let leak_stmts = crate::frontend::Parser::new(crate::frontend::lex(leak_src)).parse().unwrap();
+        let leak_fn = Compiler::new().compile(&leak_stmts).unwrap();
+        let mut leak_vm = VM::new();
+        leak_vm.use_jit = use_jit;
+        leak_vm.jit_threshold = threshold;
+        leak_vm.run(leak_fn).unwrap();
+        assert_eq!(eronom_core::debug_alloc::live_count(), 1);
+
+        eronom_core::debug_alloc::reset();
+        let df_src = r#"
+            raw {
+                let p: *i32 = Memory.alloc<i32>(2);
+                Memory.free(p);
+                Memory.free(p);
+            }
+        "#;
+        let df_stmts = crate::frontend::Parser::new(crate::frontend::lex(df_src)).parse().unwrap();
+        let df_fn = Compiler::new().compile(&df_stmts).unwrap();
+        let mut df_vm = VM::new();
+        df_vm.use_jit = use_jit;
+        df_vm.jit_threshold = threshold;
+        let df_err = df_vm.run(df_fn).expect_err("Expected double-free detection");
+        assert!(df_err.contains("double-free"), "Got: {}", df_err);
+
+        eronom_core::debug_alloc::reset();
+        let uaf_src = r#"
+            raw {
+                let p: *i32 = Memory.alloc<i32>(2);
+                p[0] = 9;
+                Memory.free(p);
+                let _x: i32 = p[0];
+            }
+        "#;
+        let uaf_stmts = crate::frontend::Parser::new(crate::frontend::lex(uaf_src)).parse().unwrap();
+        let uaf_fn = Compiler::new().compile(&uaf_stmts).unwrap();
+        let mut uaf_vm = VM::new();
+        uaf_vm.use_jit = use_jit;
+        uaf_vm.jit_threshold = threshold;
+        let uaf_err = uaf_vm.run(uaf_fn).expect_err("Expected use-after-free detection");
+        assert!(uaf_err.contains("use-after-free"), "Got: {}", uaf_err);
+
+        crate::jit::reset_jit_state();
+        gc_free_all();
+    }
+}

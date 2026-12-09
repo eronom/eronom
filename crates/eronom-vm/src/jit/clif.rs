@@ -1030,13 +1030,73 @@ impl CraneliftJitEngine {
                         let dst = builder.use_var(reg_vars[ra]);
                         let src = builder.use_var(reg_vars[rb]);
                         let bytes = builder.use_var(reg_vars[rc]);
-                        let mode = builder.ins().iconst(types::I64, if operand == 1 { 1 } else { 0 });
+                        let mode = builder.ins().iconst(types::I64, operand as i64);
                         call_helper(
                             &mut builder,
                             "er_jit_raw_memcpy",
                             &[vm_val, dst, src, bytes, mode],
                         );
                         check_vm_err(&mut builder, pc);
+                    }
+                    OpCode::RawRealloc => {
+                        let old_ptr = builder.use_var(reg_vars[rb]);
+                        let count = builder.use_var(reg_vars[rc]);
+                        let es = builder.ins().iconst(types::I64, operand.max(1) as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_realloc",
+                            &[vm_val, old_ptr, count, es],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawStrOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let subop = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_str_op",
+                            &[vm_val, dst_v, a0, a1, subop],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawArenaOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let opnd = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_arena_op",
+                            &[vm_val, dst_v, a0, a1, opnd],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawFixedBufOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let opnd = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_fb_op",
+                            &[vm_val, dst_v, a0, a1, opnd],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawDebugOp => {
+                        let subop = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_debug_op",
+                            &[vm_val, subop],
+                        );
+                        builder.def_var(reg_vars[ra], res);
                     }
                 }
             }
@@ -1101,7 +1161,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         "er_jit_array_len_op", "er_jit_get_global", "er_jit_get_upvalue",
         "er_jit_make_closure", "er_jit_close_upvalues",
         "er_jit_array_push", "er_jit_write_barrier",
-        "er_jit_raw_free",
+        "er_jit_raw_free", "er_jit_raw_debug_op",
     ];
 
     for name in helpers_2_args {
@@ -1115,7 +1175,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
 
     let helpers_4_args = [
         "er_jit_set_property", "er_jit_set_index", "er_jit_define_struct",
-        "er_jit_raw_alloc", "er_jit_raw_ptr_add",
+        "er_jit_raw_alloc", "er_jit_raw_ptr_add", "er_jit_raw_realloc",
     ];
 
     for name in helpers_4_args {
@@ -1129,7 +1189,13 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         map.insert(name.to_string(), fid);
     }
 
-    for name in ["er_jit_raw_memcpy", "er_jit_raw_load"] {
+    for name in [
+        "er_jit_raw_memcpy",
+        "er_jit_raw_load",
+        "er_jit_raw_str_op",
+        "er_jit_raw_arena_op",
+        "er_jit_raw_fb_op",
+    ] {
         let mut sig = module.make_signature();
         for _ in 0..5 {
             sig.params.push(AbiParam::new(types::I64));
@@ -1199,11 +1265,16 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
         ("er_jit_write_barrier", helpers::er_jit_write_barrier as *const u8),
         ("er_jit_stack_alloc", helpers::er_jit_stack_alloc as *const u8),
         ("er_jit_raw_alloc", helpers::er_jit_raw_alloc as *const u8),
+        ("er_jit_raw_realloc", helpers::er_jit_raw_realloc as *const u8),
         ("er_jit_raw_free", helpers::er_jit_raw_free as *const u8),
         ("er_jit_raw_ptr_add", helpers::er_jit_raw_ptr_add as *const u8),
         ("er_jit_raw_memcpy", helpers::er_jit_raw_memcpy as *const u8),
         ("er_jit_raw_load", helpers::er_jit_raw_load as *const u8),
         ("er_jit_raw_store", helpers::er_jit_raw_store as *const u8),
+        ("er_jit_raw_str_op", helpers::er_jit_raw_str_op as *const u8),
+        ("er_jit_raw_arena_op", helpers::er_jit_raw_arena_op as *const u8),
+        ("er_jit_raw_fb_op", helpers::er_jit_raw_fb_op as *const u8),
+        ("er_jit_raw_debug_op", helpers::er_jit_raw_debug_op as *const u8),
     ];
 
     for &(name, ptr) in helpers {

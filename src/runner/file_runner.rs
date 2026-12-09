@@ -15,6 +15,10 @@ impl Drop for GcGuard {
 
 pub fn run_file(path: &str) -> anyhow::Result<()> {
     jit::init_jit_hooks();
+    eronom_core::debug_alloc::init_from_env();
+    if eronom_core::debug_alloc::is_enabled() {
+        eronom_core::debug_alloc::reset();
+    }
     let _guard = GcGuard;
     let path_buf = std::path::PathBuf::from(path);
     if !path_buf.exists() {
@@ -108,6 +112,12 @@ pub fn run_file(path: &str) -> anyhow::Result<()> {
 
     if let Err(e) = vm.run_event_loop() {
         anyhow::bail!("VM Event loop error: {}", e);
+    }
+
+    if eronom_core::debug_alloc::is_enabled() {
+        if let Some(leak_report) = eronom_core::debug_alloc::format_leak_report() {
+            anyhow::bail!("{}", leak_report.trim_end());
+        }
     }
 
     backend::er_http::start_http_server_if_needed(&mut vm);

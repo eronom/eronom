@@ -104,7 +104,26 @@ impl TypeChecker {
     pub fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::VarDecl(name, type_ann, is_const, init, loc) => {
-                let init_ty = self.infer_expr(init);
+                let init_ty = if let (Some(TypeNode::FixedArray(elem_ty, _)), Expr::Array(items)) =
+                    (type_ann, init)
+                {
+                    for item in items {
+                        let item_ty = self.infer_expr(item);
+                        if !is_assignable(elem_ty, &item_ty, &self.env) {
+                            self.errors.push(TypeError::new(
+                                "E0306",
+                                format!(
+                                    "Fixed array element type mismatch: expected '{}', got '{}'",
+                                    elem_ty, item_ty
+                                ),
+                                loc.clone(),
+                            ));
+                        }
+                    }
+                    type_ann.as_ref().unwrap().clone()
+                } else {
+                    self.infer_expr(init)
+                };
 
                 if let Some(expected_ty) = type_ann {
                     if !is_assignable(expected_ty, &init_ty, &self.env) {
@@ -560,6 +579,12 @@ impl TypeChecker {
                         {
                             self.require_raw("Memory allocator operation", loc.clone());
                         }
+                        if var_name == "FixedBuffer" && method == "init" && args.len() == 2 {
+                            let p_ty = self.infer_expr(&args[0]);
+                            let l_ty = self.infer_expr(&args[1]);
+                            let _ = (p_ty, l_ty);
+                            return TypeNode::Named("FixedBuffer".to_string(), vec![]);
+                        }
                     }
                 }
                 let callee_ty = self.infer_expr(callee);
@@ -595,22 +620,33 @@ impl TypeChecker {
                 }
             }
             Expr::GenericCall(callee, type_args, args) => {
-                let mut is_memory_call = false;
                 if let Expr::Get(target, method) = callee.as_ref() {
                     if let Expr::Variable(var_name, loc) = target.as_ref() {
                         if var_name == "Memory" {
-                            is_memory_call = true;
                             self.require_raw("Memory allocator operation", loc.clone());
                         }
+                        if var_name == "RawVec"
+                            && matches!(method.as_str(), "init" | "withCapacity")
+                        {
+                            for a in args {
+                                self.infer_expr(a);
+                            }
+                            return TypeNode::Named("RawVec".to_string(), type_args.clone());
+                        }
                     }
+                    let target_ty = self.infer_expr(target);
+                    let target_resolved = self.env.resolve_type(&target_ty);
                     let callee_ty = self.infer_expr(callee);
                     let _arg_types: Vec<TypeNode> = args.iter().map(|a| self.infer_expr(a)).collect();
                     if let Some(elem_ty) = type_args.first() {
                         if matches!(method.as_str(), "alloc" | "zeroed" | "realloc") {
-                            return TypeNode::Pointer(Box::new(elem_ty.clone()));
+                            let ptr_ty = TypeNode::Pointer(Box::new(elem_ty.clone()));
+                            if matches!(&target_resolved, TypeNode::Named(n, _) if n == "FixedBuffer") {
+                                return TypeNode::Nullable(Box::new(ptr_ty));
+                            }
+                            return ptr_ty;
                         }
                     }
-                    let _ = is_memory_call;
                     match self.env.resolve_type(&callee_ty) {
                         TypeNode::Function { return_type, .. } => *return_type,
                         _ => TypeNode::Primitive(PrimitiveType::Any),
@@ -646,7 +682,35 @@ impl TypeChecker {
                         }
                         TypeNode::Primitive(PrimitiveType::Any)
                     }
-                    TypeNode::Named(ref struct_name, _) => {
+                    TypeNode::Named(ref struct_name, ref type_args) => {
+                        if struct_name == "RawVec" {
+                            let elem_ty = type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeNode::Primitive(PrimitiveType::Any));
+                            match prop.as_str() {
+                                "ptr" => return TypeNode::Pointer(Box::new(elem_ty)),
+                                "push" => {
+                                    return TypeNode::Function {
+                                        params: vec![elem_ty],
+                                        return_type: Box::new(TypeNode::Primitive(PrimitiveType::Void)),
+                                    };
+                                }
+                                "pop" => {
+                                    return TypeNode::Function {
+                                        params: vec![],
+                                        return_type: Box::new(elem_ty),
+                                    };
+                                }
+                                "asSlice" => {
+                                    return TypeNode::Function {
+                                        params: vec![],
+                                        return_type: Box::new(TypeNode::Slice(Box::new(elem_ty))),
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
                             for (f_name, f_ty) in fields {
                                 if &f_name == prop {
@@ -729,7 +793,35 @@ impl TypeChecker {
                             }
                         }
                     }
-                    TypeNode::Named(ref struct_name, _) => {
+                    TypeNode::Named(ref struct_name, ref type_args) => {
+                        if struct_name == "RawVec" {
+                            let elem_ty = type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeNode::Primitive(PrimitiveType::Any));
+                            match prop.as_str() {
+                                "ptr" => return TypeNode::Pointer(Box::new(elem_ty)),
+                                "push" => {
+                                    return TypeNode::Function {
+                                        params: vec![elem_ty],
+                                        return_type: Box::new(TypeNode::Primitive(PrimitiveType::Void)),
+                                    };
+                                }
+                                "pop" => {
+                                    return TypeNode::Function {
+                                        params: vec![],
+                                        return_type: Box::new(elem_ty),
+                                    };
+                                }
+                                "asSlice" => {
+                                    return TypeNode::Function {
+                                        params: vec![],
+                                        return_type: Box::new(TypeNode::Slice(Box::new(elem_ty))),
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(fields) = self.env.get_flattened_struct_fields(struct_name) {
                             for (f_name, f_ty) in fields {
                                 if &f_name == prop && !is_assignable(&f_ty, &val_ty, &self.env) {
@@ -782,6 +874,12 @@ impl TypeChecker {
                 }
                 match resolved {
                     TypeNode::Array(elem) | TypeNode::Slice(elem) | TypeNode::FixedArray(elem, _) => *elem,
+                    TypeNode::Named(ref struct_name, ref type_args) if struct_name == "RawVec" => {
+                        type_args
+                            .first()
+                            .cloned()
+                            .unwrap_or(TypeNode::Primitive(PrimitiveType::Any))
+                    }
                     TypeNode::Pointer(elem) => {
                         self.require_raw("Pointer indexing", SourceLocation::default());
                         *elem
@@ -810,6 +908,14 @@ impl TypeChecker {
                     }
                     TypeNode::Array(elem) | TypeNode::Slice(elem) | TypeNode::FixedArray(elem, _) => {
                         Some(*elem)
+                    }
+                    TypeNode::Named(ref struct_name, ref type_args) if struct_name == "RawVec" => {
+                        Some(
+                            type_args
+                                .first()
+                                .cloned()
+                                .unwrap_or(TypeNode::Primitive(PrimitiveType::Any)),
+                        )
                     }
                     _ => None,
                 };

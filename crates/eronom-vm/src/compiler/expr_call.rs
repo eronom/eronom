@@ -121,10 +121,18 @@ impl Compiler {
         }
 
         if !compiled_super {
+            let is_print_call = matches!(
+                callee,
+                Expr::Variable(v, _) if v == "print" || v == "println"
+            );
             let temp_start = std::cmp::max(self.next_reg, dest);
             self.compile_expr(callee, temp_start)?;
             for (i, arg) in args.iter().enumerate() {
-                self.compile_expr(arg, temp_start + 1 + i)?;
+                if is_print_call {
+                    self.compile_print_arg_expr(arg, temp_start + 1 + i)?;
+                } else {
+                    self.compile_expr(arg, temp_start + 1 + i)?;
+                }
             }
             self.current_chunk().write_instruction(
                 OpCode::Call,

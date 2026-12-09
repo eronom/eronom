@@ -36,6 +36,15 @@ impl Cli {
     }
 
     pub fn parse_from_slice(args: &[&[u8]]) -> Self {
+        let mut filtered: Vec<&[u8]> = Vec::with_capacity(args.len());
+        for &arg in args {
+            if arg == b"--debug-alloc" {
+                eronom_core::debug_alloc::set_enabled(true);
+            } else {
+                filtered.push(arg);
+            }
+        }
+        let args = filtered.as_slice();
         if args.is_empty() {
             return Self {
                 file: None,

@@ -35,7 +35,7 @@ impl Compiler {
                     0,
                     name_idx as u32,
                 );
-                self.compile_expr(expr, callee_reg + 1)?;
+                self.compile_print_arg_expr(expr, callee_reg + 1)?;
                 self.current_chunk().write_instruction(
                     OpCode::Call,
                     callee_reg as u8,
@@ -86,7 +86,15 @@ impl Compiler {
                         && !effective_ty_str
                             .as_deref()
                             .is_some_and(|t| self.raw_structs.contains(t));
-                    if needs_addr_slot {
+                    let fixed_array_init = match (&type_annotation, &expr) {
+                        (Some(crate::frontend::TypeNode::FixedArray(elem_ty, count)), Expr::Array(items)) => {
+                            Some((elem_ty.as_ref().clone(), *count, items.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((elem_ty, count, items)) = fixed_array_init {
+                        self.compile_fixed_array_init(local_reg, &elem_ty, count, &items)?;
+                    } else if needs_addr_slot {
                         let val_tmp = std::cmp::max(self.next_reg, local_reg + 1);
                         self.compile_expr_with_expected_struct(&expr, val_tmp, expected_struct)?;
                         let (size, align, kind) =
@@ -135,7 +143,15 @@ impl Compiler {
                             .as_deref()
                             .is_some_and(|t| self.raw_structs.contains(t))
                         && !matches!(expr, Expr::Function(..));
-                    if needs_global_addr_slot {
+                    let fixed_array_init = match (&type_annotation, &expr) {
+                        (Some(crate::frontend::TypeNode::FixedArray(elem_ty, count)), Expr::Array(items)) => {
+                            Some((elem_ty.as_ref().clone(), *count, items.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((elem_ty, count, items)) = fixed_array_init {
+                        self.compile_fixed_array_init(temp_reg, &elem_ty, count, &items)?;
+                    } else if needs_global_addr_slot {
                         let val_tmp = temp_reg + 1;
                         self.compile_expr_with_expected_struct(&expr, val_tmp, expected_struct)?;
                         let (size, align, kind) =

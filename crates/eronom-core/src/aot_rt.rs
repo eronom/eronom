@@ -606,22 +606,18 @@ pub use crate::aot_rt_objects::{
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_raw_alloc(bytes: i64, zeroed: i64) -> *mut u8 {
     let sz = if bytes <= 0 { 1usize } else { bytes as usize };
-    unsafe {
-        if zeroed != 0 {
-            crate::alloc::mi_zalloc_aligned(sz, 16) as *mut u8
-        } else {
-            crate::alloc::mi_malloc_aligned(sz, 16) as *mut u8
-        }
-    }
+    crate::raw_ops::raw_alloc_bytes(sz, zeroed != 0).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_realloc(old_ptr: *mut u8, bytes: i64) -> *mut u8 {
+    let sz = if bytes <= 0 { 1usize } else { bytes as usize };
+    crate::raw_ops::raw_realloc_bytes(old_ptr, sz).unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn er_aot_raw_free(ptr: *mut u8) {
-    if !ptr.is_null() {
-        unsafe {
-            crate::alloc::mi_free(ptr);
-        }
-    }
+    let _ = crate::raw_ops::raw_free_ptr(ptr);
 }
 
 #[unsafe(no_mangle)]
@@ -634,11 +630,188 @@ pub extern "C" fn er_aot_raw_memcpy(dst: *mut u8, src: *const u8, bytes: i64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_memmove(dst: *mut u8, src: *const u8, bytes: i64) {
+    if !dst.is_null() && !src.is_null() && bytes > 0 {
+        unsafe {
+            std::ptr::copy(src, dst, bytes as usize);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn er_aot_raw_memset(dst: *mut u8, val: i64, bytes: i64) {
     if !dst.is_null() && bytes > 0 {
         unsafe {
             std::ptr::write_bytes(dst, (val & 0xff) as u8, bytes as usize);
         }
+    }
+}
+
+unsafe fn extract_aot_raw_str_bytes(val: u64) -> Vec<u8> {
+    let v = Value(val);
+    if let Some(s) = v.as_str() {
+        return s.as_bytes().to_vec();
+    }
+    if v.is_raw_ptr() {
+        let p = v.as_raw_ptr() as *const u8;
+        if !p.is_null() {
+            let mut n = 0usize;
+            unsafe {
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                return std::slice::from_raw_parts(p, n).to_vec();
+            }
+        }
+    } else if val != 0 && (val & 0xffff_0000_0000_0000) == 0 {
+        // Untyped/RawStr struct pointer passed in GC-AOT mode: read { ptr, len }.
+        let p_struct = val as *const u8;
+        unsafe {
+            let p = std::ptr::read_unaligned(p_struct as *const u64) as *const u8;
+            let len = std::ptr::read_unaligned(p_struct.add(8) as *const u64) as usize;
+            if !p.is_null() && len > 0 {
+                return std::slice::from_raw_parts(p, len).to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_str_op(subop: i64, dst_or_src: *mut u8, arg0: u64, arg1: u64) -> u64 {
+    match subop {
+        0 => {
+            let a = unsafe { extract_aot_raw_str_bytes(arg0) };
+            let b = unsafe { extract_aot_raw_str_bytes(arg1) };
+            let _ = crate::raw_ops::raw_str_alloc_concat(dst_or_src, &a, &b);
+            dst_or_src as u64
+        }
+        1 => {
+            let a = unsafe { extract_aot_raw_str_bytes(arg0) };
+            let _ = crate::raw_ops::raw_str_alloc_from_bytes(dst_or_src, &a);
+            dst_or_src as u64
+        }
+        2 => er_aot_raw_load_str(arg0 as *const u8),
+        3 => {
+            let _ = crate::raw_ops::raw_str_free_struct(arg0 as *mut u8);
+            Value::null().0
+        }
+        4 => {
+            let slice_ptr = (arg0 & crate::value::PTR_MASK) as *const u8;
+            let bytes = if slice_ptr.is_null() {
+                &[] as &[u8]
+            } else {
+                unsafe {
+                    let p = std::ptr::read_unaligned(slice_ptr as *const u64) as *const u8;
+                    let len = std::ptr::read_unaligned(slice_ptr.add(8) as *const u64) as usize;
+                    if p.is_null() || len == 0 {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(p, len)
+                    }
+                }
+            };
+            let _ = crate::raw_ops::raw_str_alloc_from_bytes(dst_or_src, bytes);
+            dst_or_src as u64
+        }
+        _ => Value::null().0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_arena_op(
+    subop: i64,
+    arena_ptr: *mut u8,
+    count_or_sz: i64,
+    align: i64,
+    elem_size: i64,
+) -> i64 {
+    match subop {
+        0 => {
+            let sz = count_or_sz.max(64) as usize;
+            let _ = crate::raw_ops::raw_arena_new_struct(arena_ptr, sz);
+            arena_ptr as i64
+        }
+        1 => {
+            let bytes = (count_or_sz.max(0) as usize).saturating_mul(elem_size.max(1) as usize);
+            crate::raw_ops::raw_arena_alloc_from_struct(
+                arena_ptr,
+                bytes,
+                align.max(1) as usize,
+            )
+            .unwrap_or(std::ptr::null_mut()) as i64
+        }
+        2 => {
+            let _ = crate::raw_ops::raw_arena_reset_struct(arena_ptr);
+            0
+        }
+        3 => {
+            let _ = crate::raw_ops::raw_arena_destroy_struct(arena_ptr);
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_fb_op(
+    subop: i64,
+    fb_ptr: *mut u8,
+    arg0: u64,
+    arg1: i64,
+    align: i64,
+    elem_size: i64,
+) -> i64 {
+    match subop {
+        0 => {
+            let slice_ptr = (arg0 & crate::value::PTR_MASK) as *const u8;
+            if !slice_ptr.is_null() {
+                unsafe {
+                    let p = std::ptr::read_unaligned(slice_ptr as *const u64) as *mut u8;
+                    let len = std::ptr::read_unaligned(slice_ptr.add(8) as *const u64) as usize;
+                    let _ = crate::raw_ops::raw_fb_init_struct(fb_ptr, p, len);
+                }
+            }
+            fb_ptr as i64
+        }
+        1 => {
+            let buf_ptr = (arg0 & crate::value::PTR_MASK) as *mut u8;
+            let _ = crate::raw_ops::raw_fb_init_struct(fb_ptr, buf_ptr, arg1.max(0) as usize);
+            fb_ptr as i64
+        }
+        2 => {
+            let bytes = (arg0 as i64).max(0) as usize;
+            let total = bytes.saturating_mul(elem_size.max(1) as usize);
+            let p = crate::raw_ops::raw_fb_alloc_from_struct(
+                fb_ptr,
+                total,
+                align.max(1) as usize,
+            );
+            if p.is_null() {
+                Value::null().0 as i64
+            } else {
+                p as i64
+            }
+        }
+        3 => {
+            crate::raw_ops::raw_fb_reset_struct(fb_ptr);
+            0
+        }
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_debug_op(subop: i64) -> i64 {
+    match subop {
+        0 => crate::debug_alloc::live_count() as i64,
+        1 => crate::debug_alloc::live_bytes() as i64,
+        2 => {
+            crate::debug_alloc::set_enabled(true);
+            crate::debug_alloc::reset();
+            0
+        }
+        _ => 0,
     }
 }
 
@@ -769,11 +942,17 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_alloc_struct" => er_aot_alloc_struct as *const (),
         "er_aot_gc_write_barrier" => er_aot_gc_write_barrier as *const (),
         "er_aot_raw_alloc" => er_aot_raw_alloc as *const (),
+        "er_aot_raw_realloc" => er_aot_raw_realloc as *const (),
         "er_aot_raw_free" => er_aot_raw_free as *const (),
         "er_aot_raw_memcpy" => er_aot_raw_memcpy as *const (),
+        "er_aot_raw_memmove" => er_aot_raw_memmove as *const (),
         "er_aot_raw_memset" => er_aot_raw_memset as *const (),
         "er_aot_raw_store_str" => er_aot_raw_store_str as *const (),
         "er_aot_raw_load_str" => er_aot_raw_load_str as *const (),
+        "er_aot_raw_str_op" => er_aot_raw_str_op as *const (),
+        "er_aot_raw_arena_op" => er_aot_raw_arena_op as *const (),
+        "er_aot_raw_fb_op" => er_aot_raw_fb_op as *const (),
+        "er_aot_raw_debug_op" => er_aot_raw_debug_op as *const (),
         _ => return None,
     };
     Some(addr)

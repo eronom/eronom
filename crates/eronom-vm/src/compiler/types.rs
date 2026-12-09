@@ -52,9 +52,21 @@ pub fn get_expr_type(
                 })
         }
         Expr::GenericCall(callee, type_args, _) => {
-            if let Expr::Get(_, method) = &**callee {
+            if let Expr::Get(obj, method) = &**callee {
+                if let Expr::Variable(ns, _) = &**obj {
+                    if ns == "RawVec" && matches!(method.as_str(), "init" | "withCapacity") {
+                        if let Some(first) = type_args.first() {
+                            return Some(format!("RawVec<{}>", first));
+                        }
+                    }
+                }
                 if matches!(method.as_str(), "alloc" | "zeroed" | "realloc") {
                     if let Some(first) = type_args.first() {
+                        if get_expr_type(obj, locals, global_types, structs, interfaces).as_deref()
+                            == Some("FixedBuffer")
+                        {
+                            return Some(format!("?*{}", first));
+                        }
                         return Some(format!("*{}", first));
                     }
                 }
@@ -85,12 +97,30 @@ pub fn get_expr_type(
                     if ns == "FixedBuffer" && method == "init" {
                         return Some("FixedBuffer".to_string());
                     }
+                    if ns == "DebugAllocator" && matches!(method.as_str(), "leakCount" | "liveBytes") {
+                        return Some("usize".to_string());
+                    }
                 }
                 if method == "asStr" {
                     return Some("str".to_string());
                 }
                 if method == "alloc" {
+                    if get_expr_type(target, locals, global_types, structs, interfaces).as_deref()
+                        == Some("FixedBuffer")
+                    {
+                        return Some("?*void".to_string());
+                    }
                     return Some("*void".to_string());
+                }
+                if let Some(target_ty) = get_expr_type(target, locals, global_types, structs, interfaces) {
+                    if let Some(inner) = target_ty.strip_prefix("RawVec<").and_then(|s| s.strip_suffix('>')) {
+                        if method == "pop" {
+                            return Some(inner.to_string());
+                        }
+                        if method == "asSlice" {
+                            return Some(format!("[]{}", inner));
+                        }
+                    }
                 }
             }
             None
@@ -265,8 +295,16 @@ pub fn is_type_compatible(
         return true;
     }
 
-    // Array types
-    if (expected.ends_with("[]") || exp_lower == "array" || exp_lower.starts_with("array<")) && (actual.ends_with("[]") || act_lower == "array" || act_lower.starts_with("array<")) {
+    // Array types (including stack fixed arrays `[N]T`)
+    if (expected.starts_with('[') && !expected.starts_with("[]") && act_lower == "array")
+        || ((expected.ends_with("[]") || exp_lower == "array" || exp_lower.starts_with("array<"))
+            && (actual.ends_with("[]") || act_lower == "array" || act_lower.starts_with("array<")))
+    {
+        return true;
+    }
+
+    // RawVec<T> generics compatibility
+    if exp_lower.starts_with("rawvec") && act_lower.starts_with("rawvec") {
         return true;
     }
 

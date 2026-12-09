@@ -70,9 +70,9 @@ pub extern "C" fn er_jit_raw_memcpy(
     dst_val: Value,
     src_or_val: Value,
     bytes_val: Value,
-    is_memset: i64,
+    mode: i64,
 ) -> i64 {
-    if let Err(e) = VM::raw_memcpy_op(dst_val, src_or_val, bytes_val, is_memset != 0) {
+    if let Err(e) = VM::raw_memcpy_op(dst_val, src_or_val, bytes_val, mode as u32) {
         unsafe {
             (*vm).has_error_flag = 1;
             (*vm).error = Some(e);
@@ -80,6 +80,82 @@ pub extern "C" fn er_jit_raw_memcpy(
         return -1;
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_raw_realloc(
+    vm: *mut VM,
+    old_ptr_val: Value,
+    count_val: Value,
+    elem_size: i64,
+) -> Value {
+    match VM::raw_realloc_op(old_ptr_val, count_val, elem_size.max(1) as usize) {
+        Ok(v) => v,
+        Err(e) => unsafe {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(e);
+            Value::null()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_raw_str_op(
+    vm: *mut VM,
+    dst_val: Value,
+    arg0: Value,
+    arg1: Value,
+    subop: i64,
+) -> Value {
+    match VM::raw_str_op(subop as u32, dst_val, arg0, arg1) {
+        Ok(v) => v,
+        Err(e) => unsafe {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(e);
+            Value::null()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_raw_arena_op(
+    vm: *mut VM,
+    dst_val: Value,
+    arg0: Value,
+    arg1: Value,
+    operand: i64,
+) -> Value {
+    match VM::raw_arena_op(operand as u32, dst_val, arg0, arg1) {
+        Ok(v) => v,
+        Err(e) => unsafe {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(e);
+            Value::null()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_raw_fb_op(
+    vm: *mut VM,
+    dst_val: Value,
+    arg0: Value,
+    arg1: Value,
+    operand: i64,
+) -> Value {
+    match VM::raw_fb_op(operand as u32, dst_val, arg0, arg1) {
+        Ok(v) => v,
+        Err(e) => unsafe {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(e);
+            Value::null()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_raw_debug_op(_vm: *mut VM, subop: i64) -> Value {
+    VM::raw_debug_op(subop as u32)
 }
 
 #[unsafe(no_mangle)]

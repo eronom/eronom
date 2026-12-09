@@ -100,9 +100,15 @@ fn main() {
     }
 
     eronom::jit::init_jit_hooks();
+    eronom_core::debug_alloc::init_from_env();
+    for &arg in os_iter.remain {
+        if arg == b"--debug-alloc" {
+            eronom_core::debug_alloc::set_enabled(true);
+        }
+    }
 
     // Direct script execution fast-path (sub-millisecond boot)
-    if !first_arg.starts_with(b"-") {
+    if !first_arg.starts_with(b"-") && os_iter.remain.len() == 1 {
         let first_str = std::str::from_utf8(first_arg).unwrap_or("");
         let is_subcommand = matches!(
             first_str,

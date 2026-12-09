@@ -188,9 +188,33 @@ fn aot_analyze_types(
                     out[ra] = EirType::Bool;
                 }
             }
-            OpCode::StackAlloc | OpCode::RawAlloc | OpCode::RawPtrAdd => {
+            OpCode::StackAlloc | OpCode::RawAlloc | OpCode::RawRealloc | OpCode::RawPtrAdd => {
                 if ra < num_regs {
                     out[ra] = EirType::Ptr;
+                }
+            }
+            OpCode::RawStrOp => {
+                if ra < num_regs {
+                    out[ra] = if inst.operand == 2 {
+                        EirType::Dynamic
+                    } else {
+                        EirType::Ptr
+                    };
+                }
+            }
+            OpCode::RawArenaOp | OpCode::RawFixedBufOp => {
+                if ra < num_regs {
+                    let (subop, _, _) = crate::vm::bytecode::unpack_raw_pool_op(inst.operand);
+                    out[ra] = if subop <= 2 {
+                        EirType::Ptr
+                    } else {
+                        EirType::Dynamic
+                    };
+                }
+            }
+            OpCode::RawDebugOp => {
+                if ra < num_regs {
+                    out[ra] = EirType::I64;
                 }
             }
             OpCode::RawLoad => {
@@ -807,6 +831,7 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         OpCode::LoadConst
         | OpCode::LoadNull
         | OpCode::LoadBool
+        | OpCode::RawDebugOp
         | OpCode::GetGlobal
         | OpCode::GetUpvalue
         | OpCode::Closure
@@ -824,6 +849,9 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         | OpCode::ArrayLen
         | OpCode::RawAlloc
         | OpCode::GetProperty => rb == reg,
+        OpCode::RawRealloc | OpCode::RawStrOp | OpCode::RawArenaOp | OpCode::RawFixedBufOp => {
+            ra == reg || rb == reg || rc == reg
+        }
         OpCode::JumpIfFalse
         | OpCode::DefineGlobal
         | OpCode::SetGlobal
@@ -1993,11 +2021,76 @@ fn lower_function_with_all_symbols(
                         val: rb,
                         bytes: rc,
                     });
+                } else if operand == 2 {
+                    emitter.instructions.push(EirInst::MemMove {
+                        dst: ra,
+                        src: rb,
+                        bytes: rc,
+                    });
                 } else {
                     emitter.instructions.push(EirInst::MemCopy {
                         dst: ra,
                         src: rb,
                         bytes: rc,
+                    });
+                }
+            }
+            OpCode::RawRealloc => {
+                reg_fns.remove(&ra);
+                let d = scalar_dest(&mut emitter, EirType::Ptr);
+                emitter.instructions.push(EirInst::RawRealloc {
+                    dest: d,
+                    old_ptr: rb,
+                    count: rc,
+                    elem_size: operand.max(1),
+                });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box {
+                        dest: ra,
+                        src: d,
+                        from_ty: EirType::Ptr,
+                    });
+                }
+            }
+            OpCode::RawStrOp => {
+                reg_fns.remove(&ra);
+                emitter.instructions.push(EirInst::RawStrOp {
+                    dest: ra,
+                    arg0: rb,
+                    arg1: rc,
+                    subop: operand as u32,
+                });
+            }
+            OpCode::RawArenaOp => {
+                reg_fns.remove(&ra);
+                emitter.instructions.push(EirInst::RawArenaOp {
+                    dest: ra,
+                    arg0: rb,
+                    arg1: rc,
+                    operand: operand as u32,
+                });
+            }
+            OpCode::RawFixedBufOp => {
+                reg_fns.remove(&ra);
+                emitter.instructions.push(EirInst::RawFixedBufOp {
+                    dest: ra,
+                    arg0: rb,
+                    arg1: rc,
+                    operand: operand as u32,
+                });
+            }
+            OpCode::RawDebugOp => {
+                reg_fns.remove(&ra);
+                let d = scalar_dest(&mut emitter, EirType::I64);
+                emitter.instructions.push(EirInst::RawDebugOp {
+                    dest: d,
+                    subop: operand as u32,
+                });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box {
+                        dest: ra,
+                        src: d,
+                        from_ty: EirType::I64,
                     });
                 }
             }
