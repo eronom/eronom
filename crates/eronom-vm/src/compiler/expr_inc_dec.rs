@@ -10,6 +10,9 @@ impl Compiler {
             TokenType::MinusMinus => false,
             _ => return Err("Invalid prefix operator".into()),
         };
+        if self.compile_raw_inc_dec(inner, is_plus, true, dest)? {
+            return Ok(());
+        }
         let update_op = if is_plus { OpCode::Add } else { OpCode::Sub };
 
         let one_reg = std::cmp::max(self.next_reg, dest + 1);
@@ -180,6 +183,9 @@ impl Compiler {
             TokenType::MinusMinus => false,
             _ => return Err("Invalid postfix operator".into()),
         };
+        if self.compile_raw_inc_dec(inner, is_plus, false, dest)? {
+            return Ok(());
+        }
         let update_op = if is_plus { OpCode::Add } else { OpCode::Sub };
 
         let one_reg = std::cmp::max(self.next_reg, dest + 1);

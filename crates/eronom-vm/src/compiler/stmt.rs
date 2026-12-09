@@ -1,7 +1,7 @@
 use super::{Compiler, Local};
 use super::types::check_type;
 use crate::frontend::{Expr, LiteralValue, Stmt};
-use crate::vm::bytecode::OpCode;
+use crate::vm::bytecode::{OpCode, RawOpMeta};
 use crate::vm::value::Value;
 
 impl Compiler {
@@ -73,28 +73,97 @@ impl Compiler {
                     }
                     check_type(&expr, t_name, &self.structs, &self.interfaces, &self.type_aliases, &self.locals, &self.global_types, loc)?;
                 }
+                let effective_ty_str = t_name_str
+                    .clone()
+                    .or_else(|| self.infer_type_node(&expr).map(|t| t.to_string()));
                 if self.scope_depth > 0 {
                     let local_reg = self.locals.len();
                     self.current_binding_name = Some(name.clone());
-                    let expected_struct = t_name_str
+                    let expected_struct = effective_ty_str
                         .as_deref()
                         .filter(|t| self.structs.contains_key(*t));
-                    self.compile_expr_with_expected_struct(&expr, local_reg, expected_struct)?;
+                    let needs_addr_slot = self.addr_taken_locals.contains(name)
+                        && !effective_ty_str
+                            .as_deref()
+                            .is_some_and(|t| self.raw_structs.contains(t));
+                    if needs_addr_slot {
+                        let val_tmp = std::cmp::max(self.next_reg, local_reg + 1);
+                        self.compile_expr_with_expected_struct(&expr, val_tmp, expected_struct)?;
+                        let (size, align, kind) =
+                            self.addr_taken_scalar_size_align(effective_ty_str.as_deref());
+                        self.current_chunk().write_instruction(
+                            OpCode::StackAlloc,
+                            local_reg as u8,
+                            align.min(128) as u8,
+                            0,
+                            size.max(1) as u32,
+                        );
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        self.current_chunk().write_instruction(
+                            OpCode::RawStore,
+                            local_reg as u8,
+                            val_tmp as u8,
+                            0,
+                            meta_idx,
+                        );
+                        self.addr_taken_slots.insert(local_reg);
+                    } else {
+                        self.compile_expr_with_expected_struct(&expr, local_reg, expected_struct)?;
+                    }
                     self.current_binding_name = None;
                     self.locals.push(Local {
                         name: name.clone(),
                         depth: self.scope_depth,
                         is_const: *is_const,
                         loc: loc.clone(),
-                        ty: t_name_str.clone(),
+                        ty: effective_ty_str.clone(),
                     });
                 } else {
                     let temp_reg = self.next_reg;
                     self.current_binding_name = Some(name.clone());
-                    let expected_struct = t_name_str
+                    let expected_struct = effective_ty_str
                         .as_deref()
                         .filter(|t| self.structs.contains_key(*t));
-                    self.compile_expr_with_expected_struct(&expr, temp_reg, expected_struct)?;
+                    let needs_global_addr_slot = self.addr_taken_globals.contains(name)
+                        && !effective_ty_str
+                            .as_deref()
+                            .is_some_and(|t| self.raw_structs.contains(t))
+                        && !matches!(expr, Expr::Function(..));
+                    if needs_global_addr_slot {
+                        let val_tmp = temp_reg + 1;
+                        self.compile_expr_with_expected_struct(&expr, val_tmp, expected_struct)?;
+                        let (size, align, kind) =
+                            self.addr_taken_scalar_size_align(effective_ty_str.as_deref());
+                        self.current_chunk().write_instruction(
+                            OpCode::StackAlloc,
+                            temp_reg as u8,
+                            align.min(128) as u8,
+                            0,
+                            size.max(1) as u32,
+                        );
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        self.current_chunk().write_instruction(
+                            OpCode::RawStore,
+                            temp_reg as u8,
+                            val_tmp as u8,
+                            0,
+                            meta_idx,
+                        );
+                    } else {
+                        self.compile_expr_with_expected_struct(&expr, temp_reg, expected_struct)?;
+                    }
                     self.current_binding_name = None;
                     let name_idx = self
                         .current_chunk()
@@ -106,11 +175,12 @@ impl Compiler {
                         0,
                         name_idx as u32,
                     );
-                    if let Some(ref t_name) = t_name_str {
+                    if let Some(ref t_name) = effective_ty_str {
                         self.global_types.insert(name.clone(), t_name.clone());
-                    } else if let Expr::Function(_, Some(ref ret_ty), _, _, _) = expr {
+                    }
+                    if let Expr::Function(_, Some(ref ret_ty), _, _, _) = expr {
                         let ret_str = ret_ty.to_string();
-                        if self.structs.contains_key(&ret_str) {
+                        if ret_str != "void" && ret_str != "null" {
                             self.aot_func_returns.insert(name.clone(), ret_str);
                         }
                     }

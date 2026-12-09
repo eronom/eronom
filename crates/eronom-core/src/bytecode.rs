@@ -97,6 +97,20 @@ pub enum OpCode {
     Return,
     DefineStruct,
     Throw,
+    /// Allocate a fixed-size unmanaged buffer on the current function stack (`ra` = dest ptr, `rb` = align, `operand` = byte size).
+    StackAlloc,
+    /// Allocate manual heap memory (`ra` = dest ptr, `rb` = count/bytes reg, `rc` = flags (bit 0: zeroed), `operand` = elem size).
+    RawAlloc,
+    /// Free manual heap memory (`ra` = ptr reg; null is a no-op).
+    RawFree,
+    /// Typed pointer / unmanaged struct load (`ra` = dest, `rb` = base ptr, `rc` = index reg, `operand` = index into `chunk.raw_ops`).
+    RawLoad,
+    /// Typed pointer / unmanaged struct store (`ra` = base ptr, `rb` = value reg, `rc` = index reg, `operand` = index into `chunk.raw_ops`).
+    RawStore,
+    /// Scaled pointer arithmetic (`ra` = dest ptr, `rb` = base ptr, `rc` = index/offset reg, `operand` = elem size).
+    RawPtrAdd,
+    /// Raw memory copy (`operand == 0`: copy `rc` bytes from `rb` to `ra`) or fill (`operand == 1`: set `rc` bytes at `ra` to `rb as u8`).
+    RawMemCopy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +131,31 @@ pub struct Instruction {
     pub operand: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RawScalarKind {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    Bool,
+    Ptr,
+    StrSlice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RawOpMeta {
+    pub elem_size: usize,
+    pub field_offset: usize,
+    pub kind: RawScalarKind,
+    pub has_index: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct Chunk {
     pub code: Vec<Instruction>,
@@ -124,6 +163,8 @@ pub struct Chunk {
     pub handlers: Vec<ExceptionHandler>,
     pub struct_inst_hints: FnvHashMap<usize, String>,
     pub struct_reg_hints: FnvHashMap<usize, String>,
+    pub raw_ops: Vec<RawOpMeta>,
+    pub return_struct: Option<String>,
 }
 
 impl Chunk {

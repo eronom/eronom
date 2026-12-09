@@ -21,7 +21,7 @@ pub use alloc::{
     ShapeStr, alloc_in_shape_arena, alloc_str_in_shape_arena, reset_shape_arena,
 };
 pub use value::Value;
-pub use bytecode::{Function, Chunk, OpCode, ArrayMethodType, UpvalueDescriptor};
+pub use bytecode::{Function, Chunk, OpCode, ArrayMethodType, UpvalueDescriptor, RawScalarKind, RawOpMeta};
 pub use frame::CallFrame;
 pub use gc::{
     gc_allocate, gc_free_all, gc_mark_value, gc_mark_object, gc_blacken_object,

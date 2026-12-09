@@ -3,7 +3,8 @@ use std::fmt;
 
 pub const TAG_NUMBER_MASK: u64    = 0xffe8_0000_0000_0000;
 pub const TAG_INLINE_STR_BASE: u64 = 0xffe8_0000_0000_0000;
-pub const TAG_INLINE_STR_MAX: u64  = 0xffef_ffff_ffff_ffff;
+pub const TAG_INLINE_STR_MAX: u64  = 0xffee_ffff_ffff_ffff;
+pub const TAG_RAW_PTR: u64         = 0xffef_0000_0000_0000;
 pub const TAG_METHOD_FILE: u64  = 0xfff0_0000_0000_0000;
 pub const TAG_NULL: u64        = 0xfff1_0000_0000_0000;
 pub const TAG_FALSE: u64       = 0xfff2_0000_0000_0000;
@@ -107,6 +108,11 @@ impl Value {
     #[inline(always)]
     pub fn promise(ptr: *mut GcObject) -> Self {
         Value(TAG_PROMISE | (ptr as u64 & PTR_MASK))
+    }
+
+    #[inline(always)]
+    pub fn raw_ptr(ptr: *mut u8) -> Self {
+        Value(TAG_RAW_PTR | (ptr as u64 & PTR_MASK))
     }
 
     #[inline(always)]
@@ -220,6 +226,16 @@ impl Value {
     }
 
     #[inline(always)]
+    pub fn is_raw_ptr(self) -> bool {
+        (self.0 & 0xffff_0000_0000_0000) == TAG_RAW_PTR
+    }
+
+    #[inline(always)]
+    pub fn as_raw_ptr(self) -> *mut u8 {
+        (self.0 & PTR_MASK) as *mut u8
+    }
+
+    #[inline(always)]
     pub fn as_gc_ptr(self) -> *mut GcObject {
         (self.0 & PTR_MASK) as *mut GcObject
     }
@@ -312,6 +328,8 @@ impl fmt::Debug for Value {
             write!(f, "MethodResolve({:p})", (self.0 & PTR_MASK) as *const ())
         } else if self.is_promise() {
             write!(f, "Promise({:p})", self.as_gc_ptr())
+        } else if self.is_raw_ptr() {
+            write!(f, "RawPtr({:p})", self.as_raw_ptr())
         } else {
             write!(f, "Value(invalid 0x{:x})", self.0)
         }
@@ -387,6 +405,8 @@ impl fmt::Display for Value {
             write!(f, "[Method resolve]")
         } else if self.is_promise() {
             write!(f, "[Promise]")
+        } else if self.is_raw_ptr() {
+            write!(f, "[RawPtr {:p}]", self.as_raw_ptr())
         } else {
             write!(f, "[Unknown]")
         }

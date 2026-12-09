@@ -38,9 +38,14 @@ impl Compiler {
             compiler.const_globals = self.const_globals.clone();
             compiler.structs = self.structs.clone();
             compiler.interfaces = self.interfaces.clone();
+            compiler.type_aliases = self.type_aliases.clone();
             compiler.global_types = self.global_types.clone();
             compiler.aot_func_returns = self.aot_func_returns.clone();
             compiler.effects = self.effects.clone();
+            compiler.raw_structs = self.raw_structs.clone();
+            compiler.raw_struct_methods = self.raw_struct_methods.clone();
+            compiler.addr_taken_globals = self.addr_taken_globals.clone();
+            compiler.addr_taken_locals = super::raw_mem::collect_addr_taken_stmt_set(m_body);
             compiler.current_struct = Some(name.to_string());
             compiler.function.arity = method_params.len();
             compiler.function.is_async = false;
@@ -72,10 +77,19 @@ impl Compiler {
             compiler.current_chunk().write_instruction(OpCode::Return, 0, 0, 0, 0);
 
             let func = compiler.function;
+            if self.raw_structs.contains(name) {
+                self.raw_struct_methods
+                    .borrow_mut()
+                    .insert((name.to_string(), m_name.clone()), func);
+                continue;
+            }
             let func_ptr = gc_allocate(GcData::Function(Box::new(func)));
             let func_val = Value::function(func_ptr);
 
             methods_map.insert(crate::vm::value::MapKey(Value::string_from_str(m_name.as_str())), func_val);
+        }
+        if self.raw_structs.contains(name) {
+            return Ok(());
         }
         let methods_ptr = gc_allocate(GcData::Object(methods_map));
         let methods_val = Value::object(methods_ptr);

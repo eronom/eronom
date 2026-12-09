@@ -1,7 +1,7 @@
 use super::{Compiler, Local};
 use super::types::check_type;
 use crate::frontend::{Expr, LiteralValue, TokenType};
-use crate::vm::bytecode::OpCode;
+use crate::vm::bytecode::{OpCode, RawOpMeta, RawScalarKind};
 use crate::vm::gc::{gc_allocate, GcData};
 use crate::vm::value::Value;
 
@@ -81,6 +81,9 @@ impl Compiler {
         expected_struct: Option<&str>,
     ) -> Result<(), String> {
         if let (Some(struct_name), Expr::Object(pairs)) = (expected_struct, expr) {
+            if self.raw_structs.contains(struct_name) {
+                return self.compile_unmanaged_struct_init(struct_name, pairs, dest);
+            }
             if self.structs.contains_key(struct_name) {
                 let start_reg = std::cmp::max(self.next_reg, dest);
                 for (i, (key, val)) in pairs.iter().enumerate() {
@@ -155,7 +158,23 @@ impl Compiler {
             }
             Expr::Variable(name, _) => {
                 if let Some(idx) = self.resolve_local(name) {
-                    if dest != idx {
+                    if self.addr_taken_slots.contains(&idx) {
+                        let kind = self.addr_taken_scalar_kind(idx).unwrap_or(RawScalarKind::I64);
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        self.current_chunk().write_instruction(
+                            OpCode::RawLoad,
+                            dest as u8,
+                            idx as u8,
+                            0,
+                            meta_idx,
+                        );
+                    } else if dest != idx {
                         self.current_chunk().write_instruction(
                             OpCode::Move,
                             dest as u8,
@@ -176,13 +195,44 @@ impl Compiler {
                     let idx = self
                         .current_chunk()
                         .add_constant(Value::string_from_str(name.as_str()));
-                    self.current_chunk().write_instruction(
-                        OpCode::GetGlobal,
-                        dest as u8,
-                        0,
-                        0,
-                        idx as u32,
-                    );
+                    if self.addr_taken_globals.contains(name)
+                        && !self
+                            .global_types
+                            .get(name)
+                            .is_some_and(|t| self.raw_structs.contains(t) || t.starts_with("function:"))
+                    {
+                        let ptr_reg = std::cmp::max(self.next_reg, dest + 1);
+                        self.current_chunk().write_instruction(
+                            OpCode::GetGlobal,
+                            ptr_reg as u8,
+                            0,
+                            0,
+                            idx as u32,
+                        );
+                        let kind = self.addr_taken_global_kind(name);
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        self.current_chunk().write_instruction(
+                            OpCode::RawLoad,
+                            dest as u8,
+                            ptr_reg as u8,
+                            0,
+                            meta_idx,
+                        );
+                    } else {
+                        self.current_chunk().write_instruction(
+                            OpCode::GetGlobal,
+                            dest as u8,
+                            0,
+                            0,
+                            idx as u32,
+                        );
+                    }
                 }
             }
             Expr::Assign(name, val, assign_loc) => {
@@ -197,15 +247,44 @@ impl Compiler {
                     let expected_struct = expected_ty
                         .as_deref()
                         .filter(|t| self.structs.contains_key(*t));
-                    self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
-                    if dest != idx {
+                    if self.addr_taken_slots.contains(&idx) {
+                        let val_tmp = std::cmp::max(self.next_reg, dest + 1);
+                        self.compile_expr_with_expected_struct(val, val_tmp, expected_struct)?;
+                        let kind = self.addr_taken_scalar_kind(idx).unwrap_or(RawScalarKind::I64);
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
                         self.current_chunk().write_instruction(
-                            OpCode::Move,
+                            OpCode::RawStore,
                             idx as u8,
-                            dest as u8,
+                            val_tmp as u8,
                             0,
-                            0,
+                            meta_idx,
                         );
+                        if dest != val_tmp {
+                            self.current_chunk().write_instruction(
+                                OpCode::Move,
+                                dest as u8,
+                                val_tmp as u8,
+                                0,
+                                0,
+                            );
+                        }
+                    } else {
+                        self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
+                        if dest != idx {
+                            self.current_chunk().write_instruction(
+                                OpCode::Move,
+                                idx as u8,
+                                dest as u8,
+                                0,
+                                0,
+                            );
+                        }
                     }
                 } else if let Some(upval_idx) = self.resolve_upvalue(name) {
                     let (_, is_const, ref decl_loc, ref ty_opt) = self.upvalue_names[upval_idx];
@@ -248,17 +327,56 @@ impl Compiler {
                     let expected_struct = expected_ty
                         .as_deref()
                         .filter(|t| self.structs.contains_key(*t));
-                    self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
                     let idx = self
                         .current_chunk()
                         .add_constant(Value::string_from_str(name.as_str()));
-                    self.current_chunk().write_instruction(
-                        OpCode::SetGlobal,
-                        dest as u8,
-                        0,
-                        0,
-                        idx as u32,
-                    );
+                    if self.addr_taken_globals.contains(name)
+                        && !expected_struct.is_some()
+                    {
+                        let ptr_reg = std::cmp::max(self.next_reg, dest + 1);
+                        let val_tmp = ptr_reg + 1;
+                        self.compile_expr_with_expected_struct(val, val_tmp, expected_struct)?;
+                        self.current_chunk().write_instruction(
+                            OpCode::GetGlobal,
+                            ptr_reg as u8,
+                            0,
+                            0,
+                            idx as u32,
+                        );
+                        let kind = self.addr_taken_global_kind(name);
+                        let meta_idx = self.current_chunk().raw_ops.len() as u32;
+                        self.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        self.current_chunk().write_instruction(
+                            OpCode::RawStore,
+                            ptr_reg as u8,
+                            val_tmp as u8,
+                            0,
+                            meta_idx,
+                        );
+                        if dest != val_tmp {
+                            self.current_chunk().write_instruction(
+                                OpCode::Move,
+                                dest as u8,
+                                val_tmp as u8,
+                                0,
+                                0,
+                            );
+                        }
+                    } else {
+                        self.compile_expr_with_expected_struct(val, dest, expected_struct)?;
+                        self.current_chunk().write_instruction(
+                            OpCode::SetGlobal,
+                            dest as u8,
+                            0,
+                            0,
+                            idx as u32,
+                        );
+                    }
                 }
             }
             Expr::Unary(op, inner) => {
@@ -319,6 +437,9 @@ impl Compiler {
                 self.patch_jump(end_jump);
             }
             Expr::Binary(left, op, right) => {
+                if self.compile_raw_ptr_arith(left, op, right, dest)? {
+                    return Ok(());
+                }
                 self.compile_expr(left, dest)?;
                 let temp = std::cmp::max(self.next_reg, dest + 1);
                 self.compile_expr(right, temp)?;
@@ -392,10 +513,16 @@ impl Compiler {
                     self.patch_jump(jump_to_end);
                 }
             }
-            Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
-                self.compile_call(callee, args, dest)?;
+            Expr::Call(callee, args) => {
+                self.compile_call(callee, &[], args, dest)?;
+            }
+            Expr::GenericCall(callee, type_args, args) => {
+                self.compile_call(callee, type_args, args, dest)?;
             }
             Expr::Get(obj, name) => {
+                if self.compile_raw_get(expr, dest)? {
+                    return Ok(());
+                }
                 self.compile_expr(obj, dest)?;
                 let name_idx = self
                     .current_chunk()
@@ -411,6 +538,9 @@ impl Compiler {
                 self.record_struct_reg_hint(obj, pc);
             }
             Expr::Set(obj, name, val) => {
+                if self.compile_raw_field_set(obj, name, val, dest)? {
+                    return Ok(());
+                }
                 self.compile_expr(obj, dest)?;
                 let temp = std::cmp::max(self.next_reg, dest + 1);
                 let expected_field_struct = self
@@ -478,6 +608,9 @@ impl Compiler {
                 );
             }
             Expr::StructInst(struct_name, pairs, _) => {
+                if self.raw_structs.contains(struct_name) {
+                    return self.compile_unmanaged_struct_init(struct_name, pairs, dest);
+                }
                 let start_reg = std::cmp::max(self.next_reg, dest);
                 let field_types: std::collections::HashMap<String, String> = self
                     .structs
@@ -534,6 +667,15 @@ impl Compiler {
                 compiler.current_struct = self.current_struct.clone();
                 compiler.current_return_type = return_type.as_ref().map(|t| t.to_string());
                 compiler.effects = self.effects.clone();
+                compiler.raw_structs = self.raw_structs.clone();
+                compiler.raw_struct_methods = self.raw_struct_methods.clone();
+                compiler.addr_taken_globals = self.addr_taken_globals.clone();
+                compiler.addr_taken_locals = super::raw_mem::collect_addr_taken_stmt_set(body);
+                if let Some(ref ret_s) = compiler.current_return_type {
+                    if compiler.raw_structs.contains(ret_s) {
+                        compiler.current_chunk().return_struct = Some(ret_s.clone());
+                    }
+                }
                 compiler.function.arity = params.len();
                 compiler.function.is_async = *is_async;
                 compiler.function.name = self.current_binding_name.clone();
@@ -549,14 +691,51 @@ impl Compiler {
 
                 compiler.next_reg = params.len();
                 compiler.begin_scope();
-                for param in params {
+                for (p_idx, param) in params.iter().enumerate() {
+                    let p_ty = param.ty.as_ref().map(|t| t.to_string());
+                    let is_scalar_addr_taken = compiler.addr_taken_locals.contains(&param.name)
+                        && !p_ty.as_deref().is_some_and(|t| compiler.raw_structs.contains(t));
                     compiler.locals.push(Local {
                         name: param.name.clone(),
                         depth: compiler.scope_depth,
                         is_const: false,
                         loc: crate::frontend::SourceLocation::default(),
-                        ty: param.ty.as_ref().map(|t| t.to_string()),
+                        ty: p_ty.clone(),
                     });
+                    if is_scalar_addr_taken {
+                        let tmp_reg = params.len();
+                        let (size, align, kind) =
+                            compiler.addr_taken_scalar_size_align(p_ty.as_deref());
+                        compiler.current_chunk().write_instruction(
+                            OpCode::Move,
+                            tmp_reg as u8,
+                            p_idx as u8,
+                            0,
+                            0,
+                        );
+                        compiler.current_chunk().write_instruction(
+                            OpCode::StackAlloc,
+                            p_idx as u8,
+                            align.min(128) as u8,
+                            0,
+                            size.max(1) as u32,
+                        );
+                        let meta_idx = compiler.current_chunk().raw_ops.len() as u32;
+                        compiler.current_chunk().raw_ops.push(RawOpMeta {
+                            elem_size: 0,
+                            field_offset: 0,
+                            kind,
+                            has_index: false,
+                        });
+                        compiler.current_chunk().write_instruction(
+                            OpCode::RawStore,
+                            p_idx as u8,
+                            tmp_reg as u8,
+                            0,
+                            meta_idx,
+                        );
+                        compiler.addr_taken_slots.insert(p_idx);
+                    }
                 }
                 compiler.compile_stmt(body)?;
                 compiler.end_scope()?;
@@ -578,6 +757,9 @@ impl Compiler {
                 );
             }
             Expr::GetIndex(obj, index) => {
+                if self.compile_raw_get(expr, dest)? {
+                    return Ok(());
+                }
                 self.compile_expr(obj, dest)?;
                 let temp = std::cmp::max(self.next_reg, dest + 1);
                 self.compile_expr(index, temp)?;
@@ -590,6 +772,9 @@ impl Compiler {
                 );
             }
             Expr::SetIndex(obj, index, val) => {
+                if self.compile_raw_index_set(obj, index, val, dest)? {
+                    return Ok(());
+                }
                 self.compile_expr(obj, dest)?;
                 let temp1 = std::cmp::max(self.next_reg, dest + 1);
                 self.compile_expr(index, temp1)?;
@@ -676,21 +861,29 @@ impl Compiler {
             Expr::New(inner) => {
                 self.compile_expr(inner, dest)?;
             }
-            Expr::Slice(target, _, _) | Expr::Deref(target, _) | Expr::AddrOf(target, _) => {
-                self.compile_expr(target, dest)?;
+            Expr::Slice(target, start, end) => {
+                if !self.compile_raw_slice(target, start.as_deref(), end.as_deref(), dest)? {
+                    self.compile_expr(target, dest)?;
+                }
+            }
+            Expr::Deref(target, _) => {
+                if !self.compile_raw_get(expr, dest)? {
+                    self.compile_expr(target, dest)?;
+                }
+            }
+            Expr::AddrOf(target, _) => {
+                if !self.compile_raw_addr_of(target, dest)? {
+                    self.compile_expr(target, dest)?;
+                }
             }
             Expr::SetDeref(ptr_expr, val, _) => {
-                self.compile_expr(ptr_expr, dest)?;
-                self.compile_expr(val, dest)?;
+                if !self.compile_raw_deref_set(ptr_expr, val, dest)? {
+                    self.compile_expr(ptr_expr, dest)?;
+                    self.compile_expr(val, dest)?;
+                }
             }
             Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => {
-                self.current_chunk().write_instruction(
-                    OpCode::LoadNull,
-                    dest as u8,
-                    0,
-                    0,
-                    0,
-                );
+                self.compile_compiletime_layout(expr, dest)?;
             }
         }
         Ok(())

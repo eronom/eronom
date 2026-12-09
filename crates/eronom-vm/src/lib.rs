@@ -34,7 +34,7 @@ pub mod vm {
 
 // Re-export key structures to maintain public API compatibility
 pub use eronom_core::value::Value;
-pub use eronom_core::bytecode::{Function, Chunk, OpCode, ArrayMethodType};
+pub use eronom_core::bytecode::{Function, Chunk, OpCode, ArrayMethodType, RawScalarKind, RawOpMeta};
 pub use eronom_core::gc::{
     gc_allocate, gc_free_all, gc_mark_value, gc_mark_object, gc_blacken_object,
     mark_value, mark_object, gc_write_barrier, gc_epoch,

@@ -31,6 +31,7 @@ struct AotRuntimeState {
     interned_literals: FnvHashMap<(usize, usize), Value>,
     structs: FnvHashMap<String, ShapePtr>,
     struct_shapes: Vec<ShapePtr>,
+    raw_str_pins: FnvHashMap<String, (*const u8, usize)>,
     exc_pending: bool,
     exc_value: Value,
 }
@@ -43,6 +44,7 @@ impl AotRuntimeState {
             interned_literals: FnvHashMap::default(),
             structs: FnvHashMap::default(),
             struct_shapes: Vec::new(),
+            raw_str_pins: FnvHashMap::default(),
             exc_pending: false,
             exc_value: Value::null(),
         }
@@ -601,6 +603,107 @@ pub use crate::aot_rt_objects::{
     er_aot_struct_add_method, er_aot_struct_begin, er_aot_struct_finish,
 };
 
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_alloc(bytes: i64, zeroed: i64) -> *mut u8 {
+    let sz = if bytes <= 0 { 1usize } else { bytes as usize };
+    unsafe {
+        if zeroed != 0 {
+            crate::alloc::mi_zalloc_aligned(sz, 16) as *mut u8
+        } else {
+            crate::alloc::mi_malloc_aligned(sz, 16) as *mut u8
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_free(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe {
+            crate::alloc::mi_free(ptr);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_memcpy(dst: *mut u8, src: *const u8, bytes: i64) {
+    if !dst.is_null() && !src.is_null() && bytes > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, bytes as usize);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_memset(dst: *mut u8, val: i64, bytes: i64) {
+    if !dst.is_null() && bytes > 0 {
+        unsafe {
+            std::ptr::write_bytes(dst, (val & 0xff) as u8, bytes as usize);
+        }
+    }
+}
+
+/// Writes `{ ptr: u64, len: u64 }` of string `val` into `dst`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_store_str(dst: *mut u8, val: u64) {
+    if dst.is_null() {
+        return;
+    }
+    let v = Value(val);
+    let (ptr, len) = if let Some(s) = v.as_str() {
+        with_aot_state(|state| {
+            if let Some(&(p, l)) = state.raw_str_pins.get(s) {
+                (p, l)
+            } else {
+                let mut bytes = Vec::with_capacity(s.len() + 1);
+                bytes.extend_from_slice(s.as_bytes());
+                bytes.push(0);
+                let boxed = bytes.into_boxed_slice();
+                let raw_p = Box::into_raw(boxed) as *const u8;
+                state.raw_str_pins.insert(s.to_string(), (raw_p, s.len()));
+                (raw_p, s.len())
+            }
+        })
+    } else if v.is_raw_ptr() {
+        let p = v.as_raw_ptr();
+        let len = if p.is_null() {
+            0usize
+        } else {
+            unsafe {
+                let mut n = 0usize;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                n
+            }
+        };
+        (p as *const u8, len)
+    } else {
+        (std::ptr::null(), 0usize)
+    };
+    unsafe {
+        std::ptr::write_unaligned(dst as *mut u64, ptr as u64);
+        std::ptr::write_unaligned(dst.add(8) as *mut u64, len as u64);
+    }
+}
+
+/// Reads `{ ptr: u64, len: u64 }` from `src` and returns a NaN-boxed string `Value`.
+#[unsafe(no_mangle)]
+pub extern "C" fn er_aot_raw_load_str(src: *const u8) -> u64 {
+    if src.is_null() {
+        return alloc_aot_string("").0;
+    }
+    unsafe {
+        let ptr = std::ptr::read_unaligned(src as *const u64) as *const u8;
+        let len = std::ptr::read_unaligned(src.add(8) as *const u64) as usize;
+        if ptr.is_null() || len == 0 {
+            return alloc_aot_string("").0;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let s = std::str::from_utf8(slice).unwrap_or("");
+        alloc_aot_string(s).0
+    }
+}
+
 /// Resolves an AOT runtime symbol name to its C-ABI function pointer inside `eronom-core`.
 pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
     let addr = match name {
@@ -665,6 +768,12 @@ pub fn resolve_aot_symbol(name: &str) -> Option<*const ()> {
         "er_aot_struct_finish" => er_aot_struct_finish as *const (),
         "er_aot_alloc_struct" => er_aot_alloc_struct as *const (),
         "er_aot_gc_write_barrier" => er_aot_gc_write_barrier as *const (),
+        "er_aot_raw_alloc" => er_aot_raw_alloc as *const (),
+        "er_aot_raw_free" => er_aot_raw_free as *const (),
+        "er_aot_raw_memcpy" => er_aot_raw_memcpy as *const (),
+        "er_aot_raw_memset" => er_aot_raw_memset as *const (),
+        "er_aot_raw_store_str" => er_aot_raw_store_str as *const (),
+        "er_aot_raw_load_str" => er_aot_raw_load_str as *const (),
         _ => return None,
     };
     Some(addr)

@@ -23,6 +23,7 @@ use eronom::vm::Compiler;
 pub mod jit;
 pub mod payload;
 pub mod prune;
+mod raw_mem;
 
 fn find_eir_handler<'a>(
     handlers: &'a [EirExceptionHandler],
@@ -122,6 +123,12 @@ pub struct CraneliftBackend {
     str_eq_fid: Option<FuncId>,
     json_stringify_fid: Option<FuncId>,
     str_concat_fid: Option<FuncId>,
+    raw_alloc_fid: Option<FuncId>,
+    raw_free_fid: Option<FuncId>,
+    raw_memcpy_fid: Option<FuncId>,
+    raw_memset_fid: Option<FuncId>,
+    cstr_len_fid: Option<FuncId>,
+    sret_funcs: HashMap<String, (usize, usize)>,
     global_data_ids: HashMap<String, DataId>,
     struct_shape_data_ids: HashMap<String, DataId>,
     string_literals: HashMap<String, DataId>,
@@ -195,6 +202,12 @@ impl CraneliftBackend {
             str_eq_fid: None,
             json_stringify_fid: None,
             str_concat_fid: None,
+            raw_alloc_fid: None,
+            raw_free_fid: None,
+            raw_memcpy_fid: None,
+            raw_memset_fid: None,
+            cstr_len_fid: None,
+            sret_funcs: HashMap::new(),
             global_data_ids: HashMap::new(),
             struct_shape_data_ids: HashMap::new(),
             string_literals: HashMap::new(),
@@ -935,6 +948,7 @@ impl CraneliftBackend {
                 self.print_str_fid = Some(print_str_fid);
             }
         }
+        self.declare_non_gc_raw_helpers(eir)?;
 
         // Declare native runtime imports only for legacy non-stub server builds
         if self.is_server && !self.uses_gc_stub {
@@ -1032,12 +1046,27 @@ impl CraneliftBackend {
 
         // 3. Declare all E-IR functions (and companion AOT thunks when targeting GC stubs)
         for func in &eir.functions {
+            if func.name != "main" && func.name != "er_main" {
+                if let Some(ref ret_struct_name) = func.return_struct {
+                    if let Some(layout) = eir.struct_layouts.get(ret_struct_name) {
+                        if layout.size_bytes > 0 {
+                            self.sret_funcs.insert(
+                                func.name.clone(),
+                                (layout.size_bytes, layout.align_bytes.max(8)),
+                            );
+                        }
+                    }
+                }
+            }
             let mut sig = self.module.make_signature();
             if self.uses_gc_stub && func.uses_upvalues {
                 sig.params.push(AbiParam::new(types::I64)); // closure_self *mut GcObject
             }
             for pty in &func.param_types {
                 sig.params.push(AbiParam::new(map_eir_type_to_clif(*pty)));
+            }
+            if self.sret_funcs.contains_key(&func.name) {
+                sig.params.push(AbiParam::new(types::I64)); // hidden sret buffer ptr
             }
             if func.name == "main" {
                 sig.returns.push(AbiParam::new(types::I64));
@@ -1132,7 +1161,7 @@ impl CraneliftBackend {
         eir: &EirModule,
     ) -> anyhow::Result<()> {
         use std::collections::BTreeSet;
-        use eronom_core::value::{PTR_MASK, TAG_FALSE, TAG_FUNCTION, TAG_NULL, TAG_TRUE};
+        use eronom_core::value::{PTR_MASK, TAG_FALSE, TAG_FUNCTION, TAG_NULL, TAG_RAW_PTR, TAG_STRING, TAG_TRUE};
 
         #[inline]
         fn store_shadow_slot(
@@ -1255,6 +1284,10 @@ impl CraneliftBackend {
 
         // Bind incoming closure_self and user arguments to initial register variables
         let params = builder.block_params(entry_block).to_vec();
+        let sret_ptr_val = self
+            .sret_funcs
+            .get(&func.name)
+            .and_then(|_| params.get(param_offset + func.arity).copied());
         if let Some(self_var) = closure_self_var {
             builder.def_var(self_var, params[0]);
         }
@@ -1397,6 +1430,16 @@ impl CraneliftBackend {
                                 let t_val = builder.ins().iconst(types::I64, TAG_TRUE as i64);
                                 let f_val = builder.ins().iconst(types::I64, TAG_FALSE as i64);
                                 builder.ins().select(is_t, t_val, f_val)
+                            }
+                            EirType::Ptr => {
+                                let pv = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                                let is_null = builder.ins().icmp_imm_s(IntCC::Equal, pv, 0);
+                                let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                                let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                                let masked = builder.ins().band(pv, ptr_mask);
+                                let raw_tag = builder.ins().iconst(types::I64, TAG_RAW_PTR as i64);
+                                let tagged = builder.ins().bor(masked, raw_tag);
+                                builder.ins().select(is_null, null_val, tagged)
                             }
                             _ => self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?,
                         }
@@ -1596,7 +1639,17 @@ impl CraneliftBackend {
                                 builder.ins().uextend(types::I64, c)
                             }
                             EirBinaryOp::Eq => {
-                                if let Some(streq_fid) = self.str_eq_fid {
+                                if *ty == EirType::Ptr {
+                                    let c = if self.uses_gc_stub {
+                                        let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                                        let lp = builder.ins().band(l, mask);
+                                        let rp = builder.ins().band(r, mask);
+                                        builder.ins().icmp(IntCC::Equal, lp, rp)
+                                    } else {
+                                        builder.ins().icmp(IntCC::Equal, l, r)
+                                    };
+                                    builder.ins().uextend(types::I64, c)
+                                } else if let Some(streq_fid) = self.str_eq_fid {
                                     let streq_ref = self.module.declare_func_in_func(streq_fid, builder.func);
                                     let call_inst = builder.ins().call(streq_ref, &[l, r]);
                                     builder.inst_results(call_inst)[0]
@@ -1606,8 +1659,16 @@ impl CraneliftBackend {
                                 }
                             }
                             EirBinaryOp::Ne => {
-                                let c = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::NotEqual, l, r);
-                                builder.ins().uextend(types::I64, c)
+                                if *ty == EirType::Ptr && self.uses_gc_stub {
+                                    let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                                    let lp = builder.ins().band(l, mask);
+                                    let rp = builder.ins().band(r, mask);
+                                    let c = builder.ins().icmp(IntCC::NotEqual, lp, rp);
+                                    builder.ins().uextend(types::I64, c)
+                                } else {
+                                    let c = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::NotEqual, l, r);
+                                    builder.ins().uextend(types::I64, c)
+                                }
                             }
                         };
                         self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, res, false)?;
@@ -1676,16 +1737,30 @@ impl CraneliftBackend {
                 }
                 EirInst::Call { dest, func_name, args, ret_ty } => {
                     if let Some(&(target_fid, ref target_sig)) = self.declared_funcs.get(func_name) {
-                        let expected_arity = target_sig.params.len();
+                        let sret_info = self.sret_funcs.get(func_name).copied();
+                        let user_arity = if sret_info.is_some() {
+                            target_sig.params.len().saturating_sub(1)
+                        } else {
+                            target_sig.params.len()
+                        };
                         let target_ref = self.module.declare_func_in_func(target_fid, builder.func);
-                        let mut arg_vals = Vec::with_capacity(expected_arity);
-                        for i in 0..expected_arity {
+                        let mut arg_vals = Vec::with_capacity(target_sig.params.len());
+                        for i in 0..user_arity {
                             if let Some(&arg_reg) = args.get(i) {
                                 arg_vals.push(self.read_int_reg(builder, &int_vars, &promoted_cells, arg_reg)?);
                             } else {
                                 let fill = if self.uses_gc_stub { TAG_NULL as i64 } else { 0 };
                                 arg_vals.push(builder.ins().iconst(types::I64, fill));
                             }
+                        }
+                        if let Some((sret_size, sret_align)) = sret_info {
+                            let sret_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                sret_size.max(1) as u32,
+                                sret_align.max(1).trailing_zeros() as u8,
+                            ));
+                            let sret_addr = builder.ins().stack_addr(types::I64, sret_slot, 0);
+                            arg_vals.push(sret_addr);
                         }
                         let call_inst = builder.ins().call(target_ref, &arg_vals);
                         let results = builder.inst_results(call_inst);
@@ -1746,23 +1821,34 @@ impl CraneliftBackend {
                     terminated = false;
                 }
                 EirInst::Return { val } => {
-                    let ret_vals: Vec<cranelift_codegen::ir::Value> = if let Some((reg, ty)) = val {
-                        if self.uses_gc_stub && func.name == "main" {
-                            if *ty == EirType::I64 {
-                                vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
+                    let sret_size_opt = self.sret_funcs.get(&func.name).map(|(sz, _)| *sz);
+                    let ret_vals: Vec<cranelift_codegen::ir::Value> =
+                        if let (Some(sret_size), Some(sret_ptr), Some((reg, _))) =
+                            (sret_size_opt, sret_ptr_val, val)
+                        {
+                            let src_val = self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?;
+                            let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let src_ptr = builder.ins().band(src_val, mask);
+                            let sz_v = builder.ins().iconst(types::I64, sret_size as i64);
+                            self.emit_raw_memcpy_call(builder, sret_ptr, src_ptr, sz_v)?;
+                            vec![sret_ptr]
+                        } else if let Some((reg, ty)) = val {
+                            if self.uses_gc_stub && func.name == "main" {
+                                if *ty == EirType::I64 {
+                                    vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
+                                } else {
+                                    vec![builder.ins().iconst(types::I64, 0)]
+                                }
+                            } else if *ty == EirType::F64 {
+                                vec![builder.use_var(float_vars[*reg])]
                             } else {
-                                vec![builder.ins().iconst(types::I64, 0)]
+                                vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
                             }
-                        } else if *ty == EirType::F64 {
-                            vec![builder.use_var(float_vars[*reg])]
+                        } else if func.name == "main" {
+                            vec![builder.ins().iconst(types::I64, 0)]
                         } else {
-                            vec![self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?]
-                        }
-                    } else if func.name == "main" {
-                        vec![builder.ins().iconst(types::I64, 0)]
-                    } else {
-                        Vec::new()
-                    };
+                            Vec::new()
+                        };
 
                     if shadow_slot.is_some() {
                         self.call_aot_rt(builder, "er_aot_pop_roots", &[], None, &[])?;
@@ -1779,10 +1865,37 @@ impl CraneliftBackend {
                             "er_aot_print_val"
                         };
                         self.call_aot_rt(builder, sym, &[types::I64], None, &[val])?;
-                    } else if let Some(print_i64_fid) = self.print_i64_fid {
-                        let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
+                    } else if self.print_i64_fid.is_some() {
                         let val = self.read_int_reg(builder, &int_vars, &promoted_cells, *reg)?;
-                        builder.ins().call(print_ref, &[val]);
+                        if let Some(print_str_fid) = self.print_str_fid {
+                            let tag_mask = builder.ins().iconst(types::I64, (!PTR_MASK) as i64);
+                            let str_tag = builder.ins().iconst(types::I64, TAG_STRING as i64);
+                            let masked_tag = builder.ins().band(val, tag_mask);
+                            let is_str = builder.ins().icmp(IntCC::Equal, masked_tag, str_tag);
+                            let str_blk = builder.create_block();
+                            let int_blk = builder.create_block();
+                            let done_blk = builder.create_block();
+                            builder.ins().brif(is_str, str_blk, &[], int_blk, &[]);
+
+                            builder.switch_to_block(str_blk);
+                            let print_s_ref = self.module.declare_func_in_func(print_str_fid, builder.func);
+                            let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let raw_ptr = builder.ins().band(val, ptr_mask);
+                            builder.ins().call(print_s_ref, &[raw_ptr]);
+                            builder.ins().jump(done_blk, &[]);
+
+                            builder.switch_to_block(int_blk);
+                            let print_i_ref = self
+                                .module
+                                .declare_func_in_func(self.print_i64_fid.unwrap(), builder.func);
+                            builder.ins().call(print_i_ref, &[val]);
+                            builder.ins().jump(done_blk, &[]);
+
+                            builder.switch_to_block(done_blk);
+                        } else if let Some(print_i64_fid) = self.print_i64_fid {
+                            let print_ref = self.module.declare_func_in_func(print_i64_fid, builder.func);
+                            builder.ins().call(print_ref, &[val]);
+                        }
                     }
                 }
                 EirInst::ConstString { dest, val } => {
@@ -2460,7 +2573,138 @@ impl CraneliftBackend {
                         align_shift,
                     ));
                     let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    if safe_size <= 64 {
+                        let mut off = 0u32;
+                        while off + 8 <= safe_size {
+                            builder.ins().store(MemFlagsData::new(), zero, addr, off as i32);
+                            off += 8;
+                        }
+                        let zero_b = builder.ins().ireduce(types::I8, zero);
+                        while off < safe_size {
+                            builder.ins().store(MemFlagsData::new(), zero_b, addr, off as i32);
+                            off += 1;
+                        }
+                    } else {
+                        let sz_v = builder.ins().iconst(types::I64, safe_size as i64);
+                        self.emit_raw_memset_call(builder, addr, zero, sz_v)?;
+                    }
                     self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, addr, false)?;
+                }
+                EirInst::RawAlloc { dest, count, elem_size, zeroed } => {
+                    let count_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *count)?;
+                    let bytes_v = if *elem_size <= 1 {
+                        count_v
+                    } else {
+                        let es = builder.ins().iconst(types::I64, *elem_size as i64);
+                        builder.ins().imul(count_v, es)
+                    };
+                    let z_v = builder.ins().iconst(types::I64, if *zeroed { 1 } else { 0 });
+                    let ptr_val = if self.uses_gc_stub {
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_raw_alloc",
+                            &[types::I64, types::I64],
+                            Some(types::I64),
+                            &[bytes_v, z_v],
+                        )?
+                        .unwrap()
+                    } else if let Some(alloc_fid) = self.raw_alloc_fid {
+                        let alloc_ref = self.module.declare_func_in_func(alloc_fid, builder.func);
+                        let call_inst = builder.ins().call(alloc_ref, &[bytes_v, z_v]);
+                        builder.inst_results(call_inst)[0]
+                    } else {
+                        builder.ins().iconst(types::I64, 0)
+                    };
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, ptr_val, false)?;
+                }
+                EirInst::RawFree { ptr } => {
+                    let ptr_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *ptr)?;
+                    let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                    let masked = builder.ins().band(ptr_v, mask);
+                    if self.uses_gc_stub {
+                        self.call_aot_rt(
+                            builder,
+                            "er_aot_raw_free",
+                            &[types::I64],
+                            None,
+                            &[masked],
+                        )?;
+                    } else if let Some(free_fid) = self.raw_free_fid {
+                        let free_ref = self.module.declare_func_in_func(free_fid, builder.func);
+                        builder.ins().call(free_ref, &[masked]);
+                    }
+                }
+                EirInst::RawLoad {
+                    dest,
+                    base,
+                    index,
+                    elem_size,
+                    field_offset,
+                    kind,
+                } => {
+                    self.emit_raw_load_inst(
+                        builder,
+                        &int_vars,
+                        &float_vars,
+                        &promoted_cells,
+                        shadow_slot,
+                        *dest,
+                        *base,
+                        *index,
+                        *elem_size,
+                        *field_offset,
+                        *kind,
+                    )?;
+                }
+                EirInst::RawStore {
+                    base,
+                    val,
+                    index,
+                    elem_size,
+                    field_offset,
+                    kind,
+                } => {
+                    self.emit_raw_store_inst(
+                        builder,
+                        &int_vars,
+                        &float_vars,
+                        &promoted_cells,
+                        *base,
+                        *val,
+                        *index,
+                        *elem_size,
+                        *field_offset,
+                        *kind,
+                    )?;
+                }
+                EirInst::PtrAdd {
+                    dest,
+                    base,
+                    index,
+                    elem_size,
+                } => {
+                    let base_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *base)?;
+                    let idx_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *index)?;
+                    let addr = self.compute_raw_effective_addr(builder, base_v, Some(idx_v), *elem_size, 0);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, addr, false)?;
+                }
+                EirInst::MemCopy { dst, src, bytes } => {
+                    let dst_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *dst)?;
+                    let src_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *src)?;
+                    let bytes_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *bytes)?;
+                    let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                    let dst_p = builder.ins().band(dst_v, mask);
+                    let src_p = builder.ins().band(src_v, mask);
+                    self.emit_raw_memcpy_call(builder, dst_p, src_p, bytes_v)?;
+                }
+                EirInst::MemSet { dst, val, bytes } => {
+                    let dst_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *dst)?;
+                    let val_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *val)?;
+                    let bytes_v = self.read_int_reg(builder, &int_vars, &promoted_cells, *bytes)?;
+                    let mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                    let dst_p = builder.ins().band(dst_v, mask);
+                    self.emit_raw_memset_call(builder, dst_p, val_v, bytes_v)?;
                 }
                 EirInst::AllocStruct { dest, name, fields } => {
                     if self.uses_gc_stub {
@@ -3447,6 +3691,7 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
         }
         let mut str_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut null_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut bool_regs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
         for inst in &func.instructions {
             match inst {
@@ -3474,7 +3719,7 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                 | EirInst::ConstF64 { .. }
                 | EirInst::IntToFloat { .. } => return true,
                 EirInst::MakeClosure { upvalues, .. } if !upvalues.is_empty() => return true,
-                EirInst::Box { from_ty: EirType::F64 | EirType::Bool, .. } => return true,
+                EirInst::Box { from_ty: EirType::F64, .. } => return true,
                 EirInst::Binary { ty: EirType::F64, .. } => return true,
                 EirInst::Binary {
                     op: EirBinaryOp::Mod | EirBinaryOp::BitAnd | EirBinaryOp::BitOr | EirBinaryOp::BitXor | EirBinaryOp::Shl | EirBinaryOp::Shr,
@@ -3484,10 +3729,12 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                 EirInst::Unary { op: EirUnaryOp::Not | EirUnaryOp::Neg, ty: EirType::Dynamic | EirType::F64, .. } => return true,
                 EirInst::ConstString { dest, .. } => {
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                     str_regs.insert(*dest);
                 }
                 EirInst::ConstNull { dest } => {
                     str_regs.remove(dest);
+                    bool_regs.remove(dest);
                     null_regs.insert(*dest);
                 }
                 EirInst::Move { dest, src, .. } => {
@@ -3501,27 +3748,78 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                     } else {
                         null_regs.remove(dest);
                     }
+                    if bool_regs.contains(src) {
+                        bool_regs.insert(*dest);
+                    } else {
+                        bool_regs.remove(dest);
+                    }
                 }
-                EirInst::Box { dest, src, .. } => {
-                    if *dest == *src {
+                EirInst::Box { dest, src, from_ty } => {
+                    if *from_ty == EirType::Bool {
+                        str_regs.remove(dest);
+                        null_regs.remove(dest);
+                        bool_regs.insert(*dest);
+                    } else {
+                        if str_regs.contains(src) {
+                            str_regs.insert(*dest);
+                        } else {
+                            str_regs.remove(dest);
+                        }
+                        if null_regs.contains(src) {
+                            null_regs.insert(*dest);
+                        } else {
+                            null_regs.remove(dest);
+                        }
+                        if bool_regs.contains(src) {
+                            bool_regs.insert(*dest);
+                        } else {
+                            bool_regs.remove(dest);
+                        }
+                    }
+                }
+                EirInst::Binary { dest, op, ty, left, right } => {
+                    let is_ptr_or_null_eq = matches!(op, EirBinaryOp::Eq | EirBinaryOp::Ne)
+                        && !str_regs.contains(left)
+                        && !str_regs.contains(right)
+                        && !bool_regs.contains(left)
+                        && !bool_regs.contains(right);
+                    if !is_ptr_or_null_eq
+                        && *ty != EirType::Ptr
+                        && (str_regs.contains(left)
+                            || str_regs.contains(right)
+                            || null_regs.contains(left)
+                            || null_regs.contains(right)
+                            || bool_regs.contains(left)
+                            || bool_regs.contains(right))
+                    {
                         return true;
                     }
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
-                EirInst::Binary { dest, left, right, .. } => {
-                    if str_regs.contains(left) || str_regs.contains(right) || null_regs.contains(left) || null_regs.contains(right) {
-                        return true;
-                    }
+                EirInst::RawAlloc { dest, .. } | EirInst::StackAlloc { dest, .. } | EirInst::PtrAdd { dest, .. } => {
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
+                }
+                EirInst::RawFree { .. } | EirInst::RawStore { .. } | EirInst::MemCopy { .. } | EirInst::MemSet { .. } => {}
+                EirInst::RawLoad { dest, kind, .. } => {
+                    if matches!(kind, eronom_core::RawScalarKind::StrSlice) {
+                        str_regs.insert(*dest);
+                    } else {
+                        str_regs.remove(dest);
+                    }
+                    null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
                 EirInst::Unary { dest, src, .. } => {
-                    if str_regs.contains(src) || null_regs.contains(src) {
+                    if str_regs.contains(src) || null_regs.contains(src) || bool_regs.contains(src) {
                         return true;
                     }
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
                 EirInst::BranchIfFalse { cond, .. } => {
                     if str_regs.contains(cond) || null_regs.contains(cond) {
@@ -3534,6 +3832,7 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                         || eronom_core::stdlib::is_core_stdlib_global(name)
                         || eronom::vm::net::natives::is_net_stdlib_global(name)
                         || null_regs.contains(src)
+                        || bool_regs.contains(src)
                     {
                         return true;
                     }
@@ -3553,6 +3852,7 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                     }
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                     if global_has_str.get(name.as_str()).copied().unwrap_or(false)
                         && global_has_non_str.get(name.as_str()).copied().unwrap_or(false)
                     {
@@ -3560,33 +3860,36 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
                     }
                 }
                 EirInst::Call { dest, args, .. } => {
-                    if args.iter().any(|r| str_regs.contains(r) || null_regs.contains(r)) {
+                    if args.iter().any(|r| str_regs.contains(r) || null_regs.contains(r) || bool_regs.contains(r)) {
                         return true;
                     }
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
                 EirInst::CallDynamic { dest, callee, args } => {
-                    if args.iter().any(|r| null_regs.contains(r)) {
+                    if args.iter().any(|r| null_regs.contains(r) || bool_regs.contains(r)) {
                         return true;
                     }
                     let _ = callee;
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
                 EirInst::Print { reg, .. } | EirInst::Println { reg, .. } => {
-                    if str_regs.contains(reg) || null_regs.contains(reg) {
+                    if str_regs.contains(reg) || null_regs.contains(reg) || bool_regs.contains(reg) {
                         return true;
                     }
                 }
                 EirInst::Return { val: Some((reg, _)) } => {
-                    if str_regs.contains(reg) {
+                    if str_regs.contains(reg) || bool_regs.contains(reg) {
                         return true;
                     }
                 }
                 EirInst::ConstI64 { dest, .. } | EirInst::ConstBool { dest, .. } | EirInst::ConstFuncPtr { dest, .. } | EirInst::MakeClosure { dest, .. } => {
                     str_regs.remove(dest);
                     null_regs.remove(dest);
+                    bool_regs.remove(dest);
                 }
                 _ => {}
             }
@@ -6568,5 +6871,121 @@ both:600:right=200
 gc:wb_assigned_long_string_value:120:{\"x\":12,\"y\":34}
 ";
         assert_eq!(stdout, expected, "Unexpected static struct ops stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_zero_gc_manual_memory_raw_pointers_e2e() {
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let script_path = temp_dir.join(format!("test_zero_gc_raw_{}.er", pid));
+        let out_path = temp_dir.join(format!("test_zero_gc_raw_bin_{}", pid));
+
+        let script = r#"
+struct Stats {
+    packets_processed: int,
+}
+
+struct Person {
+    name: str,
+    age: i32,
+}
+
+fn processNetworkPacket(buffer_size: int): Stats {
+    let mut stats: Stats = Stats { packets_processed: 0 };
+
+    raw {
+        let ptr: *i32 = Memory.alloc(buffer_size);
+        defer Memory.free(ptr);
+
+        ptr[0] = 0x12345678;
+        ptr[1] = 100;
+
+        let magic: i32 = ptr[0];
+        let val2: i32 = *(ptr + 1);
+        if (magic == 0x12345678 && val2 == 100) {
+            stats.packets_processed += 1;
+        }
+    }
+
+    return stats;
+}
+
+let s = processNetworkPacket(64);
+print(s.packets_processed);
+
+raw {
+    let people: *Person = Memory.alloc(2 * sizeof(Person));
+    defer Memory.free(people);
+
+    people.name = "vishnu";
+    people.age = 25;
+    people[1].name = "arjun";
+    people[1].age = 30;
+
+    print(people.name);
+    print(people.age);
+    print(people[1].name);
+    print(people[1].age);
+    print(offsetof(Person, age));
+    print(sizeof(Person));
+    print(alignof(Person));
+
+    let typed_buf: *i32 = Memory.alloc<i32>(4);
+    defer Memory.free(typed_buf);
+    typed_buf[2] = 777;
+    print(typed_buf[2]);
+
+    let opt: ?*i32 = null;
+    if (opt == null) {
+        print(111);
+    }
+}
+
+let local_p = Person { name: "stack_ok", age: 9 };
+print(local_p.name);
+print(local_p.age);
+
+let mut counter: i32 = 10;
+raw {
+    let cp: *i32 = &counter;
+    *cp = 42;
+}
+print(counter);
+"#;
+
+        std::fs::write(&script_path, script).unwrap();
+        let stmts = parse_and_resolve_imports(&script_path).unwrap();
+        let compiler = Compiler::new();
+        let function = compiler.compile(&stmts).unwrap();
+        let eir_module = lower::lower_program(&function, "zero_gc_raw");
+        assert!(
+            !eir_requires_gc_stub(&eir_module),
+            "Pure manual-memory program must use StubTier::None (no GC stub), E-IR:\n{:#?}",
+            eir_module
+        );
+
+        let res = build_cranelift_binary(&script_path, &out_path, None);
+        let _ = std::fs::remove_file(&script_path);
+        assert!(res.is_ok(), "Zero-GC manual memory AOT build failed: {:?}", res.err());
+
+        let actual_bin = if out_path.exists() {
+            out_path.clone()
+        } else {
+            out_path.with_extension("exe")
+        };
+        let out = Command::new(&actual_bin)
+            .output()
+            .expect("Failed to execute zero-GC manual memory binary");
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(out_path.with_extension("exe"));
+        assert!(
+            out.status.success(),
+            "Zero-GC manual memory binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let expected = "1\nvishnu\n25\narjun\n30\n16\n24\n8\n777\n111\nstack_ok\n9\n42\n";
+        assert_eq!(stdout, expected, "Unexpected zero-GC stdout:\n{}", stdout);
     }
 }

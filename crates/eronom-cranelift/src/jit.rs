@@ -933,6 +933,18 @@ impl CraneliftJitEngine {
                         builder.ins().return_(&[ret_status]);
                         terminated = true;
                     }
+                    OpCode::StackAlloc
+                    | OpCode::RawAlloc
+                    | OpCode::RawFree
+                    | OpCode::RawLoad
+                    | OpCode::RawStore
+                    | OpCode::RawPtrAdd
+                    | OpCode::RawMemCopy => {
+                        return Err(anyhow::anyhow!(
+                            "Raw memory opcode {:?} JIT lowering implemented in Phase 5",
+                            inst.op
+                        ));
+                    }
                 }
             }
 

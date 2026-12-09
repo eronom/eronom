@@ -1,4 +1,5 @@
 use fnv::FnvHashMap;
+pub use eronom_core::RawScalarKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EirType {
@@ -133,6 +134,27 @@ pub enum EirInst {
     ArraySet { arr: usize, index: usize, val: usize },
     AllocStruct { dest: usize, name: String, fields: usize },
     StackAlloc { dest: usize, size: usize, align: usize },
+    RawAlloc { dest: usize, count: usize, elem_size: usize, zeroed: bool },
+    RawFree { ptr: usize },
+    RawLoad {
+        dest: usize,
+        base: usize,
+        index: Option<usize>,
+        elem_size: usize,
+        field_offset: usize,
+        kind: RawScalarKind,
+    },
+    RawStore {
+        base: usize,
+        val: usize,
+        index: Option<usize>,
+        elem_size: usize,
+        field_offset: usize,
+        kind: RawScalarKind,
+    },
+    PtrAdd { dest: usize, base: usize, index: usize, elem_size: usize },
+    MemCopy { dst: usize, src: usize, bytes: usize },
+    MemSet { dst: usize, val: usize, bytes: usize },
     DefineStruct {
         name: String,
         fields: Vec<String>,
@@ -190,6 +212,7 @@ pub struct EirFunction {
     pub arity: usize,
     pub param_types: Vec<EirType>,
     pub return_type: EirType,
+    pub return_struct: Option<String>,
     pub reg_count: usize,
     pub uses_upvalues: bool,
     pub handlers: Vec<EirExceptionHandler>,

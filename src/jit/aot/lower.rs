@@ -1,5 +1,5 @@
 use fnv::FnvHashMap;
-use crate::vm::bytecode::{Function, Instruction, OpCode};
+use crate::vm::bytecode::{Function, Instruction, OpCode, RawScalarKind};
 use super::ir::{
     EirBinaryOp, EirExceptionHandler, EirFunction, EirInst, EirModule, EirType, EirUnaryOp,
     StructLayout,
@@ -127,7 +127,9 @@ fn aot_analyze_types(
                 if ra < num_regs {
                     let l_ty = cur_in.get(rb).copied().unwrap_or(EirType::Dynamic);
                     let r_ty = cur_in.get(rc).copied().unwrap_or(EirType::Dynamic);
-                    out[ra] = if l_ty == EirType::I64 && r_ty == EirType::I64 {
+                    out[ra] = if (l_ty == EirType::I64 && r_ty == EirType::I64)
+                        || (inst.op == OpCode::Sub && l_ty == EirType::Ptr && r_ty == EirType::Ptr)
+                    {
                         EirType::I64
                     } else if is_numeric_scalar(l_ty) && is_numeric_scalar(r_ty) {
                         EirType::F64
@@ -186,6 +188,37 @@ fn aot_analyze_types(
                     out[ra] = EirType::Bool;
                 }
             }
+            OpCode::StackAlloc | OpCode::RawAlloc | OpCode::RawPtrAdd => {
+                if ra < num_regs {
+                    out[ra] = EirType::Ptr;
+                }
+            }
+            OpCode::RawLoad => {
+                if ra < num_regs {
+                    use crate::vm::bytecode::RawScalarKind;
+                    out[ra] = match func
+                        .chunk
+                        .raw_ops
+                        .get(inst.operand as usize)
+                        .map(|m| m.kind)
+                    {
+                        Some(
+                            RawScalarKind::I8
+                            | RawScalarKind::U8
+                            | RawScalarKind::I16
+                            | RawScalarKind::U16
+                            | RawScalarKind::I32
+                            | RawScalarKind::U32
+                            | RawScalarKind::I64
+                            | RawScalarKind::U64,
+                        ) => EirType::I64,
+                        Some(RawScalarKind::F32 | RawScalarKind::F64) => EirType::F64,
+                        Some(RawScalarKind::Bool) => EirType::Bool,
+                        Some(RawScalarKind::Ptr) => EirType::Ptr,
+                        Some(RawScalarKind::StrSlice) | None => EirType::Dynamic,
+                    };
+                }
+            }
             // Control-flow and write-side-effect opcodes do not assign `ra`.
             OpCode::Jump
             | OpCode::JumpIfFalse
@@ -198,7 +231,10 @@ fn aot_analyze_types(
             | OpCode::SetUpvalue
             | OpCode::DefineStruct
             | OpCode::CloseUpvalue
-            | OpCode::Throw => {}
+            | OpCode::Throw
+            | OpCode::RawFree
+            | OpCode::RawStore
+            | OpCode::RawMemCopy => {}
             _ => {
                 if ra < num_regs {
                     out[ra] = EirType::Dynamic;
@@ -623,7 +659,10 @@ fn aot_analyze_structs(
             | OpCode::SetUpvalue
             | OpCode::DefineStruct
             | OpCode::CloseUpvalue
-            | OpCode::Throw => {}
+            | OpCode::Throw
+            | OpCode::RawFree
+            | OpCode::RawStore
+            | OpCode::RawMemCopy => {}
             _ => {
                 if ra < num_regs {
                     out_s[ra] = RegStructState::Unknown;
@@ -773,6 +812,7 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         | OpCode::Closure
         | OpCode::DefineStruct
         | OpCode::CloseUpvalue
+        | OpCode::StackAlloc
         | OpCode::Jump
         | OpCode::Loop => false,
         OpCode::Move
@@ -782,6 +822,7 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         | OpCode::TypeOf
         | OpCode::ToIter
         | OpCode::ArrayLen
+        | OpCode::RawAlloc
         | OpCode::GetProperty => rb == reg,
         OpCode::JumpIfFalse
         | OpCode::DefineGlobal
@@ -789,6 +830,7 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         | OpCode::SetUpvalue
         | OpCode::Await
         | OpCode::Throw
+        | OpCode::RawFree
         | OpCode::Return => ra == reg,
         OpCode::Add
         | OpCode::Sub
@@ -803,9 +845,11 @@ fn inst_reads_reg(inst: &Instruction, reg: usize) -> bool {
         | OpCode::Equal
         | OpCode::Greater
         | OpCode::Less
+        | OpCode::RawLoad
+        | OpCode::RawPtrAdd
         | OpCode::GetIndex => rb == reg || rc == reg,
         OpCode::SetProperty => ra == reg || rb == reg,
-        OpCode::SetIndex => ra == reg || rb == reg || rc == reg,
+        OpCode::SetIndex | OpCode::RawStore | OpCode::RawMemCopy => ra == reg || rb == reg || rc == reg,
         OpCode::Call => reg >= rb && reg <= rb + opnd,
         OpCode::MakeArray => reg >= rb && reg < rb + opnd,
         OpCode::MakeObject => reg >= rb && reg < rb + 2 * opnd,
@@ -825,7 +869,10 @@ fn inst_writes_reg_unconditionally(inst: &Instruction, reg: usize) -> bool {
         | OpCode::SetUpvalue
         | OpCode::DefineStruct
         | OpCode::CloseUpvalue
-        | OpCode::Throw => false,
+        | OpCode::Throw
+        | OpCode::RawFree
+        | OpCode::RawStore
+        | OpCode::RawMemCopy => false,
         _ => inst.ra as usize == reg,
     }
 }
@@ -1275,7 +1322,9 @@ fn lower_function_with_all_symbols(
                     OpCode::Sub => EirBinaryOp::Sub,
                     _ => EirBinaryOp::Mul,
                 };
-                let (bin_ty, l_reg, r_reg) = if rb_ty == EirType::I64 && rc_ty == EirType::I64 {
+                let (bin_ty, l_reg, r_reg) = if (rb_ty == EirType::I64 && rc_ty == EirType::I64)
+                    || (inst.op == OpCode::Sub && rb_ty == EirType::Ptr && rc_ty == EirType::Ptr)
+                {
                     (EirType::I64, rb, rc)
                 } else if is_numeric_scalar(rb_ty) && is_numeric_scalar(rc_ty) {
                     let l = emitter.ensure_f64(rb, rb_ty);
@@ -1354,7 +1403,9 @@ fn lower_function_with_all_symbols(
                 }
             }
             OpCode::Equal => {
-                let (cmp_ty, l_reg, r_reg) = if rb_ty == rc_ty && matches!(rb_ty, EirType::I64 | EirType::F64 | EirType::Bool) {
+                let (cmp_ty, l_reg, r_reg) = if rb_ty == EirType::Ptr || rc_ty == EirType::Ptr {
+                    (EirType::Ptr, rb, rc)
+                } else if rb_ty == rc_ty && matches!(rb_ty, EirType::I64 | EirType::F64 | EirType::Bool) {
                     (rb_ty, rb, rc)
                 } else if is_numeric_scalar(rb_ty) && is_numeric_scalar(rc_ty) {
                     let l = emitter.ensure_f64(rb, rb_ty);
@@ -1383,7 +1434,9 @@ fn lower_function_with_all_symbols(
                 } else {
                     EirBinaryOp::Lt
                 };
-                let (cmp_ty, l_reg, r_reg) = if rb_ty == EirType::I64 && rc_ty == EirType::I64 {
+                let (cmp_ty, l_reg, r_reg) = if (rb_ty == EirType::I64 && rc_ty == EirType::I64)
+                    || (rb_ty == EirType::Ptr && rc_ty == EirType::Ptr)
+                {
                     (EirType::I64, rb, rc)
                 } else if is_numeric_scalar(rb_ty) && is_numeric_scalar(rc_ty) {
                     let l = emitter.ensure_f64(rb, rb_ty);
@@ -1813,7 +1866,9 @@ fn lower_function_with_all_symbols(
             OpCode::Return => {
                 is_branch_or_term = true;
                 let ra_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
-                if name == "main" {
+                if func.chunk.return_struct.is_some() && name != "main" {
+                    emitter.instructions.push(EirInst::Return { val: Some((ra, EirType::Ptr)) });
+                } else if name == "main" {
                     emitter.instructions.push(EirInst::Return { val: Some((ra, ra_ty)) });
                 } else {
                     let ret_reg = emitter.ensure_dynamic(ra, ra_ty);
@@ -1836,6 +1891,115 @@ fn lower_function_with_all_symbols(
                 let ra_ty = cur_in.get(ra).copied().unwrap_or(EirType::Dynamic);
                 let boxed_val = emitter.ensure_dynamic(ra, ra_ty);
                 emitter.instructions.push(EirInst::Throw { val: boxed_val });
+            }
+            OpCode::StackAlloc => {
+                reg_fns.remove(&ra);
+                emitter.instructions.push(EirInst::StackAlloc {
+                    dest: ra,
+                    size: operand.max(1),
+                    align: rb.max(1),
+                });
+            }
+            OpCode::RawAlloc => {
+                reg_fns.remove(&ra);
+                emitter.instructions.push(EirInst::RawAlloc {
+                    dest: ra,
+                    count: rb,
+                    elem_size: operand.max(1),
+                    zeroed: (rc & 1) != 0,
+                });
+            }
+            OpCode::RawFree => {
+                emitter.instructions.push(EirInst::RawFree { ptr: ra });
+            }
+            OpCode::RawLoad => {
+                reg_fns.remove(&ra);
+                let meta = func
+                    .chunk
+                    .raw_ops
+                    .get(operand)
+                    .copied()
+                    .unwrap_or(crate::vm::bytecode::RawOpMeta {
+                        elem_size: 8,
+                        field_offset: 0,
+                        kind: RawScalarKind::I64,
+                        has_index: false,
+                    });
+                let load_ty = cur_out.get(ra).copied().unwrap_or(EirType::Dynamic);
+                let d = scalar_dest(&mut emitter, load_ty);
+                emitter.instructions.push(EirInst::RawLoad {
+                    dest: d,
+                    base: rb,
+                    index: meta.has_index.then_some(rc),
+                    elem_size: meta.elem_size,
+                    field_offset: meta.field_offset,
+                    kind: meta.kind,
+                });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box {
+                        dest: ra,
+                        src: d,
+                        from_ty: load_ty,
+                    });
+                }
+            }
+            OpCode::RawStore => {
+                let meta = func
+                    .chunk
+                    .raw_ops
+                    .get(operand)
+                    .copied()
+                    .unwrap_or(crate::vm::bytecode::RawOpMeta {
+                        elem_size: 8,
+                        field_offset: 0,
+                        kind: RawScalarKind::I64,
+                        has_index: false,
+                    });
+                let val_reg = if matches!(meta.kind, RawScalarKind::F32 | RawScalarKind::F64) {
+                    emitter.ensure_f64(rb, rb_ty)
+                } else {
+                    rb
+                };
+                emitter.instructions.push(EirInst::RawStore {
+                    base: ra,
+                    val: val_reg,
+                    index: meta.has_index.then_some(rc),
+                    elem_size: meta.elem_size,
+                    field_offset: meta.field_offset,
+                    kind: meta.kind,
+                });
+            }
+            OpCode::RawPtrAdd => {
+                reg_fns.remove(&ra);
+                let d = scalar_dest(&mut emitter, EirType::Ptr);
+                emitter.instructions.push(EirInst::PtrAdd {
+                    dest: d,
+                    base: rb,
+                    index: rc,
+                    elem_size: operand.max(1),
+                });
+                if d != ra {
+                    emitter.instructions.push(EirInst::Box {
+                        dest: ra,
+                        src: d,
+                        from_ty: EirType::Ptr,
+                    });
+                }
+            }
+            OpCode::RawMemCopy => {
+                if operand == 1 {
+                    emitter.instructions.push(EirInst::MemSet {
+                        dst: ra,
+                        val: rb,
+                        bytes: rc,
+                    });
+                } else {
+                    emitter.instructions.push(EirInst::MemCopy {
+                        dst: ra,
+                        src: rb,
+                        bytes: rc,
+                    });
+                }
             }
         }
 
@@ -1919,6 +2083,7 @@ fn lower_function_with_all_symbols(
         arity: func.arity,
         param_types,
         return_type: EirType::Dynamic,
+        return_struct: func.chunk.return_struct.clone(),
         reg_count: emitter.next_temp,
         uses_upvalues,
         handlers,
@@ -2177,6 +2342,33 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
     }
     func_return_structs.retain(|_, ret_ty| module.struct_layouts.contains_key(ret_ty));
 
+    for (s_name, fields) in &main_func.struct_field_types {
+        if !module.struct_layouts.contains_key(s_name) {
+            let mut field_offsets = FnvHashMap::default();
+            let mut field_names = Vec::with_capacity(fields.len());
+            let mut field_types = FnvHashMap::default();
+            for (idx, (fname, fty)) in fields.iter().enumerate() {
+                field_offsets.insert(fname.clone(), idx);
+                field_names.push(fname.clone());
+                field_types.insert(fname.clone(), fty.clone());
+            }
+            module.struct_layouts.insert(
+                s_name.clone(),
+                StructLayout {
+                    name: s_name.clone(),
+                    field_offsets,
+                    field_byte_offsets: FnvHashMap::default(),
+                    field_sizes: FnvHashMap::default(),
+                    field_names,
+                    field_types,
+                    field_count: fields.len(),
+                    size_bytes: 0,
+                    align_bytes: 1,
+                    is_unmanaged: true,
+                },
+            );
+        }
+    }
     // Compute exact packed ABI byte offsets, sizes, alignments, and unmanaged eligibility
     let mut layout_inputs = std::collections::HashMap::new();
     for (s_name, sl) in &module.struct_layouts {
@@ -2433,6 +2625,7 @@ mod tests {
             arity: 0,
             param_types: Vec::new(),
             return_type: EirType::Dynamic,
+            return_struct: None,
             reg_count: 1,
             uses_upvalues: false,
             handlers: Vec::new(),

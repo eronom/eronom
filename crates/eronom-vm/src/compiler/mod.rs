@@ -1,5 +1,6 @@
 mod structs;
 mod types;
+mod raw_mem;
 mod await_handles;
 mod expr_call;
 mod expr_inc_dec;
@@ -14,7 +15,7 @@ pub use types::{get_expr_type, is_type_compatible, check_type};
 use crate::frontend::Stmt;
 use crate::vm::bytecode::{Chunk, Function, OpCode, UpvalueDescriptor};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,11 @@ pub struct Compiler {
     pub(crate) in_raw_block: bool,
     pub(crate) effects: Rc<RefCell<crate::frontend::FunctionEffects>>,
     pub(crate) current_binding_name: Option<String>,
+    pub(crate) raw_structs: Rc<HashSet<String>>,
+    pub(crate) raw_struct_methods: Rc<RefCell<HashMap<(String, String), Function>>>,
+    pub(crate) addr_taken_locals: HashSet<String>,
+    pub(crate) addr_taken_slots: HashSet<usize>,
+    pub(crate) addr_taken_globals: Rc<HashSet<String>>,
 }
 
 impl Default for Compiler {
@@ -104,6 +110,11 @@ impl Compiler {
             in_raw_block: false,
             effects: Rc::new(RefCell::new(crate::frontend::FunctionEffects::default())),
             current_binding_name: None,
+            raw_structs: Rc::new(HashSet::new()),
+            raw_struct_methods: Rc::new(RefCell::new(HashMap::new())),
+            addr_taken_locals: HashSet::new(),
+            addr_taken_slots: HashSet::new(),
+            addr_taken_globals: Rc::new(HashSet::new()),
         }
     }
 
@@ -136,6 +147,9 @@ impl Compiler {
                 .struct_field_types
                 .insert(s_name.clone(), flat.fields.clone());
         }
+        self.raw_structs = Rc::new(self.compute_raw_structs(stmts));
+        self.addr_taken_locals = raw_mem::collect_addr_taken_in_stmts(stmts);
+        self.addr_taken_globals = Rc::new(raw_mem::collect_addr_taken_globals(stmts));
         collect_interfaces(stmts, &mut self.interfaces);
 
         for stmt in stmts {
