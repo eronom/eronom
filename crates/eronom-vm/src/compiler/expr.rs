@@ -671,9 +671,11 @@ impl Compiler {
                 compiler.raw_struct_methods = self.raw_struct_methods.clone();
                 compiler.addr_taken_globals = self.addr_taken_globals.clone();
                 compiler.addr_taken_locals = super::raw_mem::collect_addr_taken_stmt_set(body);
-                if let Some(ref ret_s) = compiler.current_return_type {
-                    if compiler.raw_structs.contains(ret_s) {
+                if let Some(ret_s) = compiler.current_return_type.clone() {
+                    if compiler.raw_structs.contains(&ret_s) {
                         compiler.current_chunk().return_struct = Some(ret_s.clone());
+                        compiler.current_chunk().return_struct_size =
+                            compiler.struct_byte_layout(&ret_s).map(|l| l.size_bytes).unwrap_or(0);
                     }
                 }
                 compiler.function.arity = params.len();

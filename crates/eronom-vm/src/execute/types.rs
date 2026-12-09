@@ -38,6 +38,8 @@ pub struct VM {
     pub use_evented_io: bool,
     pub open_upvalues: Vec<*mut GcObject>,
     pub thrown_value: Value,
+    pub raw_stack_allocs: Vec<(usize, *mut u8)>,
+    pub raw_str_pins: FnvHashMap<String, Box<[u8]>>,
 
     // Subsystems
     pub shapes: ShapeRegistry,
@@ -87,6 +89,8 @@ pub fn trigger_jit_reset_ic() {
 
 impl Drop for VM {
     fn drop(&mut self) {
+        self.free_raw_stack_for_depth(0);
+        self.raw_str_pins.clear();
         trigger_jit_reset_ic();
         if let Some(ctx) = self.mir_ctx {
             unsafe {

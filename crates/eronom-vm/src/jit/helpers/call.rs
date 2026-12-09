@@ -89,6 +89,8 @@ pub extern "C" fn er_jit_call_fast(
         );
 
         if res == 1 {
+            let callee_depth = (*vm).frames.len();
+            let ret_val_out = (*vm).finalize_raw_frame_return(func, ret_val_out, callee_depth);
             if !(*vm).stack.is_empty() {
                 if !func.is_pure {
                     (*vm).close_upvalues(slots_offset);

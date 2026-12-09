@@ -11,6 +11,7 @@ pub mod loop_ops_obj;
 pub mod loop_ops_call;
 pub mod loop_jit;
 pub mod loop_impl;
+pub mod raw_mem;
 
 #[cfg(test)]
 pub mod tests;
@@ -59,6 +60,8 @@ impl VM {
             use_evented_io: true,
             open_upvalues: Vec::new(),
             thrown_value: Value::null(),
+            raw_stack_allocs: Vec::new(),
+            raw_str_pins: FnvHashMap::default(),
             shapes: types::ShapeRegistry::new(),
             event_loop: types::VmEventLoop::new(),
             scheduler: FiberScheduler::new(),

@@ -331,6 +331,8 @@ impl VM {
                     }
                     // YieldReturn: a Return instruction yielded to the JIT orchestrator.
                     let caller_dest_reg = frame.dest_reg;
+                    let callee_depth = self.frames.len();
+                    let ret_val_out = self.finalize_raw_frame_return(func, ret_val_out, callee_depth);
                     self.close_upvalues(frame.slots_offset);
                     self.frames.pop();
                     if self.frames.len() <= target_depth {
@@ -412,6 +414,8 @@ impl VM {
                         let curr_func = get_raw_func(self.frames[frame_idx].function);
                         if let Some(handler) = curr_func.chunk.find_handler(curr_ip).cloned() {
                             while self.frames.len() > frame_idx + 1 {
+                                let popped_depth = self.frames.len();
+                                self.free_raw_stack_for_depth(popped_depth);
                                 self.frames.pop();
                             }
                             let frame_slots_target = self.stack.as_mut_ptr().add(self.frames[frame_idx].slots_offset);
@@ -420,6 +424,8 @@ impl VM {
                             return self.execute_loop_interpreter(0);
                         } else {
                             if self.frames.len() > 1 {
+                                let popped_depth = self.frames.len();
+                                self.free_raw_stack_for_depth(popped_depth);
                                 self.frames.pop();
                             } else {
                                 break;

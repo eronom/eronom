@@ -562,3 +562,134 @@ fn test_defer_and_errdefer_execution_semantics() {
         "d2,d1:999,body:0,loop:0,loop:1,loop:2,always,on_err,always,caught:boom"
     );
 }
+
+#[test]
+fn test_raw_pointer_vm_and_jit_parity() {
+    let source = r#"
+        struct Stats {
+            packets_processed: int,
+        }
+
+        struct Person {
+            name: str,
+            age: i32,
+        }
+
+        fn processNetworkPacket(buffer_size: int): Stats {
+            let mut stats: Stats = Stats { packets_processed: 0 };
+
+            raw {
+                let ptr: *i32 = Memory.alloc(buffer_size);
+                defer Memory.free(ptr);
+
+                ptr[0] = 0x12345678;
+                ptr[1] = 100;
+
+                let magic: i32 = ptr[0];
+                let val2: i32 = *(ptr + 1);
+                if (magic == 0x12345678 && val2 == 100) {
+                    stats.packets_processed += 1;
+                }
+            }
+
+            return stats;
+        }
+
+        let s = processNetworkPacket(64);
+        let pkt_count = s.packets_processed;
+
+        let mut p0_name = "";
+        let mut p0_age = 0;
+        let mut p1_name = "";
+        let mut p1_age = 0;
+        let mut typed_val = 0;
+        let mut null_ok = false;
+
+        raw {
+            let people: *Person = Memory.alloc(2 * sizeof(Person));
+            defer Memory.free(people);
+
+            people.name = "vishnu";
+            people.age = 25;
+            people[1].name = "arjun";
+            people[1].age = 30;
+
+            p0_name = people.name;
+            p0_age = people.age;
+            p1_name = people[1].name;
+            p1_age = people[1].age;
+
+            let typed_buf: *i32 = Memory.alloc<i32>(4);
+            defer Memory.free(typed_buf);
+            typed_buf[2] = 777;
+            typed_val = typed_buf[2];
+
+            let opt: ?*i32 = null;
+            if (opt == null) {
+                null_ok = true;
+            }
+        }
+
+        let local_p = Person { name: "stack_ok", age: 9 };
+        let local_name = local_p.name;
+        let local_age = local_p.age;
+
+        let mut counter: i32 = 10;
+        raw {
+            let cp: *i32 = &counter;
+            *cp = 42;
+        }
+        let final_counter = counter;
+    "#;
+
+    let vm = run_code(source).unwrap();
+    assert_eq!(vm.get_global("pkt_count").unwrap().as_number(), 1.0);
+    assert_eq!(vm.get_global("p0_name").unwrap().as_str().unwrap(), "vishnu");
+    assert_eq!(vm.get_global("p0_age").unwrap().as_number(), 25.0);
+    assert_eq!(vm.get_global("p1_name").unwrap().as_str().unwrap(), "arjun");
+    assert_eq!(vm.get_global("p1_age").unwrap().as_number(), 30.0);
+    assert_eq!(vm.get_global("typed_val").unwrap().as_number(), 777.0);
+    assert!(vm.get_global("null_ok").unwrap().as_boolean());
+    assert_eq!(vm.get_global("local_name").unwrap().as_str().unwrap(), "stack_ok");
+    assert_eq!(vm.get_global("local_age").unwrap().as_number(), 9.0);
+    assert_eq!(vm.get_global("final_counter").unwrap().as_number(), 42.0);
+
+    // Explicitly verify eager Cranelift JIT (`jit_threshold = 0`) and null-deref error parity.
+    for (use_jit, threshold) in [(false, 20usize), (true, 0usize)] {
+        let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::jit::init_jit_hooks();
+        crate::jit::reset_jit_state();
+        gc_free_all();
+
+        let tokens = crate::frontend::lex(source);
+        let mut parser = crate::frontend::Parser::new(tokens);
+        let stmts = parser.parse().unwrap();
+        let function = Compiler::new().compile(&stmts).unwrap();
+        let mut mode_vm = VM::new();
+        mode_vm.use_jit = use_jit;
+        mode_vm.jit_threshold = threshold;
+        mode_vm.run(function).unwrap();
+        assert_eq!(mode_vm.get_global("pkt_count").unwrap().as_number(), 1.0);
+        assert_eq!(mode_vm.get_global("final_counter").unwrap().as_number(), 42.0);
+        crate::jit::reset_jit_state();
+        gc_free_all();
+
+        // Null pointer dereference reports an error cleanly under both modes.
+        let bad_src = r#"
+            raw {
+                let p: ?*i32 = null;
+                let x = p[0];
+            }
+        "#;
+        let bad_toks = crate::frontend::lex(bad_src);
+        let bad_stmts = crate::frontend::Parser::new(bad_toks).parse().unwrap();
+        let bad_fn = Compiler::new().compile(&bad_stmts).unwrap();
+        let mut bad_vm = VM::new();
+        bad_vm.use_jit = use_jit;
+        bad_vm.jit_threshold = threshold;
+        let err = bad_vm.run(bad_fn).expect_err("Expected null deref error");
+        assert!(err.contains("Null pointer dereference"), "Got: {}", err);
+        crate::jit::reset_jit_state();
+        gc_free_all();
+    }
+}

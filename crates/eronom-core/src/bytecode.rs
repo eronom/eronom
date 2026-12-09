@@ -133,19 +133,41 @@ pub struct Instruction {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RawScalarKind {
-    I8,
-    U8,
-    I16,
-    U16,
-    I32,
-    U32,
-    I64,
-    U64,
-    F32,
-    F64,
-    Bool,
-    Ptr,
-    StrSlice,
+    I8 = 0,
+    U8 = 1,
+    I16 = 2,
+    U16 = 3,
+    I32 = 4,
+    U32 = 5,
+    I64 = 6,
+    U64 = 7,
+    F32 = 8,
+    F64 = 9,
+    Bool = 10,
+    Ptr = 11,
+    StrSlice = 12,
+}
+
+impl RawScalarKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::I8),
+            1 => Some(Self::U8),
+            2 => Some(Self::I16),
+            3 => Some(Self::U16),
+            4 => Some(Self::I32),
+            5 => Some(Self::U32),
+            6 => Some(Self::I64),
+            7 => Some(Self::U64),
+            8 => Some(Self::F32),
+            9 => Some(Self::F64),
+            10 => Some(Self::Bool),
+            11 => Some(Self::Ptr),
+            12 => Some(Self::StrSlice),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +187,7 @@ pub struct Chunk {
     pub struct_reg_hints: FnvHashMap<usize, String>,
     pub raw_ops: Vec<RawOpMeta>,
     pub return_struct: Option<String>,
+    pub return_struct_size: usize,
 }
 
 impl Chunk {
