@@ -503,3 +503,62 @@ fn test_undeclared_assignment_fails() {
         gc_free_all();
     }
 }
+
+#[test]
+fn test_defer_and_errdefer_execution_semantics() {
+    let source = r#"
+        let log = ""
+        fn push_log(item) {
+            if (log == "") {
+                log = item
+            } else {
+                log = log + "," + item
+            }
+        }
+
+        fn test_lifo_and_return() {
+            let x = 10
+            defer push_log("d1:" + x)
+            defer {
+                x = 999
+                push_log("d2")
+            }
+            return x
+        }
+        let ret_val = test_lifo_and_return()
+
+        for i in 0..4 {
+            defer push_log("loop:" + i)
+            if (i == 1) {
+                continue
+            }
+            if (i == 2) {
+                break
+            }
+            push_log("body:" + i)
+        }
+
+        fn may_fail(should_fail) {
+            defer push_log("always")
+            errdefer push_log("on_err")
+            if (should_fail) {
+                throw "boom"
+            }
+            return 7
+        }
+
+        let ok_res = may_fail(false)
+        try {
+            may_fail(true)
+        } catch (e) {
+            push_log("caught:" + e)
+        }
+    "#;
+    let vm = run_code(source).unwrap();
+    assert_eq!(vm.get_global("ret_val").unwrap().as_number(), 10.0);
+    assert_eq!(vm.get_global("ok_res").unwrap().as_number(), 7.0);
+    assert_eq!(
+        vm.get_global("log").unwrap().as_str().unwrap(),
+        "d2,d1:999,body:0,loop:0,loop:1,loop:2,always,on_err,always,caught:boom"
+    );
+}

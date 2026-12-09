@@ -2451,6 +2451,17 @@ impl CraneliftBackend {
                         }
                     }
                 }
+                EirInst::StackAlloc { dest, size, align } => {
+                    let safe_size = (*size).max(1) as u32;
+                    let align_shift = (*align).max(1).trailing_zeros() as u8;
+                    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        safe_size,
+                        align_shift,
+                    ));
+                    let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    self.write_int_reg(builder, &int_vars, &promoted_cells, shadow_slot, *dest, addr, false)?;
+                }
                 EirInst::AllocStruct { dest, name, fields } => {
                     if self.uses_gc_stub {
                         let slot_ptr = if let Some(&shape_data_id) = self.struct_shape_data_ids.get(name) {

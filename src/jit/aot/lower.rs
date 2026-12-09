@@ -2141,10 +2141,14 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
                     StructLayout {
                         name: s_name.clone(),
                         field_offsets,
+                        field_byte_offsets: FnvHashMap::default(),
+                        field_sizes: FnvHashMap::default(),
                         field_names,
                         field_types,
                         field_count,
                         size_bytes: field_count * 8,
+                        align_bytes: 8,
+                        is_unmanaged: false,
                     },
                 );
                 if let Some(&methods_val) = f.chunk.constants.get(inst.rb as usize) {
@@ -2172,6 +2176,38 @@ pub fn lower_program(main_func: &Function, module_name: &str) -> EirModule {
         struct_ctors.remove(bad);
     }
     func_return_structs.retain(|_, ret_ty| module.struct_layouts.contains_key(ret_ty));
+
+    // Compute exact packed ABI byte offsets, sizes, alignments, and unmanaged eligibility
+    let mut layout_inputs = std::collections::HashMap::new();
+    for (s_name, sl) in &module.struct_layouts {
+        let fields = sl
+            .field_names
+            .iter()
+            .map(|fname| {
+                let fty_str = sl.field_types.get(fname).map(|s| s.as_str()).unwrap_or("any");
+                (fname.clone(), crate::frontend::ast::TypeNode::from_type_str(fty_str))
+            })
+            .collect();
+        layout_inputs.insert(
+            s_name.clone(),
+            crate::frontend::layout::StructLayoutInput {
+                composed: Vec::new(),
+                fields,
+            },
+        );
+    }
+    for (s_name, sl) in module.struct_layouts.iter_mut() {
+        let mut visiting = std::collections::HashSet::new();
+        if let Ok(byte_layout) = crate::frontend::layout::compute_struct_layout(s_name, &layout_inputs, &mut visiting) {
+            sl.size_bytes = byte_layout.size_bytes;
+            sl.align_bytes = byte_layout.align_bytes;
+            sl.is_unmanaged = byte_layout.is_unmanaged;
+            for fl in byte_layout.fields {
+                sl.field_byte_offsets.insert(fl.name.clone(), fl.offset);
+                sl.field_sizes.insert(fl.name, fl.size);
+            }
+        }
+    }
 
     let empty_global_structs = FnvHashMap::default();
     let main_num_regs = calculate_max_regs(main_func).max(32);
@@ -2563,6 +2599,39 @@ let r = readNested(a)
             "Expected single-arg dynamic Outer(arr) to remain CallDynamic: {:?}",
             main_fn.instructions
         );
+    }
+
+    #[test]
+    fn test_lower_packed_struct_layout_and_unmanaged_flag() {
+        let code = r#"
+struct MixedRaw {
+    tag: u8,
+    count: i32,
+    ptr: *u8,
+    flag: bool,
+}
+struct ManagedHolder {
+    text: string,
+}
+"#;
+        let tokens = crate::frontend::lex(code);
+        let mut parser = crate::frontend::Parser::new(tokens);
+        let stmts = parser.parse().unwrap();
+        let compiler = crate::vm::compiler::Compiler::new();
+        let function = compiler.compile(&stmts).unwrap();
+        let eir = lower_program(&function, "packed_layout_test");
+
+        let raw_layout = eir.struct_layouts.get("MixedRaw").unwrap();
+        assert!(raw_layout.is_unmanaged);
+        assert_eq!(raw_layout.align_bytes, 8);
+        assert_eq!(raw_layout.size_bytes, 24);
+        assert_eq!(raw_layout.field_byte_offsets.get("tag"), Some(&0));
+        assert_eq!(raw_layout.field_byte_offsets.get("count"), Some(&4));
+        assert_eq!(raw_layout.field_byte_offsets.get("ptr"), Some(&8));
+        assert_eq!(raw_layout.field_byte_offsets.get("flag"), Some(&16));
+
+        let managed_layout = eir.struct_layouts.get("ManagedHolder").unwrap();
+        assert!(!managed_layout.is_unmanaged);
     }
 }
 

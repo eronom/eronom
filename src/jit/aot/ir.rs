@@ -132,6 +132,7 @@ pub enum EirInst {
     ArrayGet { dest: usize, arr: usize, index: usize },
     ArraySet { arr: usize, index: usize, val: usize },
     AllocStruct { dest: usize, name: String, fields: usize },
+    StackAlloc { dest: usize, size: usize, align: usize },
     DefineStruct {
         name: String,
         fields: Vec<String>,
@@ -173,10 +174,14 @@ pub struct EirExceptionHandler {
 pub struct StructLayout {
     pub name: String,
     pub field_offsets: FnvHashMap<String, usize>,
+    pub field_byte_offsets: FnvHashMap<String, usize>,
+    pub field_sizes: FnvHashMap<String, usize>,
     pub field_names: Vec<String>,
     pub field_types: FnvHashMap<String, String>,
     pub field_count: usize,
     pub size_bytes: usize,
+    pub align_bytes: usize,
+    pub is_unmanaged: bool,
 }
 
 #[derive(Clone, Debug)]

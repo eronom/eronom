@@ -559,6 +559,7 @@ impl Compiler {
                     });
                 }
                 compiler.compile_stmt(body)?;
+                compiler.end_scope()?;
                 compiler.current_chunk().write_instruction(OpCode::LoadNull, 0, 0, 0, 0);
                 compiler.current_chunk().write_instruction(OpCode::Return, 0, 0, 0, 0);
 

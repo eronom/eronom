@@ -120,11 +120,7 @@ impl Compiler {
                 }
             }
             Stmt::Block(stmts) => {
-                self.begin_scope();
-                for s in stmts {
-                    self.compile_stmt(s)?;
-                }
-                self.end_scope();
+                self.compile_block_stmts(stmts)?;
             }
             Stmt::If(cond, then_b, else_b) => {
                 let cond_reg = self.next_reg;
@@ -151,15 +147,19 @@ impl Compiler {
                 self.compile_for_in(var_name, iterable, body)?;
             }
             Stmt::Break => {
-                if self.loop_stack.is_empty() {
-                    return Err("Cannot use 'break' outside of a loop or switch statement".to_string());
-                }
+                let outer_depth = match self.loop_stack.last() {
+                    Some(ctx) => ctx.outer_depth,
+                    None => return Err("Cannot use 'break' outside of a loop or switch statement".to_string()),
+                };
+                self.emit_active_defers(outer_depth + 1, false)?;
                 let jmp = self.emit_jump(OpCode::Jump, 0);
                 self.loop_stack.last_mut().unwrap().break_jumps.push(jmp);
             }
             Stmt::Continue => {
                 let target_idx = self.loop_stack.iter().rposition(|c| !c.is_switch);
                 if let Some(idx) = target_idx {
+                    let body_base_depth = self.loop_stack[idx].body_base_depth;
+                    self.emit_active_defers(body_base_depth + 1, false)?;
                     let jmp = self.emit_jump(OpCode::Jump, 0);
                     self.loop_stack[idx].continue_jumps.push(jmp);
                 } else {
@@ -169,6 +169,16 @@ impl Compiler {
             Stmt::Throw(expr) => {
                 let reg = self.next_reg;
                 self.compile_expr(expr, reg)?;
+                let min_depth = self.try_unwind_depth + 1;
+                self.locals.push(Local {
+                    name: format!("*throw_tmp_{}", reg),
+                    depth: self.scope_depth,
+                    is_const: false,
+                    loc: crate::frontend::SourceLocation::default(),
+                    ty: None,
+                });
+                self.emit_active_defers(min_depth, true)?;
+                self.locals.pop();
                 self.current_chunk().write_instruction(OpCode::Throw, reg as u8, 0, 0, 0);
             }
             Stmt::Try(try_body, catch_clause, finally_body) => {
@@ -195,6 +205,18 @@ impl Compiler {
                         }
                     }
                     self.current_chunk().write_instruction(OpCode::LoadNull, reg as u8, 0, 0, 0);
+                }
+                if !self.defer_stack.is_empty() {
+                    // Protect evaluated return register from being overwritten by deferred statements
+                    self.locals.push(Local {
+                        name: format!("*ret_tmp_{}", reg),
+                        depth: self.scope_depth,
+                        is_const: false,
+                        loc: loc.clone(),
+                        ty: None,
+                    });
+                    self.emit_active_defers(0, false)?;
+                    self.locals.pop();
                 }
                 self.current_chunk().write_instruction(OpCode::Return, reg as u8, 0, 0, 0);
             }
@@ -257,14 +279,85 @@ impl Compiler {
                 self.concurrent_scopes.pop();
 
                 self.compile_await_handles(handles_reg)?;
-                self.end_scope();
+                self.end_scope()?;
             }
-            Stmt::Sync(body) | Stmt::RawBlock(body, _) => {
+            Stmt::Sync(body) => {
                 self.compile_stmt(body)?;
             }
-            Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
-                let _ = body;
+            Stmt::RawBlock(body, _) => {
+                let prev_raw = self.in_raw_block;
+                self.in_raw_block = true;
+                let res = self.compile_stmt(body);
+                self.in_raw_block = prev_raw;
+                res?;
             }
+            Stmt::Defer(body, _) => {
+                self.defer_stack.push(super::DeferEntry {
+                    depth: self.scope_depth,
+                    kind: super::DeferKind::Always,
+                    stmt: body.as_ref().clone(),
+                });
+            }
+            Stmt::ErrDefer(body, _) => {
+                self.defer_stack.push(super::DeferEntry {
+                    depth: self.scope_depth,
+                    kind: super::DeferKind::OnError,
+                    stmt: body.as_ref().clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_block_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        self.begin_scope();
+        let block_depth = self.scope_depth;
+        let first_errdefer_idx = stmts.iter().position(|s| matches!(s, Stmt::ErrDefer(_, _)));
+
+        if let Some(err_idx) = first_errdefer_idx {
+            for s in &stmts[..err_idx] {
+                self.compile_stmt(s)?;
+            }
+            let prev_try_depth = self.try_unwind_depth;
+            self.try_unwind_depth = block_depth;
+            let try_start = self.current_chunk().code.len();
+            for s in &stmts[err_idx..] {
+                self.compile_stmt(s)?;
+            }
+            self.try_unwind_depth = prev_try_depth;
+            let try_end = self.current_chunk().code.len();
+            self.emit_end_scope_defers(block_depth, false)?;
+            let skip_err_jump = self.emit_jump(OpCode::Jump, 0);
+
+            let catch_start = self.current_chunk().code.len();
+            self.begin_scope();
+            let err_reg = self.locals.len();
+            self.locals.push(Local {
+                name: format!("*errdefer_err_{}", err_reg),
+                depth: self.scope_depth,
+                is_const: false,
+                loc: crate::frontend::SourceLocation::default(),
+                ty: None,
+            });
+            self.current_chunk().handlers.push(crate::vm::bytecode::ExceptionHandler {
+                try_start,
+                try_end,
+                catch_ip: catch_start,
+                err_reg: err_reg as u8,
+                finally_ip: Some(catch_start),
+            });
+            self.emit_end_scope_defers(block_depth, true)?;
+            self.current_chunk().write_instruction(OpCode::Throw, err_reg as u8, 0, 0, 0);
+            self.end_scope_no_defer();
+
+            self.patch_jump(skip_err_jump);
+            self.pop_defers_for_depth(block_depth);
+            self.pop_locals_for_depth(block_depth);
+        } else {
+            for s in stmts {
+                self.compile_stmt(s)?;
+            }
+            self.end_scope()?;
         }
         Ok(())
     }
