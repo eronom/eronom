@@ -1529,10 +1529,15 @@ fn test_embedded_dialog_aria_props_and_multi_instance_isolation() {
     let params = std::collections::HashMap::new();
     let res = process_erm_component(".", content, false, &params).unwrap();
 
-    // Wrapper uses __erm_raw_props so `let props = useProps()` inside Dialog.erm never collides
+    // Wrapper uses __erm_raw_props and scopes useState per anchorId instance
     assert!(
         res.contains("async function Dialog(anchorId, __erm_raw_props)"),
         "Expected __erm_raw_props wrapper parameter:\n{}",
+        res
+    );
+    assert!(
+        res.contains("const useState = (v, n) => erm.init(v, n ? (anchorId + \":\" + n) : anchorId);"),
+        "Expected per-instance anchorId scoping for component useState:\n{}",
         res
     );
     assert!(res.contains("role=\"dialog\""));

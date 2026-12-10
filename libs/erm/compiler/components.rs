@@ -750,7 +750,7 @@ pub fn resolve_custom_component(
             )
             .replace("`", "\\`");
             let component_def = format!(
-                "async function {}(anchorId, __erm_raw_props) {{\n  const useProps = (p = __erm_raw_props) => erm.useProps(p);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
+                "async function {}(anchorId, __erm_raw_props) {{\n  const useProps = (p = __erm_raw_props) => erm.useProps(p);\n  const useState = (v, n) => erm.init(v, n ? (anchorId + \":\" + n) : anchorId);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
                 tag_name, fallback_html, sub_combined_script
             );
             scripts.push(component_def);
