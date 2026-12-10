@@ -1,0 +1,59 @@
+export function Tabs(props) {
+  const active = useState("");
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    root: {
+      display: "flex",
+      flexDirection: "column",
+      gap: "12px"
+    },
+    container: {
+      width: "100%"
+    }
+  });
+
+  onMount(() => {
+    const rootEl = document.getElementById(id + "-root");
+    if (!rootEl) return;
+    const listEl = rootEl.querySelector('[role="tablist"]') || rootEl;
+    const getTabs = () => Array.from(rootEl.querySelectorAll('[role="tab"], [data-tab]'));
+    const getPanels = () => Array.from(rootEl.querySelectorAll('[role="tabpanel"], [data-panel]'));
+    const initialTabs = getTabs();
+    const initialVal = props.defaultValue || (initialTabs[0] ? (initialTabs[0].getAttribute('data-value') || "0") : "0");
+    active = initialVal;
+
+    bindTabs({
+      root: rootEl,
+      list: listEl,
+      tabs: getTabs,
+      panels: getPanels,
+      activeValue: () => active,
+      orientation: props.orientation || "horizontal",
+      onChange: (val) => { active = val; }
+    });
+
+    const onTabClick = (event) => {
+      const target = event.target;
+      if (target && target.closest) {
+        const tab = target.closest('[role="tab"], [data-tab]');
+        if (tab) {
+          const tabs = getTabs();
+          const idx = tabs.indexOf(tab);
+          if (idx >= 0) {
+            active = tab.getAttribute('data-value') || String(idx);
+          }
+        }
+      }
+    };
+    rootEl.addEventListener('click', onTabClick);
+    onCleanup(() => rootEl.removeEventListener('click', onTabClick));
+  });
+
+  <div id="{id}-root" class="{style.root} {style.container}">
+    <slot />
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

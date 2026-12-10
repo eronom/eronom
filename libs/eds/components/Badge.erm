@@ -1,0 +1,20 @@
+export function Badge(props) {
+  const style = useStyle({
+    badge: {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "4px",
+      padding: "2px 10px",
+      borderRadius: "var(--eds-radius-full, 9999px)",
+      fontSize: "0.75rem",
+      fontWeight: "600",
+      backgroundColor: "var(--eds-bg-muted, #f4f4f5)",
+      color: "var(--eds-text-primary, #09090b)",
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)"
+    }
+  });
+
+  <span class="{style.badge} {props.class || ''}">
+    <slot />
+  </span>
+}

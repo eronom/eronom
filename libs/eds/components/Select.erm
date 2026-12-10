@@ -1,0 +1,127 @@
+export function Select(props) {
+  const open = useState(false);
+  const selected = useState("");
+  const selectedText = useState("");
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    root: {
+      position: "relative",
+      display: "inline-block",
+      minWidth: "180px"
+    },
+    trigger: {
+      width: "100%",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: "8px 12px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      border: "1px solid var(--eds-border-subtle, #d4d4d8)",
+      backgroundColor: "var(--eds-bg-body, #ffffff)",
+      color: "var(--eds-text-primary, #09090b)",
+      fontSize: "0.9rem",
+      cursor: "pointer"
+    },
+    list: {
+      position: "absolute",
+      top: "calc(100% + 4px)",
+      left: "0",
+      right: "0",
+      zIndex: "40",
+      display: "flex",
+      flexDirection: "column",
+      gap: "2px",
+      padding: "4px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      backgroundColor: "var(--eds-bg-overlay, #ffffff)",
+      color: "var(--eds-text-primary, #09090b)",
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)",
+      boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.1)"
+    }
+  });
+
+  const toggleSelect = () => { open = !open; };
+  const closeSelect = () => { open = false; };
+
+  onMount(() => {
+    const listId = id + "-list";
+    const listEl = document.getElementById(listId);
+    const getOptions = () => {
+      if (!listEl) return [];
+      return Array.from(listEl.querySelectorAll('[role="option"], [data-value], button, li'));
+    };
+
+    if (props.value) {
+      selected = props.value;
+      selectedText = props.value;
+    }
+
+    bindSelect({
+      trigger: id + "-trigger",
+      list: listId,
+      options: getOptions,
+      value: () => selected,
+      isOpen: () => open,
+      onClose: closeSelect
+    });
+
+    if (listEl) {
+      const chooseOption = (opt) => {
+        if (!opt) return;
+        const val = opt.getAttribute('data-value') || (opt.textContent || "").trim();
+        const label = (opt.textContent || val).trim();
+        selected = val;
+        selectedText = label;
+        closeSelect();
+        announce("Selected " + label, "polite");
+        const trig = document.getElementById(id + "-trigger");
+        if (trig) trig.focus();
+      };
+      const onListClick = (event) => {
+        const target = event.target;
+        if (target && target.closest) {
+          chooseOption(target.closest('[role="option"], [data-value], button, li'));
+        }
+      };
+      const onListKeydown = (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          const target = event.target;
+          if (target && target.closest) {
+            chooseOption(target.closest('[role="option"], [data-value], button, li'));
+          }
+        }
+      };
+      listEl.addEventListener('click', onListClick);
+      listEl.addEventListener('keydown', onListKeydown);
+      onCleanup(() => {
+        listEl.removeEventListener('click', onListClick);
+        listEl.removeEventListener('keydown', onListKeydown);
+      });
+    }
+  });
+
+  <div id="{id}-root" class={style.root}>
+    <button
+      id="{id}-trigger"
+      type="button"
+      class={style.trigger}
+      role="combobox"
+      aria-haspopup="listbox"
+      aria-expanded={open}
+      aria-controls="{id}-list"
+      aria-label="{props.label || 'Select option'}"
+      on:click={toggleSelect}
+    >
+      <span>{selectedText || props.placeholder || "Select..."}</span>
+      <span aria-hidden="true">&#9662;</span>
+    </button>
+    <div id="{id}-list" class={style.list} role="listbox" hidden={!open}>
+      <slot />
+    </div>
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

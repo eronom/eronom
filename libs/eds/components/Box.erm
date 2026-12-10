@@ -1,0 +1,11 @@
+export function Box(props) {
+  const style = useStyle({
+    box: {
+      boxSizing: "border-box"
+    }
+  });
+
+  <div class="{style.box} {props.class || ''}">
+    <slot />
+  </div>
+}

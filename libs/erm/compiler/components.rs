@@ -137,6 +137,7 @@ fn build_component_props_and_eval(
     tag_content: &str,
     parent_params: &HashMap<String, String>,
     sub_scripts: &[String],
+    default_anchor_id: Option<&str>,
 ) -> (HashMap<String, String>, ErmEval, bool) {
     let raw_attrs = parse_raw_attributes(tag_content);
     let mut comp_params = parent_params.clone();
@@ -173,6 +174,12 @@ fn build_component_props_and_eval(
     }
 
     let mut ev = ErmEval::new();
+    if let Some(anchor_id) = default_anchor_id {
+        ev.set("anchorId", eval::Value::String(anchor_id.to_string()));
+        comp_params
+            .entry("anchorId".to_string())
+            .or_insert_with(|| anchor_id.to_string());
+    }
     for (k, v) in &props_map {
         ev.set(k, v.clone());
     }
@@ -478,6 +485,60 @@ pub fn find_custom_component_path(
     None
 }
 
+pub fn get_embedded_eds_component(name: &str) -> Option<&'static str> {
+    match name {
+        "Box" => Some(include_str!("../../eds/components/Box.erm")),
+        "Text" => Some(include_str!("../../eds/components/Text.erm")),
+        "Title" => Some(include_str!("../../eds/components/Title.erm")),
+        "Code" => Some(include_str!("../../eds/components/Code.erm")),
+        "Badge" => Some(include_str!("../../eds/components/Badge.erm")),
+        "Button" => Some(include_str!("../../eds/components/Button.erm")),
+        "Card" => Some(include_str!("../../eds/components/Card.erm")),
+        "Stack" => Some(include_str!("../../eds/components/Stack.erm")),
+        "Group" => Some(include_str!("../../eds/components/Group.erm")),
+        "Center" => Some(include_str!("../../eds/components/Center.erm")),
+        "Dialog" => Some(include_str!("../../eds/components/Dialog.erm")),
+        "Popover" => Some(include_str!("../../eds/components/Popover.erm")),
+        "Menu" => Some(include_str!("../../eds/components/Menu.erm")),
+        "Accordion" => Some(include_str!("../../eds/components/Accordion.erm")),
+        "Tabs" => Some(include_str!("../../eds/components/Tabs.erm")),
+        "Select" => Some(include_str!("../../eds/components/Select.erm")),
+        _ => None,
+    }
+}
+
+enum ResolvedComponentSource {
+    DiskPath(std::path::PathBuf),
+    EmbeddedEds { name: String, source: &'static str },
+}
+
+fn resolve_component_source(
+    tag_name: &str,
+    base_dir: &str,
+    component_imports: &HashMap<String, String>,
+) -> Option<ResolvedComponentSource> {
+    if let Some(import_path) = component_imports.get(tag_name) {
+        if let Some(rest) = import_path.strip_prefix("@eds/") {
+            let stem = rest.strip_suffix(".erm").unwrap_or(rest);
+            if let Some(source) = get_embedded_eds_component(stem) {
+                return Some(ResolvedComponentSource::EmbeddedEds {
+                    name: stem.to_string(),
+                    source,
+                });
+            }
+        }
+    }
+
+    if let Some(disk_path) = find_custom_component_path(tag_name, base_dir, component_imports) {
+        return Some(ResolvedComponentSource::DiskPath(disk_path));
+    }
+
+    get_embedded_eds_component(tag_name).map(|source| ResolvedComponentSource::EmbeddedEds {
+        name: tag_name.to_string(),
+        source,
+    })
+}
+
 pub fn resolve_custom_component(
     tag_name: &str,
     tag_content: &str,
@@ -495,15 +556,24 @@ pub fn resolve_custom_component(
     state_vars: &mut Vec<String>,
     html_buf: &mut String,
 ) -> anyhow::Result<()> {
-    let comp_path = find_custom_component_path(tag_name, base_dir, component_imports);
+    let source = resolve_component_source(tag_name, base_dir, component_imports);
 
-    if let Some(comp_path) = comp_path {
-        let canonical_comp_path = if comp_path.exists() {
-            std::fs::canonicalize(&comp_path).unwrap_or(comp_path.clone())
-        } else {
-            comp_path.clone()
+    if let Some(source) = source {
+        let (comp_path_str, comp_content) = match source {
+            ResolvedComponentSource::DiskPath(comp_path) => {
+                let canonical_comp_path = if comp_path.exists() {
+                    std::fs::canonicalize(&comp_path).unwrap_or(comp_path.clone())
+                } else {
+                    comp_path.clone()
+                };
+                let path_str = canonical_comp_path.to_string_lossy().into_owned();
+                let content = read_file_or_vfs(&canonical_comp_path)?;
+                (path_str, content)
+            }
+            ResolvedComponentSource::EmbeddedEds { name, source } => {
+                (format!("__eds_builtin__/{}.erm", name), source.to_string())
+            }
         };
-        let comp_path_str = canonical_comp_path.to_string_lossy().into_owned();
         let comp_stack_key = format!("stack:custom:{}", comp_path_str);
         if visited.get(&comp_stack_key).map_or(false, |v| v == "IN_PROGRESS") {
             return Ok(());
@@ -522,8 +592,8 @@ pub fn resolve_custom_component(
             format!("{{ {} }}", props_fields.join(", "))
         };
 
-        let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[]);
-        let comp_content = read_file_or_vfs(&canonical_comp_path)?;
+        let (comp_params, _, _) =
+            build_component_props_and_eval(tag_content, params, &[], Some(&anchor_id));
         let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
         let sub_res = process_component_tree(
             &comp_path_str,
@@ -541,7 +611,7 @@ pub fn resolve_custom_component(
         let mut sub_html = sub_res.html;
         let mut sub_scripts = sub_res.scripts;
         let (_, mut comp_ev, has_dynamic_prop) =
-            build_component_props_and_eval(tag_content, params, &sub_scripts);
+            build_component_props_and_eval(tag_content, params, &sub_scripts, Some(&anchor_id));
 
         let is_static = try_elide_static_component(
             &mut sub_html,
@@ -556,9 +626,9 @@ pub fn resolve_custom_component(
                 styles.push(s);
             }
         }
-        for v in sub_res.state_vars {
-            if !state_vars.contains(&v) {
-                state_vars.push(v);
+        for v in &sub_res.state_vars {
+            if !state_vars.contains(v) {
+                state_vars.push(v.clone());
             }
         }
 
@@ -584,13 +654,13 @@ pub fn resolve_custom_component(
                 .replace("__ERM_SLOT_CONTENT__", "")
                 .replace("`", "\\`");
             let component_def = format!(
-                "async function {}(anchorId, props) {{\n  const useProps = (p = props) => erm.useProps(p);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
+                "async function {}(anchorId, __erm_raw_props) {{\n  const useProps = (p = __erm_raw_props) => erm.useProps(p);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
                 tag_name, fallback_html, sub_combined_script
             );
             scripts.push(component_def);
         }
 
-        let evaluated_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &[]);
+        let evaluated_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &sub_res.state_vars);
         let mut sub_html_scoped = evaluated_html
             .replace("__erm_anchor_id_prefix__", &format!("__erm_anchor_id_prefix__{}", anchor_id));
         if let Some(slot_content) = slot_html {
@@ -767,7 +837,7 @@ pub fn resolve_local_component(
     }
     visited.insert(comp_stack_key.clone(), "IN_PROGRESS".to_string());
 
-    let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[]);
+    let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[], None);
     let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
 
     let sub_res = process_component_tree(
@@ -789,7 +859,7 @@ pub fn resolve_local_component(
     let mut sub_html = sub_res.html;
     let mut sub_scripts = sub_res.scripts;
     let (_, mut comp_ev, has_dynamic_prop) =
-        build_component_props_and_eval(tag_content, params, &sub_scripts);
+        build_component_props_and_eval(tag_content, params, &sub_scripts, None);
 
     let is_static = try_elide_static_component(
         &mut sub_html,

@@ -1,0 +1,89 @@
+export function Menu(props) {
+  const open = useState(false);
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    root: {
+      position: "relative",
+      display: "inline-block"
+    },
+    trigger: {
+      padding: "8px 14px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      border: "1px solid var(--eds-border-subtle, #d4d4d8)",
+      backgroundColor: "var(--eds-bg-muted, #f4f4f5)",
+      color: "var(--eds-text-primary, #09090b)",
+      fontWeight: "600",
+      cursor: "pointer"
+    },
+    list: {
+      position: "absolute",
+      top: "calc(100% + 6px)",
+      left: "0",
+      zIndex: "40",
+      minWidth: "180px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "2px",
+      padding: "4px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      backgroundColor: "var(--eds-bg-overlay, #ffffff)",
+      color: "var(--eds-text-primary, #09090b)",
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)",
+      boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.1)"
+    }
+  });
+
+  const toggleMenu = () => { open = !open; };
+  const closeMenu = () => { open = false; };
+  const openMenu = () => { open = true; };
+
+  onMount(() => {
+    const listId = id + "-list";
+    const listEl = document.getElementById(listId);
+    bindMenu({
+      trigger: id + "-trigger",
+      list: listId,
+      items: () => {
+        if (!listEl) return [];
+        return Array.from(listEl.querySelectorAll('[role="menuitem"], button, a'));
+      },
+      isOpen: () => open,
+      onOpen: openMenu,
+      onClose: closeMenu
+    });
+    if (listEl) {
+      const onListClick = (event) => {
+        const target = event.target;
+        if (target && target.closest) {
+          const item = target.closest('[role="menuitem"], button, a');
+          if (item && !item.hasAttribute('disabled') && item.getAttribute('aria-disabled') !== 'true') {
+            closeMenu();
+          }
+        }
+      };
+      listEl.addEventListener('click', onListClick);
+      onCleanup(() => listEl.removeEventListener('click', onListClick));
+    }
+  });
+
+  <div class={style.root}>
+    <button
+      id="{id}-trigger"
+      type="button"
+      class={style.trigger}
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-controls="{id}-list"
+      on:click={toggleMenu}
+    >
+      {props.triggerLabel || "Menu"}
+    </button>
+    <div id="{id}-list" class={style.list} role="menu" hidden={!open}>
+      <slot />
+    </div>
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

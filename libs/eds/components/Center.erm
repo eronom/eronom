@@ -1,0 +1,13 @@
+export function Center(props) {
+  const style = useStyle({
+    center: {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center"
+    }
+  });
+
+  <div class="{style.center} {props.class || ''}">
+    <slot />
+  </div>
+}

@@ -1,0 +1,24 @@
+export function Button(props) {
+  const style = useStyle({
+    btn: {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: "var(--eds-space-xs, 4px)",
+      fontFamily: "inherit",
+      fontWeight: "600",
+      fontSize: "0.875rem",
+      padding: "8px 16px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      border: "1px solid transparent",
+      backgroundColor: "var(--eds-bg-primary, #2563eb)",
+      color: "var(--eds-text-on-primary, #ffffff)",
+      cursor: "pointer",
+      boxSizing: "border-box"
+    }
+  });
+
+  <button type="{props.type || 'button'}" disabled={props.disabled} class="{style.btn} {props.class || ''}">
+    <slot />
+  </button>
+}

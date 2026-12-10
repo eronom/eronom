@@ -1,0 +1,65 @@
+export function Popover(props) {
+  const open = useState(false);
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    root: {
+      position: "relative",
+      display: "inline-block"
+    },
+    trigger: {
+      padding: "8px 14px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      border: "1px solid var(--eds-border-subtle, #d4d4d8)",
+      backgroundColor: "var(--eds-bg-muted, #f4f4f5)",
+      color: "var(--eds-text-primary, #09090b)",
+      fontWeight: "600",
+      cursor: "pointer"
+    },
+    panel: {
+      position: "absolute",
+      top: "calc(100% + 6px)",
+      left: "0",
+      zIndex: "40",
+      minWidth: "220px",
+      padding: "var(--eds-space-md, 12px)",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      backgroundColor: "var(--eds-bg-overlay, #ffffff)",
+      color: "var(--eds-text-primary, #09090b)",
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)",
+      boxShadow: "0 10px 15px -3px rgba(0, 0, 0, 0.1)"
+    }
+  });
+
+  const togglePopover = () => { open = !open; };
+  const closePopover = () => { open = false; };
+
+  onMount(() => {
+    bindPopover({
+      trigger: id + "-trigger",
+      panel: id + "-panel",
+      isOpen: () => open,
+      onClose: closePopover
+    });
+  });
+
+  <div class={style.root}>
+    <button
+      id="{id}-trigger"
+      type="button"
+      class={style.trigger}
+      aria-haspopup="true"
+      aria-expanded={open}
+      aria-controls="{id}-panel"
+      on:click={togglePopover}
+    >
+      {props.triggerLabel || "Toggle"}
+    </button>
+    <div id="{id}-panel" class={style.panel} hidden={!open}>
+      <slot />
+    </div>
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

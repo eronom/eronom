@@ -1,0 +1,15 @@
+export function Text(props) {
+  const style = useStyle({
+    text: {
+      margin: "0",
+      fontFamily: "inherit",
+      color: "var(--eds-text-primary, inherit)",
+      fontSize: "1rem",
+      lineHeight: "1.5rem"
+    }
+  });
+
+  <p class="{style.text} {props.class || ''}">
+    <slot />
+  </p>
+}

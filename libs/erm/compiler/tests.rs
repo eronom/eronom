@@ -1516,6 +1516,141 @@ fn test_conditional_a11y_module_import_when_bind_dialog_used() {
     assert!(res.contains("import { bindDialog } from '/modules/erm/a11y.js';"), "Expected conditional import of bindDialog:\n{}", res);
 }
 
+#[test]
+fn test_embedded_dialog_aria_props_and_multi_instance_isolation() {
+    let content = r#"
+    <Dialog triggerLabel="Delete Item" title="Confirm Delete">
+        <p>Are you sure?</p>
+    </Dialog>
+    <Dialog id="settings-dlg" triggerLabel="Settings" title="Preferences">
+        <p>Theme settings</p>
+    </Dialog>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    // Wrapper uses __erm_raw_props so `let props = useProps()` inside Dialog.erm never collides
+    assert!(
+        res.contains("async function Dialog(anchorId, __erm_raw_props)"),
+        "Expected __erm_raw_props wrapper parameter:\n{}",
+        res
+    );
+    assert!(res.contains("role=\"dialog\""));
+    assert!(res.contains("aria-modal=\"true\""));
+    assert!(res.contains("aria-haspopup=\"dialog\""));
+    assert!(res.contains("aria-expanded=\"false\""));
+    assert!(res.contains("id=\"settings-dlg-trigger\""));
+    assert!(res.contains("id=\"settings-dlg-panel\""));
+    assert!(res.contains("aria-labelledby=\"settings-dlg-title\""));
+    assert!(res.contains("Confirm Delete"));
+    assert!(res.contains("Are you sure?"));
+    assert!(res.contains("Preferences"));
+    assert!(res.contains("import { bindDialog } from '/modules/erm/a11y.js';"));
+
+    // Multi-instance data-erm-bind-id must be scoped per anchor instance rather than colliding
+    let bind_id_prefix = "data-erm-bind-id=\"erm-anchor-dialog-";
+    let scoped_count = res.matches(bind_id_prefix).count();
+    assert!(
+        scoped_count >= 4,
+        "Expected scoped data-erm-bind-id for both Dialog instances (got {}):\n{}",
+        scoped_count,
+        res
+    );
+    assert!(
+        !res.contains("data-erm-bind-id=\"erm-attr-"),
+        "Unscoped data-erm-bind-id must not appear across Dialog instances:\n{}",
+        res
+    );
+}
+
+#[test]
+fn test_embedded_interactive_aria_widgets_compile_with_roles() {
+    let content = r#"
+    <Popover triggerLabel="Info">Details</Popover>
+    <Menu triggerLabel="Actions" items="Edit,Delete" />
+    <Accordion items="First|Body one;Second|Body two" />
+    <Tabs tabs="Overview|Tab 1;API|Tab 2" />
+    <Select label="Role" options="Admin,Editor,Viewer" value="Admin" />
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(res.contains("aria-haspopup=\"menu\""), "Missing Menu ARIA:\n{}", res);
+    assert!(res.contains("role=\"menu\""), "Missing role=menu:\n{}", res);
+    assert!(res.contains("role=\"tablist\""), "Missing role=tablist:\n{}", res);
+    assert!(res.contains("role=\"tab\""), "Missing role=tab:\n{}", res);
+    assert!(res.contains("role=\"tabpanel\""), "Missing role=tabpanel:\n{}", res);
+    assert!(res.contains("aria-haspopup=\"listbox\""), "Missing Select ARIA:\n{}", res);
+    assert!(res.contains("role=\"listbox\""), "Missing role=listbox:\n{}", res);
+    assert!(res.contains("from '/modules/erm/a11y.js'"), "Missing modular a11y import:\n{}", res);
+    for binder in ["bindPopover", "bindMenu", "bindAccordion", "bindTabs", "bindSelect"] {
+        assert!(res.contains(binder), "Missing {} in output:\n{}", binder, res);
+    }
+}
+
+#[test]
+fn test_embedded_static_eds_components_elide_to_zero_js() {
+    let content = r#"
+    <script>
+    import Card from '@eds/Card.erm';
+    import Text from '@eds/Text.erm';
+    import Badge from '@eds/Badge.erm';
+    import Button from '@eds/Button.erm';
+    import Stack from '@eds/Stack.erm';
+    </script>
+
+    <Stack>
+        <Card class="highlight">
+            <Text>Hello Static</Text>
+            <Badge>New</Badge>
+            <Button>Continue</Button>
+        </Card>
+    </Stack>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(!res.contains("__erm_script"), "Static @eds components should emit zero runtime script:\n{}", res);
+    assert!(!res.contains("/modules/erm/runtime.js"), "Static @eds components should not import runtime.js:\n{}", res);
+    assert!(res.contains("Hello Static"));
+    assert!(res.contains("New"));
+    assert!(res.contains("Continue"));
+    assert!(res.contains("erm-card-data-e-"), "Expected inlined useStyle classes:\n{}", res);
+
+    let prod_res = process_erm_component(".", content, true, &params).unwrap();
+    assert!(!prod_res.contains("<script"), "Production static page must emit zero <script> tags:\n{}", prod_res);
+}
+
+#[test]
+fn test_user_component_directory_overrides_embedded_dialog() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("erm_dialog_override_{}", unique));
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("components/Dialog.erm"),
+        "<div class=\"user-custom-dialog\"><slot /></div>",
+    )
+    .unwrap();
+
+    let page_erm = "<Dialog>Custom Body</Dialog>";
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(res.contains("user-custom-dialog"), "Expected user Dialog.erm override:\n{}", res);
+    assert!(res.contains("Custom Body"));
+    assert!(!res.contains("bindDialog"), "Overridden static Dialog should not use embedded Dialog:\n{}", res);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 
 
 

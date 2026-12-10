@@ -24,32 +24,45 @@ fn expr_uses_any_state(expr: &str, states: &[String]) -> bool {
     false
 }
 
-fn extract_static_attr_value<'a>(tag: &'a str, attr_prefix: &str) -> Option<&'a str> {
-    let dq_prefix = format!("{}=\"", attr_prefix);
-    if let Some(pos) = tag.find(&dq_prefix) {
-        let val_start = pos + dq_prefix.len();
-        if let Some(end) = tag[val_start..].find('"') {
-            let v = &tag[val_start..val_start + end];
-            if !v.contains('{') && !v.contains('}') {
-                return Some(v);
+fn extract_static_attr_value<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = tag[from..].find(attr_name) {
+        let idx = from + pos;
+        let left_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+        let after = idx + attr_name.len();
+        if left_ok && after + 1 < bytes.len() && bytes[after] == b'=' {
+            let q = bytes[after + 1];
+            if q == b'"' || q == b'\'' {
+                let val_start = after + 2;
+                if let Some(end) = tag[val_start..].find(q as char) {
+                    let v = &tag[val_start..val_start + end];
+                    if !v.contains('{') && !v.contains('}') {
+                        return Some(v);
+                    }
+                }
             }
         }
-    }
-    let sq_prefix = format!("{}='", attr_prefix);
-    if let Some(pos) = tag.find(&sq_prefix) {
-        let val_start = pos + sq_prefix.len();
-        if let Some(end) = tag[val_start..].find('\'') {
-            let v = &tag[val_start..val_start + end];
-            if !v.contains('{') && !v.contains('}') {
-                return Some(v);
-            }
-        }
+        from = idx + attr_name.len();
     }
     None
 }
 
 fn has_any_id_attr(tag: &str) -> bool {
-    tag.contains(" id=\"") || tag.contains(" id='") || tag.contains("\tid=\"") || tag.contains("\tid='")
+    let bytes = tag.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = tag[from..].find("id=") {
+        let idx = from + pos;
+        let left_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+        if left_ok {
+            let next = bytes.get(idx + 3).copied();
+            if next == Some(b'"') || next == Some(b'\'') {
+                return true;
+            }
+        }
+        from = idx + 3;
+    }
+    false
 }
 
 fn resolve_or_inject_tag_target(
@@ -64,9 +77,7 @@ fn resolve_or_inject_tag_target(
     let tag_rest = &html_rest[..tag_end_pos];
     let full_tag = format!("{}{}", tag_so_far, tag_rest);
 
-    if let Some(existing_id) = extract_static_attr_value(&full_tag, " id")
-        .or_else(|| extract_static_attr_value(&full_tag, "\tid"))
-    {
+    if let Some(existing_id) = extract_static_attr_value(&full_tag, "id") {
         return existing_id.to_string();
     }
     if let Some(bind_id) = extract_static_attr_value(&full_tag, "data-erm-bind-id") {

@@ -1,0 +1,13 @@
+export function Stack(props) {
+  const style = useStyle({
+    stack: {
+      display: "flex",
+      flexDirection: "column",
+      gap: "var(--eds-space-md, 12px)"
+    }
+  });
+
+  <div class="{style.stack} {props.class || ''}">
+    <slot />
+  </div>
+}

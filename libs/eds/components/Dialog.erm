@@ -1,0 +1,102 @@
+export function Dialog(props) {
+  const open = useState(false);
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    trigger: {
+      padding: "8px 16px",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      border: "1px solid var(--eds-border-subtle, #d4d4d8)",
+      backgroundColor: "var(--eds-bg-muted, #f4f4f5)",
+      color: "var(--eds-text-primary, #09090b)",
+      fontWeight: "600",
+      cursor: "pointer"
+    },
+    backdrop: {
+      position: "fixed",
+      inset: "0",
+      zIndex: "50",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: "rgba(0, 0, 0, 0.5)"
+    },
+    panel: {
+      width: "100%",
+      maxWidth: "480px",
+      padding: "var(--eds-space-xl, 24px)",
+      borderRadius: "var(--eds-radius-lg, 12px)",
+      backgroundColor: "var(--eds-bg-overlay, #ffffff)",
+      color: "var(--eds-text-primary, #09090b)",
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)",
+      boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1)"
+    },
+    header: {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: "12px"
+    },
+    title: {
+      margin: "0",
+      fontSize: "1.125rem",
+      fontWeight: "600"
+    },
+    close: {
+      background: "transparent",
+      border: "none",
+      color: "var(--eds-text-secondary, #71717a)",
+      fontSize: "1.25rem",
+      lineHeight: "1",
+      cursor: "pointer",
+      padding: "4px 8px"
+    }
+  });
+
+  const openDialog = () => { open = true; };
+  const closeDialog = () => { open = false; };
+
+  onMount(() => {
+    bindDialog({
+      trigger: id + "-trigger",
+      backdrop: id + "-backdrop",
+      panel: id + "-panel",
+      title: id + "-title",
+      isOpen: () => open,
+      onClose: closeDialog
+    });
+  });
+
+  <button
+    id="{id}-trigger"
+    type="button"
+    class={style.trigger}
+    aria-haspopup="dialog"
+    aria-expanded={open}
+    aria-controls="{id}-panel"
+    on:click={openDialog}
+  >
+    {props.triggerLabel || "Open"}
+  </button>
+
+  <div id="{id}-backdrop" class={style.backdrop} hidden={!open}>
+    <div
+      id="{id}-panel"
+      class={style.panel}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="{id}-title"
+    >
+      <div class={style.header}>
+        <h2 id="{id}-title" class={style.title}>{props.title || "Dialog"}</h2>
+        <button type="button" class={style.close} aria-label="Close" on:click={closeDialog}>&times;</button>
+      </div>
+      <div>
+        <slot />
+      </div>
+    </div>
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

@@ -732,20 +732,21 @@ pub fn parse_raw_attributes(tag_content: &str) -> HashMap<String, String> {
     attrs
 }
 
-fn extract_html_id_attrs(html: &str) -> Vec<String> {
-    let mut ids = Vec::new();
+fn extract_attr_values(html: &str, attr_name: &str) -> Vec<String> {
+    let mut vals = Vec::new();
     let bytes = html.as_bytes();
+    let attr_len = attr_name.len();
     let mut i = 0usize;
-    while let Some(off) = html[i..].find("id") {
+    while let Some(off) = html[i..].find(attr_name) {
         let idx = i + off;
         let left_ok = idx == 0 || !is_attr_name_byte(bytes[idx - 1]);
         if !left_ok {
-            i = idx + 2;
+            i = idx + attr_len;
             continue;
         }
-        let eq_pos = skip_ws(html, idx + 2);
+        let eq_pos = skip_ws(html, idx + attr_len);
         if bytes.get(eq_pos) != Some(&b'=') {
-            i = idx + 2;
+            i = idx + attr_len;
             continue;
         }
         let q_pos = skip_ws(html, eq_pos + 1);
@@ -758,39 +759,44 @@ fn extract_html_id_attrs(html: &str) -> Vec<String> {
         }
         let val_start = q_pos + 1;
         let mut val_end = val_start;
-        while val_end < bytes.len() && bytes[val_end] != b'"' && bytes[val_end] != b'\'' {
+        while val_end < bytes.len() && bytes[val_end] != q {
             val_end += 1;
         }
-        if val_end > val_start && bytes.get(val_end).is_some_and(|&c| c == b'"' || c == b'\'') {
-            let id_val = html[val_start..val_end].to_string();
-            if !id_val.contains('{') && !id_val.contains('}') && !ids.contains(&id_val) {
-                ids.push(id_val);
+        if val_end > val_start && bytes.get(val_end) == Some(&q) {
+            let val = html[val_start..val_end].to_string();
+            if !val.contains('{') && !val.contains('}') && !vals.contains(&val) {
+                vals.push(val);
             }
             i = val_end + 1;
         } else {
             i = val_start;
         }
     }
-    ids
+    vals
 }
 
-fn rewrite_scoped_ids(
+fn rewrite_attr_and_script_refs(
     html: &mut String,
-    scripts: &mut Vec<String>,
+    scripts: &mut [String],
+    attr_name: &str,
+    ids: &[String],
+    skip_script_ids: &[String],
     html_prefix: &str,
     script_inside_prefix: &str,
     script_outside_prefix: &str,
 ) {
-    let ids = extract_html_id_attrs(html);
-    for id in &ids {
-        let old_pattern_dq = format!("id=\"{}\"", id);
-        let new_pattern_dq = format!("id=\"{}{}\"", html_prefix, id);
+    for id in ids {
+        let old_pattern_dq = format!("{}=\"{}\"", attr_name, id);
+        let new_pattern_dq = format!("{}=\"{}{}\"", attr_name, html_prefix, id);
         *html = html.replace(&old_pattern_dq, &new_pattern_dq);
-        let old_pattern_sq = format!("id='{}'", id);
-        let new_pattern_sq = format!("id='{}{}'", html_prefix, id);
+        let old_pattern_sq = format!("{}='{}'", attr_name, id);
+        let new_pattern_sq = format!("{}='{}{}'", attr_name, html_prefix, id);
         *html = html.replace(&old_pattern_sq, &new_pattern_sq);
     }
-    for id in &ids {
+    for id in ids {
+        if skip_script_ids.contains(id) {
+            continue;
+        }
         let dq_pattern = format!("\"{}\"", id);
         let dq_replace = format!("{}\"{}{}\"", script_outside_prefix, script_inside_prefix, id);
         let sq_pattern = format!("'{}'", id);
@@ -801,6 +807,37 @@ fn rewrite_scoped_ids(
     }
 }
 
+fn rewrite_scoped_ids(
+    html: &mut String,
+    scripts: &mut Vec<String>,
+    html_prefix: &str,
+    script_inside_prefix: &str,
+    script_outside_prefix: &str,
+) {
+    let ids = extract_attr_values(html, "id");
+    let bind_ids = extract_attr_values(html, "data-erm-bind-id");
+    rewrite_attr_and_script_refs(
+        html,
+        scripts,
+        "id",
+        &ids,
+        &[],
+        html_prefix,
+        script_inside_prefix,
+        script_outside_prefix,
+    );
+    rewrite_attr_and_script_refs(
+        html,
+        scripts,
+        "data-erm-bind-id",
+        &bind_ids,
+        &ids,
+        html_prefix,
+        script_inside_prefix,
+        script_outside_prefix,
+    );
+}
+
 pub fn scope_component_ids(html: &mut String, scripts: &mut Vec<String>) {
     rewrite_scoped_ids(html, scripts, "__erm_anchor_id_prefix__", "", "anchorId + ");
 }
@@ -809,35 +846,29 @@ pub fn scope_instance_ids(html: &mut String, scripts: &mut Vec<String>, prefix: 
     rewrite_scoped_ids(html, scripts, prefix, prefix, "");
 }
 
-/// Prefix only compiler-generated ERM IDs (`erm-bind-`, `erm-evt-`, `erm-if-`, `erm-for-`, `erm-prov-`, `erm-suspense-`)
+fn is_compiler_generated_id(id: &str) -> bool {
+    id.starts_with("erm-bind-")
+        || id.starts_with("erm-evt-")
+        || id.starts_with("erm-attr-")
+        || id.starts_with("erm-if-")
+        || id.starts_with("erm-for-")
+        || id.starts_with("erm-prov-")
+        || id.starts_with("erm-suspense-")
+}
+
+/// Prefix only compiler-generated ERM IDs (`erm-bind-`, `erm-evt-`, `erm-attr-`, `erm-if-`, `erm-for-`, `erm-prov-`, `erm-suspense-`)
 /// inside slotted child content so user-authored DOM IDs remain directly addressable by the parent.
 pub fn scope_generated_ids(html: &mut String, scripts: &mut [String], prefix: &str) {
-    let ids = extract_html_id_attrs(html);
-    for id in &ids {
-        let is_generated = id.starts_with("erm-bind-")
-            || id.starts_with("erm-evt-")
-            || id.starts_with("erm-if-")
-            || id.starts_with("erm-for-")
-            || id.starts_with("erm-prov-")
-            || id.starts_with("erm-suspense-");
-        if !is_generated {
-            continue;
-        }
-        let old_dq = format!("id=\"{}\"", id);
-        let new_dq = format!("id=\"{}{}\"", prefix, id);
-        *html = html.replace(&old_dq, &new_dq);
-        let old_sq = format!("id='{}'", id);
-        let new_sq = format!("id='{}{}'", prefix, id);
-        *html = html.replace(&old_sq, &new_sq);
-
-        let dq_pat = format!("\"{}\"", id);
-        let dq_rep = format!("\"{}{}\"", prefix, id);
-        let sq_pat = format!("'{}'", id);
-        let sq_rep = format!("'{}{}'", prefix, id);
-        for s in scripts.iter_mut() {
-            *s = s.replace(&dq_pat, &dq_rep).replace(&sq_pat, &sq_rep);
-        }
-    }
+    let ids: Vec<String> = extract_attr_values(html, "id")
+        .into_iter()
+        .filter(|id| is_compiler_generated_id(id))
+        .collect();
+    let bind_ids: Vec<String> = extract_attr_values(html, "data-erm-bind-id")
+        .into_iter()
+        .filter(|id| is_compiler_generated_id(id))
+        .collect();
+    rewrite_attr_and_script_refs(html, scripts, "id", &ids, &[], prefix, prefix, "");
+    rewrite_attr_and_script_refs(html, scripts, "data-erm-bind-id", &bind_ids, &ids, prefix, prefix, "");
 }
 
 /// Check if a tag's inner content (`TagName attr="val" /`) is self-closing outside quotes and braces.
