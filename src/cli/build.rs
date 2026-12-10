@@ -347,7 +347,12 @@ pub fn process_static_assets(
                 } else {
                     fs::copy(&path, &dest_path)?;
                 }
-            } else if ext == "js" && !rel_path.starts_with("server/") && rel_path != Path::new("modules/erm/runtime.js") && rel_path != Path::new("modules/erm/hmr.js") {
+            } else if ext == "js"
+                && !rel_path.starts_with("server/")
+                && rel_path != Path::new("modules/erm/runtime.js")
+                && rel_path != Path::new("modules/erm/a11y.js")
+                && rel_path != Path::new("modules/erm/hmr.js")
+            {
                 if let Ok(js_content) = fs::read_to_string(&path) {
                     let minified = compiler::minify_js(&js_content);
                     let hash = compiler::compute_asset_hash(minified.as_bytes());
@@ -556,6 +561,25 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
 
     manifest.insert("/modules/erm/runtime.js".to_string(), format!("/assets/{}", hashed_runtime_name));
 
+    // Bundle and minify modular ARIA primitives (a11y.js), rewriting relative runtime import to hashed filename
+    let a11y_src = if base_path.join("modules/erm/a11y.js").exists() {
+        fs::read_to_string(base_path.join("modules/erm/a11y.js")).unwrap_or_default()
+    } else {
+        include_str!("../../libs/init/modules/erm/a11y.js").to_string()
+    };
+    let a11y_minified_local = compiler::minify_js(&a11y_src);
+    fs::write(modules_erm.join("a11y.js"), &a11y_minified_local)?;
+
+    let a11y_hashed_src = a11y_src
+        .replace("'./runtime.js'", &format!("'./{}'", hashed_runtime_name))
+        .replace("\"./runtime.js\"", &format!("\"./{}\"", hashed_runtime_name));
+    let a11y_minified_hashed = compiler::minify_js(&a11y_hashed_src);
+    let a11y_hash = compiler::compute_asset_hash(a11y_minified_hashed.as_bytes());
+    let hashed_a11y_name = format!("a11y-{}.js", a11y_hash);
+    fs::write(assets_dir.join(&hashed_a11y_name), &a11y_minified_hashed)?;
+
+    manifest.insert("/modules/erm/a11y.js".to_string(), format!("/assets/{}", hashed_a11y_name));
+
     // Pass 1: Process and bundle all static assets (CSS, JS, images)
     process_static_assets(&base_path, &base_path, &build_dir, &mut manifest)?;
 
@@ -676,5 +700,77 @@ myapp.get("/", untouched);
         let runtime = "import { createHotContext, showError } from './hmr.js';\nexport const x = 1;";
         let stripped = replace_hmr_import(runtime, "const h = 0;");
         assert_eq!(stripped, "const h = 0;\nexport const x = 1;");
+    }
+
+    #[test]
+    fn test_build_project_bundles_a11y_and_elides_static_js() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_a11y_build_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages")).unwrap();
+
+        let static_page = r#"
+        <script>
+            import Card from '@eds/Card.erm';
+            import Text from '@eds/Text.erm';
+        </script>
+        <Card class="hero-card">
+            <Text>Static Landing Page</Text>
+        </Card>
+        "#;
+        fs::write(temp_dir.join("app/pages/index.erm"), static_page).unwrap();
+
+        let dialog_page = r#"
+        <Dialog triggerLabel="Open Modal" title="Modal Title">
+            <p>Modal content</p>
+        </Dialog>
+        "#;
+        fs::write(temp_dir.join("app/pages/modal.erm"), dialog_page).unwrap();
+
+        let build_res = build_project(temp_dir.to_str().unwrap(), BuildMode::Ssg);
+        assert!(build_res.is_ok(), "build_project failed: {:?}", build_res.err());
+
+        let build_dir = temp_dir.join("build");
+        let manifest_str = fs::read_to_string(build_dir.join("manifest.json")).unwrap();
+        let manifest = parse_manifest(&manifest_str).unwrap();
+
+        let runtime_hashed = manifest
+            .get("/modules/erm/runtime.js")
+            .expect("Missing /modules/erm/runtime.js in manifest");
+        let a11y_hashed = manifest
+            .get("/modules/erm/a11y.js")
+            .expect("Missing /modules/erm/a11y.js in manifest");
+        assert!(a11y_hashed.starts_with("/assets/a11y-"));
+
+        let a11y_asset_path = build_dir.join(a11y_hashed.trim_start_matches('/'));
+        assert!(a11y_asset_path.exists(), "Hashed a11y asset missing on disk");
+        let a11y_code = fs::read_to_string(&a11y_asset_path).unwrap();
+        let runtime_file_name = runtime_hashed.trim_start_matches("/assets/");
+        assert!(
+            a11y_code.contains(runtime_file_name),
+            "Bundled a11y asset should import hashed runtime '{}':\n{}",
+            runtime_file_name,
+            &a11y_code[..a11y_code.len().min(300)]
+        );
+        assert!(build_dir.join("modules/erm/a11y.js").exists());
+
+        // Static page emits zero <script> tags (neither runtime.js nor a11y.js)
+        let static_html = fs::read_to_string(build_dir.join("app/pages/index.html")).unwrap();
+        assert!(
+            !static_html.contains("<script"),
+            "Static SSG page must emit zero JS:\n{}",
+            static_html
+        );
+        assert!(static_html.contains("Static Landing Page"));
+
+        // Interactive widget page references hashed runtime and a11y assets
+        let modal_html = fs::read_to_string(build_dir.join("app/pages/modal.html")).unwrap();
+        assert!(modal_html.contains(runtime_hashed), "Expected hashed runtime in modal.html");
+        assert!(modal_html.contains(a11y_hashed), "Expected hashed a11y module in modal.html");
+        assert!(modal_html.contains("role=\"dialog\""));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
