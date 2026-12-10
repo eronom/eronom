@@ -1453,6 +1453,69 @@ export function Card(props) {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+#[test]
+fn test_reactive_aria_and_boolean_attribute_bindings() {
+    let content_closed = r#"
+    <script>
+        let open = useState(false);
+    </script>
+    <button aria-expanded={open} on:click={() => open = !open}>Toggle</button>
+    <div id="panel" hidden={!open} class="box {open ? 'is-open' : ''}">Panel</div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content_closed, false, &params).unwrap();
+
+    assert!(res.contains("aria-expanded=\"false\""), "Expected initial aria-expanded=\"false\":\n{}", res);
+    assert!(res.contains("id=\"panel\" hidden"), "Expected SSR boolean hidden attribute when !open is true:\n{}", res);
+    assert!(!res.contains("hidden=\"false\""), "Boolean attribute must never render hidden=\"false\"");
+    assert!(res.contains("bindAttr(") && res.contains("\"aria-expanded\""));
+    assert!(res.contains("bindAttr(\"panel\", \"hidden\""));
+    assert!(res.contains("bindAttr(\"panel\", \"class\""));
+    assert!(res.contains("bindEvent(") && res.contains("\"click\""));
+    assert!(!res.contains("/modules/erm/a11y.js"), "Pages without a11y binders must not import a11y.js");
+
+    let content_open = r#"
+    <script>
+        let open = useState(true);
+    </script>
+    <div id="panel" hidden={!open}>Visible</div>
+    "#;
+    let res_open = process_erm_component(".", content_open, false, &params).unwrap();
+    let open_body = res_open
+        .split("<body>")
+        .nth(1)
+        .unwrap()
+        .split("<script")
+        .next()
+        .unwrap();
+    assert!(!open_body.contains("hidden"), "SSR hidden={{!open}} when open=true must omit hidden in body:\n{}", open_body);
+}
+
+#[test]
+fn test_conditional_a11y_module_import_when_bind_dialog_used() {
+    let content = r#"
+    <script>
+        let open = useState(false);
+        onMount(() => {
+            bindDialog({
+                trigger: "dlg-btn",
+                panel: "dlg-panel",
+                title: "dlg-title",
+                isOpen: () => open,
+                onClose: () => { open = false; }
+            });
+        });
+    </script>
+    <button id="dlg-btn" on:click={() => open = true}>Open</button>
+    <div id="dlg-panel" hidden={!open}>
+        <h2 id="dlg-title">Confirm</h2>
+    </div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("import { bindDialog } from '/modules/erm/a11y.js';"), "Expected conditional import of bindDialog:\n{}", res);
+}
+
 
 
 

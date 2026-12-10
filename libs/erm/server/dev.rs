@@ -219,6 +219,30 @@ pub fn preload_static_assets(root: &std::path::Path) {
         is_immutable: true,
     });
 
+    // Preload a11y.js from disk or embedded template
+    let a11y_content = if root.join("modules/erm/a11y.js").exists() {
+        fs::read_to_string(root.join("modules/erm/a11y.js")).unwrap_or_default()
+    } else {
+        include_str!("../../init/modules/erm/a11y.js").to_string()
+    };
+    let a11y_hashed_imports = a11y_content.replace("'./runtime.js'", &format!("'./runtime-{}.js'", runtime_hash));
+    let minified_a11y_dev = crate::compiler::minify_js(&a11y_content);
+    let minified_a11y_hashed = crate::compiler::minify_js(&a11y_hashed_imports);
+    let a11y_hash = crate::compiler::compute_asset_hash(minified_a11y_hashed.as_bytes());
+    let a11y_etag = format!("\"{}\"", a11y_hash);
+    cache.insert("/modules/erm/a11y.js".to_string(), CachedAsset {
+        content: std::sync::Arc::new(minified_a11y_dev.into_bytes()),
+        content_type: "application/javascript; charset=utf-8",
+        etag: a11y_etag.clone(),
+        is_immutable: false,
+    });
+    cache.insert(format!("/assets/a11y-{}.js", a11y_hash), CachedAsset {
+        content: std::sync::Arc::new(minified_a11y_hashed.into_bytes()),
+        content_type: "application/javascript; charset=utf-8",
+        etag: a11y_etag,
+        is_immutable: true,
+    });
+
     fn walk_assets(base: &std::path::Path, dir: &std::path::Path, cache: &mut HashMap<String, CachedAsset>) {
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {

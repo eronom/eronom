@@ -1187,6 +1187,13 @@ pub fn find_matching_close_brace(s: &str) -> Option<usize> {
     None
 }
 
+fn is_html_boolean_attr(attr_name: &str) -> bool {
+    matches!(
+        attr_name.to_ascii_lowercase().as_str(),
+        "hidden" | "disabled" | "checked" | "selected" | "readonly" | "required" | "open" | "multiple" | "inert"
+    )
+}
+
 pub fn evaluate_braces_in_html(html: &str, ev: &mut eval::ErmEval, state_vars: &[String]) -> String {
     let mut out = String::new();
     let mut i = 0;
@@ -1219,6 +1226,31 @@ pub fn evaluate_braces_in_html(html: &str, ev: &mut eval::ErmEval, state_vars: &
                     }
                 } else {
                     let val = ev.eval(&sub_expr).unwrap_or(eval::Value::Null);
+                    let wrapped_in_attr = (out.ends_with("=\"") && html[brace_end + 1..].starts_with('"'))
+                        || (out.ends_with("='") && html[brace_end + 1..].starts_with('\''));
+                    if wrapped_in_attr {
+                        let attr_lhs = &out[..out.len() - 2];
+                        let attr_name = attr_lhs
+                            .split(|ch: char| ch.is_ascii_whitespace() || ch == '<' || ch == '>')
+                            .last()
+                            .unwrap_or("");
+                        if !attr_name.is_empty() && is_html_boolean_attr(attr_name) {
+                            match val {
+                                eval::Value::Boolean(false) | eval::Value::Null => {
+                                    let cut_len = out.len() - 2 - attr_name.len();
+                                    out.truncate(cut_len);
+                                    i = brace_end + 2;
+                                    continue;
+                                }
+                                eval::Value::Boolean(true) => {
+                                    out.truncate(out.len() - 2);
+                                    i = brace_end + 2;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if val != eval::Value::Null {
                         out.push_str(&val.to_string());
                     }

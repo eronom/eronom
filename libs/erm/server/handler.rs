@@ -261,6 +261,19 @@ pub fn handle_dev_request(res: *mut c_void, method: &str, raw_target: &str, head
         return Ok(());
     }
 
+    if target == "/modules/erm/a11y.js" {
+        let content: std::borrow::Cow<'static, [u8]> = if base_path.join("modules/erm/a11y.js").exists() {
+            fs::read(base_path.join("modules/erm/a11y.js"))?.into()
+        } else if base_path.join("core/a11y.js").exists() {
+            fs::read(base_path.join("core/a11y.js"))?.into()
+        } else {
+            include_bytes!("../../init/modules/erm/a11y.js").as_slice().into()
+        };
+
+        send_response_with_headers(res, "200 OK", "application/javascript; charset=utf-8", &[("Cache-Control", "no-cache")], &content);
+        return Ok(());
+    }
+
     let app_dir = if base_path.join("app").exists() {
         base_path.join("app")
     } else {

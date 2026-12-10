@@ -408,23 +408,61 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         }
         scripts_to_inject.extend(result.scripts);
 
-        let runtime_path = if is_prod {
+        let (runtime_path, a11y_path) = if is_prod {
             let manifest = ASSET_MANIFEST.lock().unwrap();
-            manifest.get("/modules/erm/runtime.js")
-                .cloned()
-                .unwrap_or_else(|| "/modules/erm/runtime.js".to_string())
+            (
+                manifest.get("/modules/erm/runtime.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/runtime.js".to_string()),
+                manifest.get("/modules/erm/a11y.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/a11y.js".to_string()),
+            )
         } else {
-            "/modules/erm/runtime.js".to_string()
+            (
+                "/modules/erm/runtime.js".to_string(),
+                "/modules/erm/a11y.js".to_string(),
+            )
         };
+
+        const A11Y_EXPORTS: &[&str] = &[
+            "resolveTarget",
+            "spreadAttrs",
+            "registerLayer",
+            "trapFocus",
+            "rovingFocus",
+            "announce",
+            "bindDialog",
+            "bindPopover",
+            "bindTabs",
+            "bindAccordion",
+            "bindMenu",
+            "bindSelect",
+        ];
+
+        let mut raw_body_joined = String::new();
+        for s in &scripts_to_inject {
+            raw_body_joined.push_str(s);
+            raw_body_joined.push('\n');
+        }
+        let used_a11y: Vec<&str> = A11Y_EXPORTS
+            .iter()
+            .copied()
+            .filter(|sym| raw_body_joined.contains(sym))
+            .collect();
 
         let mut script_body = String::new();
         script_body.push_str(&format!("import {{\n  createSignal, createEffect, createMemo, createRoot, createRenderEffect,\n  onMount, onCleanup, batch, untrack,\n  useState, useEffect, useStyle, useProps, useFetch, unwrap, useParams, setParams, effect,\n  bindText, bindEvent, bindAttr, bindProvider, renderFor, renderIf, registerEvent, escapeHtml,\n  Show, For, setCurrentPageDispose, mount, createRouter, navigate, setContext, getContext, createResource, template, child, sibling, ifBlock, eachBlock, createHmrProxy,\n  erm\n}} from '{}';\n", runtime_path));
+        if !used_a11y.is_empty() {
+            script_body.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                used_a11y.join(", "),
+                a11y_path
+            ));
+        }
         script_body.push_str("createRoot(async (dispose) => {\n");
         script_body.push_str("  setCurrentPageDispose(dispose);\n");
-        for s in &scripts_to_inject {
-            script_body.push_str(s);
-            script_body.push('\n');
-        }
+        script_body.push_str(&raw_body_joined);
         script_body.push_str("});\n");
 
         if is_prod {

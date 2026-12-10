@@ -539,9 +539,18 @@ export function sibling(node, count = 1) {
 }
 
 // --- High-Performance Fine-Grained DOM Bindings
+export function resolveDomTarget(target) {
+  if (!BROWSER || !target) return null;
+  if (typeof target !== 'string') return target;
+  return (
+    document.getElementById(target) ||
+    document.querySelector(`[data-erm-bind-id="${CSS?.escape ? CSS.escape(target) : target}"]`)
+  );
+}
+
 export function bindText(target, accessor) {
   createRenderEffect(() => {
-    const el = typeof target === 'string' ? document.getElementById(target) : target;
+    const el = resolveDomTarget(target);
     if (!el) return;
     const val = accessor();
     const str = val === null || val === undefined ? '' : String(val);
@@ -552,7 +561,7 @@ export function bindText(target, accessor) {
 }
 
 export function bindEvent(target, eventName, handler) {
-  const el = typeof target === 'string' ? document.getElementById(target) : target;
+  const el = resolveDomTarget(target);
   if (!el) return;
   const listener = (event) => {
     batch(() => {
@@ -567,13 +576,15 @@ export function bindEvent(target, eventName, handler) {
 
 export function bindAttr(target, attrName, accessor) {
   createRenderEffect(() => {
-    const el = typeof target === 'string' ? document.getElementById(target) : target;
+    const el = resolveDomTarget(target);
     if (!el) return;
     const val = accessor();
     if (attrName === 'value') {
       if (el.value !== (val ?? '')) el.value = val ?? '';
     } else if (attrName === 'checked') {
       el.checked = Boolean(val);
+    } else if (attrName.startsWith('aria-') && typeof val === 'boolean') {
+      el.setAttribute(attrName, val ? 'true' : 'false');
     } else if (val === false || val === null || val === undefined) {
       el.removeAttribute(attrName);
     } else {

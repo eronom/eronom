@@ -1,5 +1,130 @@
 use super::utils::match_attr_brace;
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn expr_uses_any_state(expr: &str, states: &[String]) -> bool {
+    if states.is_empty() {
+        return false;
+    }
+    for s in states {
+        let mut from = 0;
+        while let Some(pos) = expr[from..].find(s.as_str()) {
+            let abs = from + pos;
+            let before_ok = abs == 0 || !is_ident_byte(expr.as_bytes()[abs - 1]);
+            let after = abs + s.len();
+            let after_ok = after >= expr.len() || !is_ident_byte(expr.as_bytes()[after]);
+            if before_ok && after_ok {
+                return true;
+            }
+            from = abs + s.len();
+        }
+    }
+    false
+}
+
+fn extract_static_attr_value<'a>(tag: &'a str, attr_prefix: &str) -> Option<&'a str> {
+    let dq_prefix = format!("{}=\"", attr_prefix);
+    if let Some(pos) = tag.find(&dq_prefix) {
+        let val_start = pos + dq_prefix.len();
+        if let Some(end) = tag[val_start..].find('"') {
+            let v = &tag[val_start..val_start + end];
+            if !v.contains('{') && !v.contains('}') {
+                return Some(v);
+            }
+        }
+    }
+    let sq_prefix = format!("{}='", attr_prefix);
+    if let Some(pos) = tag.find(&sq_prefix) {
+        let val_start = pos + sq_prefix.len();
+        if let Some(end) = tag[val_start..].find('\'') {
+            let v = &tag[val_start..val_start + end];
+            if !v.contains('{') && !v.contains('}') {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn has_any_id_attr(tag: &str) -> bool {
+    tag.contains(" id=\"") || tag.contains(" id='") || tag.contains("\tid=\"") || tag.contains("\tid='")
+}
+
+fn resolve_or_inject_tag_target(
+    out: &mut String,
+    html_rest: &str,
+    prefix_kind: &str,
+    offset_id: usize,
+) -> String {
+    let last_lt = out.rfind('<').unwrap_or(0);
+    let tag_so_far = &out[last_lt..];
+    let tag_end_pos = html_rest.find('>').unwrap_or(0);
+    let tag_rest = &html_rest[..tag_end_pos];
+    let full_tag = format!("{}{}", tag_so_far, tag_rest);
+
+    if let Some(existing_id) = extract_static_attr_value(&full_tag, " id")
+        .or_else(|| extract_static_attr_value(&full_tag, "\tid"))
+    {
+        return existing_id.to_string();
+    }
+    if let Some(bind_id) = extract_static_attr_value(&full_tag, "data-erm-bind-id") {
+        return bind_id.to_string();
+    }
+
+    let new_id = format!("{}-{}", prefix_kind, offset_id);
+    if has_any_id_attr(&full_tag) {
+        out.push_str(&format!("data-erm-bind-id=\"{}\" ", new_id));
+    } else {
+        out.push_str(&format!("id=\"{}\" ", new_id));
+    }
+    new_id
+}
+
+fn build_quoted_attr_js_expr(raw_attr_val: &str, states: &[String]) -> Option<String> {
+    if !raw_attr_val.contains('{') || !expr_uses_any_state(raw_attr_val, states) {
+        return None;
+    }
+    let trimmed = raw_attr_val.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Some(close_rel) = super::utils::find_matching_close_brace(&trimmed[1..]) {
+            if 1 + close_rel + 1 == trimmed.len() {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                let expr = crate::frontend::transpile_expr_reactivity(inner, states)
+                    .unwrap_or_else(|| inner.to_string());
+                return Some(expr);
+            }
+        }
+    }
+
+    let mut js = String::from("`");
+    let mut k = 0;
+    while k < raw_attr_val.len() {
+        let ch = raw_attr_val[k..].chars().next().unwrap();
+        if ch == '{' {
+            if let Some(close_rel) = super::utils::find_matching_close_brace(&raw_attr_val[k + 1..]) {
+                let close_idx = k + 1 + close_rel;
+                let inner = &raw_attr_val[k + 1..close_idx];
+                let expr = crate::frontend::transpile_expr_reactivity(inner, states)
+                    .unwrap_or_else(|| inner.to_string());
+                js.push_str("${");
+                js.push_str(&expr);
+                js.push('}');
+                k = close_idx + 1;
+                continue;
+            }
+        }
+        if ch == '`' || ch == '$' || ch == '\\' {
+            js.push('\\');
+        }
+        js.push(ch);
+        k += ch.len_utf8();
+    }
+    js.push('`');
+    Some(js)
+}
+
 pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec<String>, states: &[String]) -> anyhow::Result<String> {
     let mut out = String::new();
     let mut i = 0;
@@ -78,7 +203,7 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
                 continue;
             }
             
-            // Wrap attribute brace values like value={name} or placeholder={desc} in double quotes
+            // Handle reactive unquoted brace attributes like value={name} or aria-expanded={open}
             if i > 0 && html[i-1..i].chars().next().unwrap().is_ascii_whitespace() && !html[i..].starts_with("on") {
                 if let Some(attr_name) = match_attr_brace(&html[i..]) {
                     let start_expr = i + attr_name.len() + 2;
@@ -92,8 +217,53 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
                     }
                     if depth == 0 {
                         let expr = &html[start_expr..j-1];
+                        if expr_uses_any_state(expr, states) {
+                            let transpiled = crate::frontend::transpile_expr_reactivity(expr, states)
+                                .unwrap_or_else(|| expr.to_string());
+                            let target_id = resolve_or_inject_tag_target(&mut out, &html[i..], "erm-attr", j);
+                            events.push(format!("bindAttr(\"{}\", \"{}\", () => ({}));", target_id, attr_name, transpiled));
+                        }
                         out.push_str(&format!("{}=\"{{{}}}\" ", attr_name, expr));
                         i = j;
+                        continue;
+                    }
+                }
+            }
+
+            // Handle quoted attributes containing reactive state expressions like aria-expanded="{open}"
+            if i > 0 && html[i-1..i].chars().next().unwrap().is_ascii_whitespace() && !html[i..].starts_with("on") {
+                let bytes = html.as_bytes();
+                let mut k = i;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-') {
+                    k += 1;
+                }
+                if k > i && k + 1 < bytes.len() && bytes[k] == b'=' && (bytes[k + 1] == b'"' || bytes[k + 1] == b'\'') {
+                    let attr_name = &html[i..k];
+                    let quote = bytes[k + 1] as char;
+                    let val_start = k + 2;
+                    let mut val_end = val_start;
+                    let mut brace_d = 0usize;
+                    while val_end < html.len() {
+                        let ch = html[val_end..].chars().next().unwrap();
+                        if ch == '{' {
+                            brace_d += 1;
+                        } else if ch == '}' {
+                            brace_d = brace_d.saturating_sub(1);
+                        } else if ch == quote && brace_d == 0 {
+                            break;
+                        }
+                        val_end += ch.len_utf8();
+                    }
+                    if val_end < html.len() && html[val_end..].starts_with(quote) {
+                        let raw_val = &html[val_start..val_end];
+                        if attr_name != "id" {
+                            if let Some(js_expr) = build_quoted_attr_js_expr(raw_val, states) {
+                                let target_id = resolve_or_inject_tag_target(&mut out, &html[i..], "erm-attr", val_end + 1);
+                                events.push(format!("bindAttr(\"{}\", \"{}\", () => ({}));", target_id, attr_name, js_expr));
+                            }
+                        }
+                        out.push_str(&html[i..val_end + 1]);
+                        i = val_end + 1;
                         continue;
                     }
                 }
@@ -123,35 +293,14 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
                             let expr = crate::frontend::transpile_expr_reactivity(raw_expr, states)
                                 .unwrap_or_else(|| raw_expr.to_string());
                             let event_type = attr_name.to_lowercase();
-                            
-                            // Check for existing ID attribute to avoid duplicate IDs
+
                             let last_lt = out.rfind('<').unwrap_or(0);
                             let tag_so_far = &out[last_lt..];
                             let tag_end_pos = html[i..].find('>').unwrap_or(0);
                             let tag_rest = &html[i..i+tag_end_pos];
                             let full_tag = format!("{}{}", tag_so_far, tag_rest);
-                            
-                            let mut existing_id = None;
-                            if let Some(id_pos) = full_tag.find("id=\"") {
-                                let id_val_start = id_pos + 4;
-                                if let Some(id_val_end) = full_tag[id_val_start..].find('"') {
-                                    existing_id = Some(full_tag[id_val_start..id_val_start + id_val_end].to_string());
-                                }
-                            } else if let Some(id_pos) = full_tag.find("id='") {
-                                let id_val_start = id_pos + 4;
-                                if let Some(id_val_end) = full_tag[id_val_start..].find('\'') {
-                                    existing_id = Some(full_tag[id_val_start..id_val_start + id_val_end].to_string());
-                                }
-                            }
 
-                            let id = match existing_id {
-                                Some(eid) => eid,
-                                None => {
-                                    let new_id = format!("erm-evt-{}", j);
-                                    out.push_str(&format!("id=\"{}\" ", new_id));
-                                    new_id
-                                }
-                            };
+                            let id = resolve_or_inject_tag_target(&mut out, &html[i..], "erm-evt", j);
 
                             let mut tag_line = None;
                             if let Some(line_pos) = full_tag.find("data-erm-line=\"") {
