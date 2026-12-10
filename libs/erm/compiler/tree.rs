@@ -160,6 +160,7 @@ pub fn process_component_tree(
     let mut scripts = Vec::new();
     let mut styles = Vec::new();
     let mut state_vars = Vec::new();
+    let mut use_style_bindings = Vec::new();
 
     let mut component_imports = HashMap::new();
     let mut state_variable_imports = HashMap::new();
@@ -259,11 +260,14 @@ pub fn process_component_tree(
                 cleaned_script.push_str(&processed_line);
                 cleaned_script.push('\n');
             }
-            let (cleaned_script_use_style, use_style_css) = crate::compiler::css::extract_use_style(&cleaned_script, &scope_id);
-            for c in use_style_css {
+            let style_res = crate::compiler::css::extract_use_style_with_bindings(&cleaned_script, &scope_id);
+            for c in style_res.css {
                 styles.push(c);
             }
-            scripts.push(cleaned_script_use_style.trim().to_string());
+            use_style_bindings.extend(style_res.bindings);
+            if !style_res.script.trim().is_empty() {
+                scripts.push(style_res.script.trim().to_string());
+            }
             i += end + 9;
         } else if content[i..].starts_with("<style") {
             let end = match content[i..].find("</style>") {
@@ -464,6 +468,14 @@ pub fn process_component_tree(
             i += c.len_utf8();
         }
     }
+
+    crate::compiler::css::inline_use_style_in_html(&mut html_buf, &use_style_bindings);
+    crate::compiler::css::strip_unused_use_style_decls(
+        &mut scripts,
+        &block_logic,
+        &html_buf,
+        &use_style_bindings,
+    );
 
     // Transform scripts
     for s in scripts.iter_mut() {

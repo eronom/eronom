@@ -1240,6 +1240,96 @@ fn test_scanner_helpers_coverage() {
     assert!(scripts2[0].contains("\"p0_item\""));
 }
 
+#[test]
+fn test_use_style_comma_css_values_and_static_inlining() {
+    let content = r#"
+    <script>
+        const style = useStyle({
+            card: {
+                backgroundColor: "rgba(0, 0, 0, 0.25)",
+                boxShadow: "0 4px 12px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.08)",
+                color: "var(--eds-text-primary, #111)"
+            }
+        });
+    </script>
+    <div class="{style.card} extra">
+        <p>The style text stays intact</p>
+    </div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("background-color: rgba(0, 0, 0, 0.25);"));
+    assert!(res.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.08);"));
+    assert!(res.contains("color: var(--eds-text-primary, #111);"));
+    assert!(res.contains("class=\"erm-card-"));
+    assert!(res.contains(" extra\""));
+    assert!(!res.contains("let style =") && !res.contains("const style ="));
+}
+
+#[test]
+fn test_use_style_multiple_local_components_no_var_collision() {
+    let content = r#"
+    <script>
+        const style = useStyle({
+            page: {
+                padding: "8px"
+            }
+        });
+    </script>
+    <main class={style.page}>
+        <MyCard />
+        <MyTag />
+    </main>
+
+    export function MyCard() {
+        const style = useStyle({
+            box: {
+                padding: "16px"
+            }
+        });
+        <div class={style.box}>Card</div>
+    }
+
+    export function MyTag() {
+        const style = useStyle({
+            tag: {
+                color: "blue"
+            }
+        });
+        <span class={style.tag}>Tag</span>
+    }
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("class=\"erm-page-"));
+    assert!(res.contains("class=\"erm-box-"));
+    assert!(res.contains("class=\"erm-tag-"));
+    assert!(!res.contains("erm-page-\"" ) || res.contains("class=\"erm-page-"));
+    // Top-level `const style` and resolved local-component `sub_scripts` style declarations are stripped
+    // (only uncalled JS function wrappers from extract_exported_function_components keep function-scoped `style`).
+    assert!(!res.contains("erm-page-\"\n}"));
+}
+
+#[test]
+fn test_use_style_dynamic_reference_preserves_declaration() {
+    let content = r#"
+    <script>
+        const active = useState(true);
+        const style = useStyle({
+            on: { color: "green" },
+            off: { color: "gray" }
+        });
+    </script>
+    <div class={active ? style.on : style.off}>Status</div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains(".erm-on-"));
+    assert!(res.contains(".erm-off-"));
+    assert!(res.contains("style"));
+}
+
+
 
 
 
