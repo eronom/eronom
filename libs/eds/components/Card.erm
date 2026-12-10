@@ -1,4 +1,6 @@
 export function Card(props) {
+
+
   const style = useStyle({
     card: {
       display: "flex",
@@ -12,7 +14,8 @@ export function Card(props) {
     }
   });
 
-  <div class="{style.card} {props.class || ''}">
+  <div class={style.card} {...props}>
     <slot />
+
   </div>
 }

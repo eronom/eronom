@@ -5,7 +5,7 @@ export function Box(props) {
     }
   });
 
-  <div class="{style.box} {props.class || ''}">
+  <div class={style.box} {...props}>
     <slot />
   </div>
 }

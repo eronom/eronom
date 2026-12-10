@@ -593,6 +593,87 @@ export function bindAttr(target, attrName, accessor) {
   });
 }
 
+export function bindSpread(target, accessor, baseClass = '') {
+  const prevListeners = new Map();
+  let prevKeys = new Set();
+
+  const clearListeners = (el) => {
+    for (const [evName, fn] of prevListeners.entries()) {
+      el.removeEventListener(evName, fn);
+    }
+    prevListeners.clear();
+  };
+
+  onCleanup(() => {
+    const el = resolveDomTarget(target);
+    if (el) clearListeners(el);
+  });
+
+  createRenderEffect(() => {
+    const el = resolveDomTarget(target);
+    if (!el) return;
+
+    clearListeners(el);
+    const raw = typeof accessor === 'function' ? accessor() : accessor;
+    const next = {};
+    if (raw && typeof raw === 'object') {
+      for (const k of Object.keys(raw)) {
+        next[k] = raw[k];
+      }
+    }
+
+    for (const oldKey of prevKeys) {
+      if (!(oldKey in next) || next[oldKey] === false || next[oldKey] === null || next[oldKey] === undefined) {
+        if (oldKey === 'class') {
+          if (baseClass) el.setAttribute('class', baseClass);
+          else el.removeAttribute('class');
+        } else if (oldKey !== 'id' && oldKey !== 'children') {
+          el.removeAttribute(oldKey);
+        }
+      }
+    }
+
+    const nextKeys = new Set();
+    if (baseClass && !('class' in next)) {
+      el.setAttribute('class', baseClass);
+    }
+
+    for (const k of Object.keys(next)) {
+      if (k === 'children' || k === 'slot' || k.startsWith('__erm')) continue;
+      const val = next[k];
+
+      if (k.startsWith('on:') || /^on[A-Z]/.test(k) || (k.startsWith('on') && k.length > 2 && typeof val === 'function')) {
+        if (typeof val === 'function') {
+          const evName = k.startsWith('on:') ? k.slice(3).toLowerCase() : k.slice(2).toLowerCase();
+          const listener = (e) => val(e);
+          el.addEventListener(evName, listener);
+          prevListeners.set(evName, listener);
+        }
+        continue;
+      }
+
+      nextKeys.add(k);
+      if (k === 'class') {
+        const merged = [baseClass, val].filter((v) => v !== undefined && v !== null && v !== false && v !== '').join(' ').trim();
+        if (merged) el.setAttribute('class', merged);
+        else el.removeAttribute('class');
+      } else if (k === 'value') {
+        if (el.value !== (val ?? '')) el.value = val ?? '';
+      } else if (k === 'checked') {
+        el.checked = Boolean(val);
+      } else if (k.startsWith('aria-') && typeof val === 'boolean') {
+        el.setAttribute(k, val ? 'true' : 'false');
+      } else if (val === false || val === null || val === undefined) {
+        el.removeAttribute(k);
+      } else {
+        el.setAttribute(k, val === true ? '' : String(val));
+      }
+    }
+
+    prevKeys = nextKeys;
+  });
+}
+
 // --- Owner-Tree Context ---
 export function setContext(key, value) {
   if (Owner) {

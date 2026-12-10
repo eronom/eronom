@@ -9,7 +9,7 @@ export function Code(props) {
     }
   });
 
-  <code class="{style.code} {props.class || ''}">
+  <code class={style.code} {...props}>
     <slot />
   </code>
 }

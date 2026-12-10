@@ -9,7 +9,7 @@ export function Group(props) {
     }
   });
 
-  <div class="{style.group} {props.class || ''}">
+  <div class={style.group} {...props}>
     <slot />
   </div>
 }

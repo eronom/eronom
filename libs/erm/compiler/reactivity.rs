@@ -65,17 +65,21 @@ fn has_any_id_attr(tag: &str) -> bool {
     false
 }
 
+fn collect_full_tag(out: &str, html_rest: &str) -> String {
+    let last_lt = out.rfind('<').unwrap_or(0);
+    let tag_so_far = &out[last_lt..];
+    let tag_end_pos = html_rest.find('>').unwrap_or(0);
+    let tag_rest = &html_rest[..tag_end_pos];
+    format!("{}{}", tag_so_far, tag_rest)
+}
+
 fn resolve_or_inject_tag_target(
     out: &mut String,
     html_rest: &str,
     prefix_kind: &str,
     offset_id: usize,
 ) -> String {
-    let last_lt = out.rfind('<').unwrap_or(0);
-    let tag_so_far = &out[last_lt..];
-    let tag_end_pos = html_rest.find('>').unwrap_or(0);
-    let tag_rest = &html_rest[..tag_end_pos];
-    let full_tag = format!("{}{}", tag_so_far, tag_rest);
+    let full_tag = collect_full_tag(out, html_rest);
 
     if let Some(existing_id) = extract_static_attr_value(&full_tag, "id") {
         return existing_id.to_string();
@@ -90,6 +94,27 @@ fn resolve_or_inject_tag_target(
     } else {
         out.push_str(&format!("id=\"{}\" ", new_id));
     }
+    new_id
+}
+
+fn resolve_or_inject_spread_target(
+    out: &mut String,
+    html_rest: &str,
+    offset_id: usize,
+) -> String {
+    let full_tag = collect_full_tag(out, html_rest);
+
+    if let Some(bind_id) = extract_static_attr_value(&full_tag, "data-erm-bind-id") {
+        return bind_id.to_string();
+    }
+    if let Some(existing_id) = extract_static_attr_value(&full_tag, "id") {
+        if existing_id.starts_with("erm-") {
+            return existing_id.to_string();
+        }
+    }
+
+    let new_id = format!("erm-attr-{}", offset_id);
+    out.push_str(&format!("data-erm-bind-id=\"{}\" ", new_id));
     new_id
 }
 
@@ -137,6 +162,16 @@ fn build_quoted_attr_js_expr(raw_attr_val: &str, states: &[String]) -> Option<St
 }
 
 pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec<String>, states: &[String]) -> anyhow::Result<String> {
+    parse_reactivity_with_spread(html, bindings, events, states, false)
+}
+
+pub fn parse_reactivity_with_spread(
+    html: &str,
+    bindings: &mut Vec<String>,
+    events: &mut Vec<String>,
+    states: &[String],
+    track_non_state_spreads: bool,
+) -> anyhow::Result<String> {
     let mut out = String::new();
     let mut i = 0;
     let mut in_tag = false;
@@ -213,7 +248,40 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
                 i += 1;
                 continue;
             }
-            
+
+            // Handle tag-level attribute spreads like {...props} or {...extraAttrs}
+            if i > 0
+                && html[i - 1..i].chars().next().unwrap().is_ascii_whitespace()
+                && html[i..].starts_with("{...")
+            {
+                if let Some(close_rel) = super::utils::find_matching_close_brace(&html[i + 1..]) {
+                    let j = i + 1 + close_rel + 1;
+                    let expr = html[i + 4..j - 1].trim();
+                    if !expr.is_empty() && (track_non_state_spreads || expr_uses_any_state(expr, states)) {
+                        let transpiled = crate::frontend::transpile_expr_reactivity(expr, states)
+                            .unwrap_or_else(|| expr.to_string());
+                        let full_tag = collect_full_tag(&out, &html[i..]);
+                        let base_class = extract_static_attr_value(&full_tag, "class")
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let target_id = resolve_or_inject_spread_target(&mut out, &html[i..], j);
+                        if base_class.is_empty() {
+                            events.push(format!("bindSpread(\"{}\", () => ({}));", target_id, transpiled));
+                        } else {
+                            let escaped_base = base_class.replace('\\', "\\\\").replace('"', "\\\"");
+                            events.push(format!(
+                                "bindSpread(\"{}\", () => ({}), \"{}\");",
+                                target_id, transpiled, escaped_base
+                            ));
+                        }
+                    }
+                    out.push_str(&html[i..j]);
+                    i = j;
+                    continue;
+                }
+            }
+
             // Handle reactive unquoted brace attributes like value={name} or aria-expanded={open}
             if i > 0 && html[i-1..i].chars().next().unwrap().is_ascii_whitespace() && !html[i..].starts_with("on") {
                 if let Some(attr_name) = match_attr_brace(&html[i..]) {

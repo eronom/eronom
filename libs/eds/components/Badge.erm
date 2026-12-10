@@ -14,7 +14,7 @@ export function Badge(props) {
     }
   });
 
-  <span class="{style.badge} {props.class || ''}">
+  <span class={style.badge} {...props}>
     <slot />
   </span>
 }

@@ -9,7 +9,7 @@ export function Title(props) {
     }
   });
 
-  <h2 class="{style.title} {props.class || ''}">
+  <h2 class={style.title} {...props}>
     <slot />
   </h2>
 }

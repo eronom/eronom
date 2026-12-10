@@ -9,7 +9,7 @@ export function Text(props) {
     }
   });
 
-  <p class="{style.text} {props.class || ''}">
+  <p class={style.text} {...props}>
     <slot />
   </p>
 }

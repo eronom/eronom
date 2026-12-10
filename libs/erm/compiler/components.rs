@@ -173,6 +173,13 @@ fn build_component_props_and_eval(
         }
     }
 
+    let has_tag_spread = super::utils::parse_component_prop_items(tag_content)
+        .iter()
+        .any(|(k, _)| k.is_none());
+    if has_tag_spread {
+        has_dynamic_prop = true;
+    }
+
     let mut ev = ErmEval::new();
     if let Some(anchor_id) = default_anchor_id {
         ev.set("anchorId", eval::Value::String(anchor_id.to_string()));
@@ -226,6 +233,67 @@ fn is_trivial_component_stmt(stmt: &str) -> bool {
     true
 }
 
+fn extract_arrow_expr_arg(call_str: &str) -> Option<&str> {
+    let get_start = call_str.find("() => (")?;
+    let expr_start = get_start + 7;
+    let mut depth = 1usize;
+    let mut in_q: Option<u8> = None;
+    let bytes = call_str.as_bytes();
+    let mut i = expr_start;
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        if let Some(q) = in_q {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_q = None;
+            }
+        } else if b == b'"' || b == b'\'' || b == b'`' {
+            in_q = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&call_str[expr_start..i]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_tag_spread_tokens(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut in_quote: Option<char> = None;
+    while i < html.len() {
+        let c = html[i..].chars().next().unwrap();
+        if c == '<' && (!in_tag || in_quote.is_none()) {
+            in_tag = true;
+            in_quote = None;
+        } else if in_tag && in_quote.is_none() && c == '>' {
+            in_tag = false;
+        } else if in_tag && (c == '"' || c == '\'') {
+            in_quote = if in_quote == Some(c) { None } else { in_quote.or(Some(c)) };
+        } else if in_tag && in_quote.is_none() && html[i..].starts_with("{...") {
+            if let Some(close_rel) = super::utils::find_matching_close_brace(&html[i + 1..]) {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                i += 1 + close_rel + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 fn try_elide_static_component(
     sub_html: &mut String,
     sub_scripts: &mut Vec<String>,
@@ -238,6 +306,7 @@ fn try_elide_static_component(
     }
 
     let mut bind_patches: Vec<(String, String)> = Vec::new();
+    let mut elided_spread_ids: Vec<String> = Vec::new();
     for s in sub_scripts.iter() {
         let trimmed = s.trim();
         if trimmed.is_empty() || is_trivial_component_stmt(trimmed) {
@@ -246,18 +315,27 @@ fn try_elide_static_component(
         if trimmed.starts_with("bindText(\"") {
             if let Some(id_end) = trimmed[10..].find('"') {
                 let id = &trimmed[10..10 + id_end];
-                if let Some(get_start) = trimmed.find("() => (") {
-                    if let Some(get_end) = trimmed[get_start + 7..].rfind(')') {
-                        let expr = &trimmed[get_start + 7..get_start + 7 + get_end];
-                        if let Ok(val) = comp_ev.eval(expr) {
-                            let val_str = if val == eval::Value::Null {
-                                String::new()
-                            } else {
-                                val.to_string()
-                            };
-                            bind_patches.push((id.to_string(), val_str));
-                            continue;
-                        }
+                if let Some(expr) = extract_arrow_expr_arg(trimmed) {
+                    if let Ok(val) = comp_ev.eval(expr) {
+                        let val_str = if val == eval::Value::Null {
+                            String::new()
+                        } else {
+                            val.to_string()
+                        };
+                        bind_patches.push((id.to_string(), val_str));
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        if trimmed.starts_with("bindSpread(\"") {
+            if let Some(id_end) = trimmed[12..].find('"') {
+                let id = &trimmed[12..12 + id_end];
+                if let Some(expr) = extract_arrow_expr_arg(trimmed) {
+                    if comp_ev.eval(expr).is_ok() {
+                        elided_spread_ids.push(id.to_string());
+                        continue;
                     }
                 }
             }
@@ -275,6 +353,17 @@ fn try_elide_static_component(
                     sub_html.insert_str(insert_pos, &val_str);
                 }
             }
+        }
+    }
+
+    for sid in elided_spread_ids {
+        let bind_attr_dq = format!(" data-erm-bind-id=\"{}\"", sid);
+        *sub_html = sub_html.replace(&bind_attr_dq, "");
+        let bind_attr_raw = format!("data-erm-bind-id=\"{}\" ", sid);
+        *sub_html = sub_html.replace(&bind_attr_raw, "");
+        if sid.starts_with("erm-attr-") {
+            let id_attr_dq = format!(" id=\"{}\"", sid);
+            *sub_html = sub_html.replace(&id_attr_dq, "");
         }
     }
 
@@ -581,10 +670,15 @@ pub fn resolve_custom_component(
         visited.insert(comp_stack_key.clone(), "IN_PROGRESS".to_string());
 
         let anchor_id = format!("erm-anchor-{}-{}", tag_name.to_lowercase(), i);
-        let attrs = parse_tag_attributes(tag_content);
+        let prop_items = super::utils::parse_component_prop_items_with_states(tag_content, state_vars);
         let mut props_fields = Vec::new();
-        for (k, v) in attrs {
-            props_fields.push(format!("{}: {}", k, v));
+        for (opt_k, v) in prop_items {
+            if let Some(k) = opt_k {
+                let escaped_k = k.replace('\\', "\\\\").replace('"', "\\\"");
+                props_fields.push(format!("\"{}\": {}", escaped_k, v));
+            } else {
+                props_fields.push(v);
+            }
         }
         let props_js = if props_fields.is_empty() {
             "{}".to_string()
@@ -633,10 +727,10 @@ pub fn resolve_custom_component(
         }
 
         if is_static {
-            sub_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &[]);
             *if_counter += 1;
             let instance_prefix = format!("erm-ci-{}-", *if_counter);
             scope_instance_ids(&mut sub_html, &mut sub_scripts, &instance_prefix);
+            sub_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &[]);
             if let Some(slot_content) = slot_html {
                 sub_html = sub_html.replace("__ERM_SLOT_CONTENT__", slot_content);
             }
@@ -649,10 +743,12 @@ pub fn resolve_custom_component(
         if !visited.contains_key(&fn_def_key) {
             visited.insert(fn_def_key, "1".to_string());
             let sub_combined_script = sub_scripts.join("\n");
-            let fallback_html = sub_html
-                .replace("__erm_anchor_id_prefix__", "${anchorId}")
-                .replace("__ERM_SLOT_CONTENT__", "")
-                .replace("`", "\\`");
+            let fallback_html = strip_tag_spread_tokens(
+                &sub_html
+                    .replace("__erm_anchor_id_prefix__", "${anchorId}")
+                    .replace("__ERM_SLOT_CONTENT__", ""),
+            )
+            .replace("`", "\\`");
             let component_def = format!(
                 "async function {}(anchorId, __erm_raw_props) {{\n  const useProps = (p = __erm_raw_props) => erm.useProps(p);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
                 tag_name, fallback_html, sub_combined_script
@@ -868,11 +964,10 @@ pub fn resolve_local_component(
         &mut comp_ev,
         has_dynamic_prop,
     );
+    super::utils::scope_instance_ids(&mut sub_html, &mut sub_scripts, &instance_prefix);
     if is_static {
         sub_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &sub_res.state_vars);
     }
-
-    super::utils::scope_instance_ids(&mut sub_html, &mut sub_scripts, &instance_prefix);
     if let Some(slot_content) = slot_html {
         sub_html = sub_html.replace("__ERM_SLOT_CONTENT__", slot_content);
     }

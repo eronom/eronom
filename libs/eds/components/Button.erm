@@ -18,7 +18,7 @@ export function Button(props) {
     }
   });
 
-  <button type="{props.type || 'button'}" disabled={props.disabled} class="{style.btn} {props.class || ''}">
+  <button type="button" class={style.btn} {...props}>
     <slot />
   </button>
 }

@@ -544,10 +544,31 @@ pub fn parse_tag_attributes(tag_content: &str) -> HashMap<String, String> {
             b'{' => {
                 let expr_start = val_start + 1;
                 let mut end = expr_start;
-                while end < len && bytes[end] != b'{' && bytes[end] != b'}' {
+                let mut depth = 1usize;
+                let mut in_q: Option<u8> = None;
+                while end < len && depth > 0 {
+                    let b = bytes[end];
+                    if let Some(q) = in_q {
+                        if b == b'\\' && end + 1 < len {
+                            end += 2;
+                            continue;
+                        }
+                        if b == q {
+                            in_q = None;
+                        }
+                    } else if b == b'"' || b == b'\'' || b == b'`' {
+                        in_q = Some(b);
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
                     end += 1;
                 }
-                if end > expr_start && bytes.get(end) == Some(&b'}') {
+                if depth == 0 && end > expr_start && bytes.get(end) == Some(&b'}') {
                     i = end + 1;
                     format!("() => ({})", &tag_content[expr_start..end])
                 } else {
@@ -624,6 +645,33 @@ pub fn parse_raw_attributes(tag_content: &str) -> HashMap<String, String> {
         }
         if i >= len || bytes[i] == b'/' || bytes[i] == b'>' {
             break;
+        }
+
+        if bytes[i] == b'{' {
+            let mut depth = 1usize;
+            let mut end = i + 1;
+            let mut in_q: Option<u8> = None;
+            while end < len && depth > 0 {
+                let b = bytes[end];
+                if let Some(q) = in_q {
+                    if b == b'\\' && end + 1 < len {
+                        end += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_q = None;
+                    }
+                } else if b == b'"' || b == b'\'' || b == b'`' {
+                    in_q = Some(b);
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                }
+                end += 1;
+            }
+            i = end;
+            continue;
         }
 
         // Read attribute name
@@ -730,6 +778,181 @@ pub fn parse_raw_attributes(tag_content: &str) -> HashMap<String, String> {
     }
 
     attrs
+}
+
+fn parse_raw_tag_attr_token(expr: &str, state_vars: &[String]) -> String {
+    crate::frontend::transpile_expr_reactivity(expr, state_vars)
+        .unwrap_or_else(|| expr.to_string())
+}
+
+/// Ordered component props including spreads (`None` key) and bare boolean attrs (`() => true`),
+/// transpiling `{expr}` reactive references with caller `state_vars`.
+pub fn parse_component_prop_items_with_states(
+    tag_content: &str,
+    state_vars: &[String],
+) -> Vec<(Option<String>, String)> {
+    let mut items = Vec::new();
+    let bytes = tag_content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+        i += 1;
+    }
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let expr_start = i + 1;
+            let mut depth = 1usize;
+            let mut end = expr_start;
+            let mut in_q: Option<u8> = None;
+            while end < len && depth > 0 {
+                let b = bytes[end];
+                if let Some(q) = in_q {
+                    if b == b'\\' && end + 1 < len {
+                        end += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_q = None;
+                    }
+                } else if b == b'"' || b == b'\'' || b == b'`' {
+                    in_q = Some(b);
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                end += 1;
+            }
+            if depth == 0 && end < len && bytes[end] == b'}' {
+                let inner = tag_content[expr_start..end].trim();
+                if let Some(spread_expr) = inner.strip_prefix("...") {
+                    let trimmed_spread = spread_expr.trim();
+                    if !trimmed_spread.is_empty() {
+                        let transpiled = parse_raw_tag_attr_token(trimmed_spread, state_vars);
+                        items.push((None, format!("...{}", transpiled)));
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+            i += 1;
+        }
+        let name = tag_content[name_start..i].trim().to_string();
+        if name.is_empty() || name == "/" {
+            continue;
+        }
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                items.push((Some(name), "() => \"\"".to_string()));
+                break;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                let s_start = i;
+                while i < len && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let val = &tag_content[s_start..i];
+                if i < len && bytes[i] == b'"' {
+                    i += 1;
+                }
+                let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+                items.push((Some(name), format!("() => \"{}\"", escaped)));
+            } else if bytes[i] == b'\'' {
+                i += 1;
+                let s_start = i;
+                while i < len && bytes[i] != b'\'' {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let val = &tag_content[s_start..i];
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                let escaped = val.replace('\\', "\\\\").replace('\'', "\\'");
+                items.push((Some(name), format!("() => '{}'", escaped)));
+            } else if bytes[i] == b'{' {
+                let expr_start = i + 1;
+                let mut depth = 1usize;
+                i += 1;
+                let mut in_q: Option<u8> = None;
+                while i < len && depth > 0 {
+                    let b = bytes[i];
+                    if let Some(q) = in_q {
+                        if b == b'\\' && i + 1 < len {
+                            i += 2;
+                            continue;
+                        }
+                        if b == q {
+                            in_q = None;
+                        }
+                    } else if b == b'"' || b == b'\'' || b == b'`' {
+                        in_q = Some(b);
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                let expr = tag_content[expr_start..i].trim();
+                if i < len && bytes[i] == b'}' {
+                    i += 1;
+                }
+                let transpiled = parse_raw_tag_attr_token(expr, state_vars);
+                items.push((Some(name), format!("() => ({})", transpiled)));
+            } else {
+                let v_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+                    i += 1;
+                }
+                let val = &tag_content[v_start..i];
+                items.push((Some(name), format!("() => ({})", val)));
+            }
+        } else {
+            items.push((Some(name), "() => true".to_string()));
+        }
+    }
+
+    items
+}
+
+pub fn parse_component_prop_items(tag_content: &str) -> Vec<(Option<String>, String)> {
+    parse_component_prop_items_with_states(tag_content, &[])
 }
 
 fn extract_attr_values(html: &str, attr_name: &str) -> Vec<String> {
@@ -1225,15 +1448,217 @@ fn is_html_boolean_attr(attr_name: &str) -> bool {
     )
 }
 
+fn find_attr_span_in_tag(tag_slice: &str, attr_name: &str) -> Option<(usize, usize, usize, u8)> {
+    let bytes = tag_slice.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = tag_slice[from..].find(attr_name) {
+        let idx = from + pos;
+        let left_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+        let after = idx + attr_name.len();
+        if left_ok && after + 1 < bytes.len() && bytes[after] == b'=' {
+            let q = bytes[after + 1];
+            if q == b'"' || q == b'\'' {
+                let val_start = after + 2;
+                if let Some(end_rel) = tag_slice[val_start..].find(q as char) {
+                    return Some((idx, val_start, val_start + end_rel, q));
+                }
+            }
+        }
+        from = idx + attr_name.len();
+    }
+    None
+}
+
+fn append_classes_to_current_tag(out: &mut String, extra_classes: &[String]) {
+    let joined = extra_classes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        return;
+    }
+    let last_lt = out.rfind('<').unwrap_or(0);
+    if let Some((_, val_start, val_end, _)) = find_attr_span_in_tag(&out[last_lt..], "class") {
+        let existing_tail_ws = out[last_lt + val_start..last_lt + val_end]
+            .chars()
+            .last()
+            .is_some_and(|ch| ch.is_ascii_whitespace());
+        let insert_pos = last_lt + val_end;
+        let to_insert = if val_start == val_end || existing_tail_ws {
+            joined
+        } else {
+            format!(" {}", joined)
+        };
+        out.insert_str(insert_pos, &to_insert);
+        return;
+    }
+
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if out.ends_with('/') {
+        let slash_pos = out.len() - 1;
+        out.insert_str(slash_pos, &format!(" class=\"{}\" ", joined));
+    } else {
+        out.push_str(&format!(" class=\"{}\"", joined));
+    }
+}
+
+fn set_or_append_tag_attr(out: &mut String, key: &str, val: Option<&str>) {
+    let last_lt = out.rfind('<').unwrap_or(0);
+    if let Some(raw_val) = val {
+        let escaped = raw_val.replace('"', "&quot;");
+        if let Some((_, val_start, val_end, _)) = find_attr_span_in_tag(&out[last_lt..], key) {
+            out.replace_range(last_lt + val_start..last_lt + val_end, &escaped);
+            return;
+        }
+        if out.ends_with('/') {
+            let slash_pos = out.len() - 1;
+            out.insert_str(slash_pos, &format!(" {}=\"{}\" ", key, escaped));
+        } else {
+            out.push_str(&format!(" {}=\"{}\"", key, escaped));
+        }
+    } else if out.ends_with('/') {
+        let slash_pos = out.len() - 1;
+        out.insert_str(slash_pos, &format!(" {} ", key));
+    } else {
+        out.push_str(&format!(" {}", key));
+    }
+}
+
 pub fn evaluate_braces_in_html(html: &str, ev: &mut eval::ErmEval, state_vars: &[String]) -> String {
     let mut out = String::new();
     let mut i = 0;
+    let mut in_tag = false;
+    let mut in_quote: Option<char> = None;
+    let mut pending_spread_classes: Vec<String> = Vec::new();
+
     while i < html.len() {
         let c = html[i..].chars().next().unwrap();
+        if c == '<' && (!in_tag || in_quote.is_none()) {
+            in_tag = true;
+            in_quote = None;
+            pending_spread_classes.clear();
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if in_tag && in_quote.is_none() && c == '>' {
+            if !pending_spread_classes.is_empty() {
+                append_classes_to_current_tag(&mut out, &pending_spread_classes);
+                pending_spread_classes.clear();
+            }
+            in_tag = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if in_tag && (c == '"' || c == '\'') {
+            if let Some(q) = in_quote {
+                if q == c {
+                    in_quote = None;
+                }
+            } else {
+                in_quote = Some(c);
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
         if c == '{' {
             if let Some(close_idx) = find_matching_close_brace(&html[i + 1..]) {
                 let brace_end = i + 1 + close_idx;
                 let raw_expr = &html[i + 1..brace_end];
+                let trimmed_raw = raw_expr.trim();
+
+                if in_tag && in_quote.is_none() && trimmed_raw.starts_with("...") {
+                    let spread_expr = trimmed_raw[3..].trim();
+                    let sub_expr = crate::frontend::transpile_expr_reactivity(spread_expr, state_vars)
+                        .unwrap_or_else(|| spread_expr.to_string());
+                    let had_trailing_ws = out.ends_with(' ') || out.ends_with('\t');
+                    if had_trailing_ws {
+                        out.pop();
+                    }
+                    let mut emitted_any = false;
+                    if let Ok(eval::Value::Map(map)) = ev.eval(&sub_expr) {
+                        let mut keys: Vec<&String> = map.keys().collect();
+                        keys.sort();
+                        for key in keys {
+                            if key == "children"
+                                || key == "slot"
+                                || key.starts_with("__erm")
+                                || key.starts_with("on:")
+                                || (key.starts_with("on")
+                                    && key.len() > 2
+                                    && key.as_bytes()[2].is_ascii_uppercase())
+                            {
+                                continue;
+                            }
+                            let Some(v) = map.get(key.as_str()) else {
+                                continue;
+                            };
+                            if key == "class" {
+                                if !matches!(v, eval::Value::Null | eval::Value::Boolean(false)) {
+                                    let cls = v.to_string();
+                                    let cls_trim = cls.trim();
+                                    if !cls_trim.is_empty() {
+                                        pending_spread_classes.push(cls_trim.to_string());
+                                    }
+                                }
+                                continue;
+                            }
+                            if key == "id" {
+                                if !matches!(v, eval::Value::Null | eval::Value::Boolean(false)) {
+                                    set_or_append_tag_attr(&mut out, "id", Some(&v.to_string()));
+                                    emitted_any = true;
+                                }
+                                continue;
+                            }
+                            if key.starts_with("aria-") {
+                                if *v != eval::Value::Null {
+                                    set_or_append_tag_attr(&mut out, key, Some(&v.to_string()));
+                                    emitted_any = true;
+                                }
+                                continue;
+                            }
+                            if is_html_boolean_attr(key) {
+                                match v {
+                                    eval::Value::Boolean(true) => {
+                                        set_or_append_tag_attr(&mut out, key, None);
+                                        emitted_any = true;
+                                    }
+                                    eval::Value::Boolean(false) | eval::Value::Null => {}
+                                    _ => {
+                                        set_or_append_tag_attr(&mut out, key, Some(&v.to_string()));
+                                        emitted_any = true;
+                                    }
+                                }
+                                continue;
+                            }
+                            match v {
+                                eval::Value::Boolean(false) | eval::Value::Null => {}
+                                eval::Value::Boolean(true) => {
+                                    set_or_append_tag_attr(&mut out, key, None);
+                                    emitted_any = true;
+                                }
+                                _ => {
+                                    set_or_append_tag_attr(&mut out, key, Some(&v.to_string()));
+                                    emitted_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if had_trailing_ws && emitted_any {
+                        out.push(' ');
+                    } else if had_trailing_ws && html[brace_end + 1..].starts_with('/') {
+                        out.push(' ');
+                    }
+                    i = brace_end + 1;
+                    continue;
+                }
+
                 let sub_expr = crate::frontend::transpile_expr_reactivity(raw_expr, state_vars)
                     .unwrap_or_else(|| raw_expr.to_string());
                 

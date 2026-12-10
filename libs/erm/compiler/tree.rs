@@ -5,7 +5,7 @@ use crate::eval::{self, ErmEval};
 use super::utils::*;
 use super::css::{scope_css, scope_html};
 use super::transform::{preprocess_erm_template, transform_use_effect};
-use super::reactivity::parse_reactivity;
+use super::reactivity::parse_reactivity_with_spread;
 use super::blocks::{find_last_for_block, find_last_if_block, find_tag_end, process_for_block_at, process_if_block_at, validate_template_directives};
 use super::components::{extract_local_components, resolve_custom_component, resolve_local_component, resolve_suspense_loading};
 
@@ -581,9 +581,16 @@ pub fn process_component_tree_with_scope(
     scripts.extend(block_logic);
     scripts.extend(post_scripts);
 
+    let has_use_props = scripts.iter().any(|s| s.contains("useProps("));
     let mut bindings = Vec::new();
     let mut events = Vec::new();
-    let reactive_html = parse_reactivity(&html_buf, &mut bindings, &mut events, &state_vars)?;
+    let reactive_html = parse_reactivity_with_spread(
+        &html_buf,
+        &mut bindings,
+        &mut events,
+        &state_vars,
+        has_use_props,
+    )?;
     let scoped_html = scope_html(&reactive_html, &scope_id)?;
 
     scripts.append(&mut bindings);

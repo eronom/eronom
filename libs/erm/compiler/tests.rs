@@ -1708,6 +1708,81 @@ fn test_all_embedded_eds_components_compile_and_a11y_js_minifies_cleanly() {
     }
 }
 
+#[test]
+fn test_component_spread_props_static_elision_and_class_merge() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        import Button from '@eds/Button.erm';
+    </script>
+    <Card id="hero-card" class="highlight" data-testid="card-1" aria-label="Profile card">
+        <Button type="submit" disabled class="cta" aria-busy="true">Save</Button>
+    </Card>
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", content, true, &params).unwrap();
+
+    assert!(!html.contains("<script"), "Static spread components must emit zero JS:\n{}", html);
+    assert!(!html.contains("data-erm-bind-id"), "Elided static spread must strip data-erm-bind-id:\n{}", html);
+    assert!(!html.contains("erm-attr-"), "Elided static spread must not leak erm-attr IDs:\n{}", html);
+    assert!(!html.contains("{..."), "Raw spread token must not remain in HTML:\n{}", html);
+
+    assert!(html.contains("id=\"hero-card\""), "Expected forwarded id:\n{}", html);
+    assert!(html.contains("data-testid=\"card-1\""), "Expected forwarded data-testid:\n{}", html);
+    assert!(html.contains("aria-label=\"Profile card\""), "Expected forwarded aria-label:\n{}", html);
+    assert!(
+        html.contains("erm-card-data-e-") && html.contains("highlight\""),
+        "Expected merged Card class + highlight:\n{}",
+        html
+    );
+    assert!(
+        html.contains("type=\"submit\"") && !html.contains("type=\"button\""),
+        "Expected spread type=\"submit\" to override Button default:\n{}",
+        html
+    );
+    assert!(html.contains(" disabled"), "Expected bare boolean disabled attribute:\n{}", html);
+    assert!(
+        html.contains("erm-btn-data-e-") && html.contains("cta\""),
+        "Expected merged Button class + cta:\n{}",
+        html
+    );
+}
+
+#[test]
+fn test_component_spread_props_dynamic_reactivity_and_reverse_order() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        let active = useState(false);
+        let count = useState(0);
+    </script>
+    <Card id="dyn-card" class={active ? 'is-active' : 'is-idle'} data-count={count} on:click={() => active = !active}>
+        <span>Body</span>
+    </Card>
+    export function ReverseBox(props) {
+        <div {...props} class="box-base"><slot /></div>
+    }
+    <ReverseBox id="rev-1" class="accent" />
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(html.contains("bindSpread("), "Dynamic spread must emit bindSpread:\n{}", html);
+    assert!(
+        html.contains("erm-card-data-e-"),
+        "Dynamic Card bindSpread should preserve base CSS class:\n{}",
+        html
+    );
+    assert!(html.contains("\"data-count\": () => (erm.get(count))"), "Reactive caller prop must be transpiled and hyphenated key quoted:\n{}", html);
+    assert!(html.contains("erm.set(active, (!erm.get(active)))") || html.contains("erm.set(active, !erm.get(active))"), "Event handler prop must transpile state writes:\n{}", html);
+    assert!(html.contains("id=\"dyn-card\""), "Static id alongside dynamic props must still SSR:\n{}", html);
+    assert!(html.contains("class=\"box-base accent\"") && html.contains("id=\"rev-1\""), "Reverse spread order must merge class cleanly:\n{}", html);
+
+    let body_section = html.split("<body>").nth(1).unwrap().split("<script").next().unwrap();
+    assert!(!body_section.contains("{...props}"), "Rendered body and fallback markup must not retain literal {{...props}}:\n{}", body_section);
+    assert!(!html.contains("el.innerHTML = `\n<div data-erm-line=\"17\" class=\"erm-card-data-e-85a0f7d9d78d9519\" data-erm-bind-id=\"${anchorId}erm-attr-76\" {...props}"), "fallback_html must strip raw spread token:\n{}", html);
+}
+
 
 
 

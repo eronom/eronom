@@ -7,7 +7,7 @@ export function Center(props) {
     }
   });
 
-  <div class="{style.center} {props.class || ''}">
+  <div class={style.center} {...props}>
     <slot />
   </div>
 }

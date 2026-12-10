@@ -7,7 +7,7 @@ export function Stack(props) {
     }
   });
 
-  <div class="{style.stack} {props.class || ''}">
+  <div class={style.stack} {...props}>
     <slot />
   </div>
 }
