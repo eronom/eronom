@@ -45,8 +45,10 @@ export function Menu(props) {
       trigger: id + "-trigger",
       list: listId,
       items: () => {
-        if (!listEl) return [];
-        return Array.from(listEl.querySelectorAll('[role="menuitem"], button, a'));
+        if (listEl) {
+          return Array.from(listEl.querySelectorAll('[role="menuitem"], button, a'));
+        }
+        return [];
       },
       isOpen: () => open,
       onOpen: openMenu,
@@ -57,7 +59,7 @@ export function Menu(props) {
         const target = event.target;
         if (target && target.closest) {
           const item = target.closest('[role="menuitem"], button, a');
-          if (item && !item.hasAttribute('disabled') && item.getAttribute('aria-disabled') !== 'true') {
+          if (item && !item.hasAttribute('disabled') && item.getAttribute('aria-disabled') != 'true') {
             closeMenu();
           }
         }

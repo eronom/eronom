@@ -1567,10 +1567,23 @@ fn test_embedded_dialog_aria_props_and_multi_instance_isolation() {
 fn test_embedded_interactive_aria_widgets_compile_with_roles() {
     let content = r#"
     <Popover triggerLabel="Info">Details</Popover>
-    <Menu triggerLabel="Actions" items="Edit,Delete" />
-    <Accordion items="First|Body one;Second|Body two" />
-    <Tabs tabs="Overview|Tab 1;API|Tab 2" />
-    <Select label="Role" options="Admin,Editor,Viewer" value="Admin" />
+    <Menu triggerLabel="Actions">
+        <button type="button" role="menuitem">Edit</button>
+        <button type="button" role="menuitem">Delete</button>
+    </Menu>
+    <Accordion title="First">Body one</Accordion>
+    <Tabs defaultValue="overview">
+        <div role="tablist">
+            <button type="button" role="tab" data-value="overview">Overview</button>
+            <button type="button" role="tab" data-value="api">API</button>
+        </div>
+        <div role="tabpanel">Tab 1</div>
+        <div role="tabpanel">Tab 2</div>
+    </Tabs>
+    <Select label="Role" value="Admin">
+        <button type="button" role="option" data-value="Admin">Admin</button>
+        <button type="button" role="option" data-value="Editor">Editor</button>
+    </Select>
     "#;
     let params = std::collections::HashMap::new();
     let res = process_erm_component(".", content, false, &params).unwrap();
@@ -1586,6 +1599,10 @@ fn test_embedded_interactive_aria_widgets_compile_with_roles() {
     for binder in ["bindPopover", "bindMenu", "bindAccordion", "bindTabs", "bindSelect"] {
         assert!(res.contains(binder), "Missing {} in output:\n{}", binder, res);
     }
+    assert!(!res.contains("< data-erm-line"), "Multi-line tags must not mangle tag name:\n{}", res);
+    assert!(res.contains("isOpen: () => {\n    return erm.get(open);\n}"), "Menu/Popover/Select must transpile state getters:\n{}", res);
+    assert!(res.contains("activeValue: () => {\n    return erm.get(active);\n}"), "Tabs must transpile activeValue getter:\n{}", res);
+    assert!(res.contains("value: () => {\n    return erm.get(selected);\n}"), "Select must transpile selected value getter:\n{}", res);
 }
 
 #[test]
@@ -1756,6 +1773,7 @@ fn test_component_spread_props_dynamic_reactivity_and_reverse_order() {
         let active = useState(false);
         let count = useState(0);
     </script>
+    <!-- Comment mentioning {...props} must stay untouched -->
     <Card id="dyn-card" class={active ? 'is-active' : 'is-idle'} data-count={count} on:click={() => active = !active}>
         <span>Body</span>
     </Card>
@@ -1779,7 +1797,7 @@ fn test_component_spread_props_dynamic_reactivity_and_reverse_order() {
     assert!(html.contains("class=\"box-base accent\"") && html.contains("id=\"rev-1\""), "Reverse spread order must merge class cleanly:\n{}", html);
 
     let body_section = html.split("<body>").nth(1).unwrap().split("<script").next().unwrap();
-    assert!(!body_section.contains("{...props}"), "Rendered body and fallback markup must not retain literal {{...props}}:\n{}", body_section);
+    assert!(body_section.contains("<!-- Comment mentioning {...props} must stay untouched -->"), "HTML comment must remain untouched without injected data-erm-bind-id/data-e-:\n{}", body_section);
     assert!(!html.contains("el.innerHTML = `\n<div data-erm-line=\"17\" class=\"erm-card-data-e-85a0f7d9d78d9519\" data-erm-bind-id=\"${anchorId}erm-attr-76\" {...props}"), "fallback_html must strip raw spread token:\n{}", html);
 }
 

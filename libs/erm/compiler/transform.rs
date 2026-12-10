@@ -439,7 +439,7 @@ pub fn inject_line_attr(markup: &str, line_num: usize) -> String {
     if markup.starts_with('<') {
         if let Some(first_tag_char) = markup.chars().nth(1) {
             if first_tag_char.is_ascii_alphabetic() {
-                let mut insert_pos = 1;
+                let mut insert_pos = markup.len();
                 for (idx, ch) in markup.char_indices().skip(1) {
                     if ch.is_ascii_whitespace() || ch == '>' || ch == '/' {
                         insert_pos = idx;

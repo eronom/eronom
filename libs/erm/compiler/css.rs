@@ -59,6 +59,16 @@ pub fn scope_html(html: &str, scope_id: &str) -> anyhow::Result<String> {
         };
         result.push_str(&html[i..tag_start]);
 
+        if html[tag_start..].starts_with("<!--") {
+            let comment_end = html[tag_start + 4..]
+                .find("-->")
+                .map(|off| tag_start + 4 + off + 3)
+                .unwrap_or(html.len());
+            result.push_str(&html[tag_start..comment_end]);
+            i = comment_end;
+            continue;
+        }
+
         let tag_end = match html[tag_start..].find('>') {
             Some(idx) => tag_start + idx,
             None => {

@@ -1536,6 +1536,15 @@ pub fn evaluate_braces_in_html(html: &str, ev: &mut eval::ErmEval, state_vars: &
 
     while i < html.len() {
         let c = html[i..].chars().next().unwrap();
+        if !in_tag && html[i..].starts_with("<!--") {
+            let comment_end = html[i + 4..]
+                .find("-->")
+                .map(|off| i + 4 + off + 3)
+                .unwrap_or(html.len());
+            out.push_str(&html[i..comment_end]);
+            i = comment_end;
+            continue;
+        }
         if c == '<' && (!in_tag || in_quote.is_none()) {
             in_tag = true;
             in_quote = None;

@@ -48,8 +48,10 @@ export function Select(props) {
     const listId = id + "-list";
     const listEl = document.getElementById(listId);
     const getOptions = () => {
-      if (!listEl) return [];
-      return Array.from(listEl.querySelectorAll('[role="option"], [data-value], button, li'));
+      if (listEl) {
+        return Array.from(listEl.querySelectorAll('[role="option"], [data-value], button, li'));
+      }
+      return [];
     };
 
     if (props.value) {
@@ -68,15 +70,16 @@ export function Select(props) {
 
     if (listEl) {
       const chooseOption = (opt) => {
-        if (!opt) return;
-        const val = opt.getAttribute('data-value') || (opt.textContent || "").trim();
-        const label = (opt.textContent || val).trim();
-        selected = val;
-        selectedText = label;
-        closeSelect();
-        announce("Selected " + label, "polite");
-        const trig = document.getElementById(id + "-trigger");
-        if (trig) trig.focus();
+        if (opt) {
+          const val = opt.getAttribute('data-value') || (opt.textContent || "").trim();
+          const label = (opt.textContent || val).trim();
+          selected = val;
+          selectedText = label;
+          closeSelect();
+          announce("Selected " + label, "polite");
+          const trig = document.getElementById(id + "-trigger");
+          if (trig) { trig.focus(); }
+        }
       };
       const onListClick = (event) => {
         const target = event.target;
@@ -85,7 +88,7 @@ export function Select(props) {
         }
       };
       const onListKeydown = (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        if (event.key == 'Enter' || event.key == ' ') {
           event.preventDefault();
           const target = event.target;
           if (target && target.closest) {

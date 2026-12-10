@@ -578,10 +578,11 @@ pub fn process_component_tree_with_scope(
         *s = transformed;
     }
 
+    let has_use_props = scripts.iter().any(|s| s.contains("useProps("));
+
     scripts.extend(block_logic);
     scripts.extend(post_scripts);
 
-    let has_use_props = scripts.iter().any(|s| s.contains("useProps("));
     let mut bindings = Vec::new();
     let mut events = Vec::new();
     let reactive_html = parse_reactivity_with_spread(

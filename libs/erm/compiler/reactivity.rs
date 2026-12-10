@@ -179,6 +179,15 @@ pub fn parse_reactivity_with_spread(
         let c = html[i..].chars().next().unwrap();
 
         if !in_tag {
+            if html[i..].starts_with("<!--") {
+                let comment_end = html[i + 4..]
+                    .find("-->")
+                    .map(|off| i + 4 + off + 3)
+                    .unwrap_or(html.len());
+                out.push_str(&html[i..comment_end]);
+                i = comment_end;
+                continue;
+            }
             if c == '<' {
                 in_tag = true;
                 out.push(c);
