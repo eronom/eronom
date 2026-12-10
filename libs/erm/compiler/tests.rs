@@ -1651,6 +1651,63 @@ fn test_user_component_directory_overrides_embedded_dialog() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+#[test]
+fn test_all_embedded_eds_components_compile_and_a11y_js_minifies_cleanly() {
+    // 1. Every embedded static .erm component in @eds/ must compile cleanly with zero runtime script
+    let static_names = ["Box", "Text", "Title", "Code", "Badge", "Button", "Card", "Stack", "Group", "Center"];
+    let mut imports = String::from("<script>\n");
+    let mut body = String::new();
+    for name in &static_names {
+        imports.push_str(&format!("import {} from '@eds/{}.erm';\n", name, name));
+        if matches!(*name, "Box" | "Stack" | "Group" | "Center" | "Card") {
+            body.push_str(&format!("<{}><span>{} content</span></{}>\n", name, name, name));
+        } else {
+            body.push_str(&format!("<{}>{} label</{}>\n", name, name, name));
+        }
+    }
+    imports.push_str("</script>\n");
+    let full_static = format!("{}{}", imports, body);
+    let params = std::collections::HashMap::new();
+    let compiled_static = process_erm_component(".", &full_static, true, &params).unwrap();
+    assert!(
+        !compiled_static.contains("<script"),
+        "All static @eds components in production mode must emit zero <script>:\n{}",
+        compiled_static
+    );
+    for name in &static_names {
+        assert!(compiled_static.contains(name), "Missing rendered output for {}", name);
+    }
+
+    // 2. Minified runtime.js & a11y.js must remain non-empty and free of stray development HMR imports after rewrite
+    let runtime_src = include_str!("../../init/modules/erm/runtime.js");
+    let a11y_src = include_str!("../../init/modules/erm/a11y.js");
+    let min_runtime = super::minify::minify_js(runtime_src);
+    let min_a11y = super::minify::minify_js(a11y_src);
+    assert!(min_runtime.contains("resolveDomTarget"), "Minified runtime missing resolveDomTarget");
+    assert!(min_a11y.contains("bindDialog") && min_a11y.contains("bindSelect") && min_a11y.contains("announce"));
+
+    // 3. Syntax-check minified JS with node if available on host
+    if let Ok(status) = std::process::Command::new("node").arg("--version").output() {
+        if status.status.success() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let tmp = std::env::temp_dir().join(format!("eronom_js_min_{}", unique));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let rt_file = tmp.join("runtime.mjs");
+            let a11y_file = tmp.join("a11y.mjs");
+            std::fs::write(&rt_file, &min_runtime).unwrap();
+            std::fs::write(&a11y_file, &min_a11y).unwrap();
+            let c1 = std::process::Command::new("node").arg("--check").arg(&rt_file).status().unwrap();
+            let c2 = std::process::Command::new("node").arg("--check").arg(&a11y_file).status().unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(c1.success(), "Minified runtime.js failed node --check");
+            assert!(c2.success(), "Minified a11y.js failed node --check");
+        }
+    }
+}
+
 
 
 

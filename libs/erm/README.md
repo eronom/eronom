@@ -10,11 +10,11 @@ ERM (Eronom Reactive Modules) is the native full-stack template and component fr
 libs/erm/
 ├── compiler/           # Single-pass .erm template compiler
 │   ├── blocks.rs       # Control blocks: {#if}, {#for}
-│   ├── components.rs   # Nested component composition and props passing
-│   ├── css.rs          # Scoped CSS attribute isolation
-│   ├── eds.rs          # Element data schema and DOM hydration
-│   ├── page.rs         # Layouts, routes, and function-based templates
-│   ├── reactivity.rs   # Reactivity lowering: useState -> erm.get / erm.set
+│   ├── components.rs   # Slot forwarding, wrapperless SSR, static elision, @eds fallbacks
+│   ├── css.rs          # Scoped CSS & compile-time useStyle class inlining
+│   ├── eds.rs          # Eronom Design System tokens and utility primitives
+│   ├── page.rs         # Layouts, routes, zero-JS static gating, conditional a11y import
+│   ├── reactivity.rs   # Reactivity lowering: useState -> erm.get / erm.set / bindAttr
 │   ├── template_js.rs  # Client-side micro-runtime injection
 │   └── tree.rs         # Component AST tree processing
 ├── server/             # Full-stack HTTP & WebSocket server engine
@@ -34,16 +34,22 @@ libs/erm/
 ## Key Capabilities
 
 ### 1. Template Compiler (`compiler/`)
-- Compiles single-file `.erm` components into hydrated HTML markup, scoped CSS rules, and surgical client-side reactive state handlers.
-- Lowers state mutations (`count++`, `value = x`) into runtime reactivity primitives (`erm.init`, `erm.get`, `erm.set`, `erm.update`).
-- Encapsulates component styles via unique scoping attributes to prevent global CSS collisions.
+- Compiles single-file `.erm` components into wrapperless SSR HTML markup, scoped CSS rules, and surgical client-side reactive state handlers.
+- Inlines static `useStyle({ ... })` class references at compile time and strips unused style declarations from client bundles.
+- Elides purely static components (including `@eds/Card.erm`, `@eds/Text.erm`, `@eds/Button.erm`, etc.) to pure HTML and scoped CSS with zero client JavaScript emitted when no reactive state or event handlers are used.
+- Lowers state mutations (`count++`, `value = x`) and reactive ARIA/boolean attributes (`aria-expanded={open}`, `hidden={!open}`) into runtime primitives (`erm.init`, `erm.get`, `erm.set`, `erm.update`, `bindAttr`, `bindEvent`).
+- Resolves built-in accessible UI components from embedded `libs/eds/components/*.erm` (`Dialog`, `Popover`, `Menu`, `Accordion`, `Tabs`, `Select`, `Card`, `Button`, etc.) while allowing user overrides in `components/` or `app/components/`.
 
-### 2. Multi-Mode Rendering Engine (`server/render.rs`)
+### 2. Modular WAI-ARIA Primitives (`/modules/erm/a11y.js`)
+- Ships accessibility helpers (`bindDialog`, `bindPopover`, `bindMenu`, `bindAccordion`, `bindTabs`, `bindSelect`, `trapFocus`, `rovingFocus`, `registerLayer`, `announce`) only on pages and production bundles that invoke interactive widget primitives.
+- Provides coordinated Escape/outside-dismiss layer stacks, focus trapping and trigger restoration, RTL-aware roving focus, typeahead navigation, and live-region announcements.
+
+### 3. Multi-Mode Rendering Engine (`server/render.rs`)
 - **SSR (Server-Side Rendering)**: Dynamically renders pages on incoming requests with live server data.
 - **SSG (Static Site Generation)**: Pre-renders pages at build time into standalone static HTML and CSS.
 - **PPR (Partial Prerendering)**: Emits static layout shells immediately and streams dynamic reactive blocks asynchronously.
 
-### 3. Live WebSocket HMR (`server/dev.rs`)
+### 4. Live WebSocket HMR (`server/dev.rs`)
 - Embedded in the local development server (`eronom dev`).
 - Watches `.erm` files for changes, re-compiles modified components, and pushes targeted DOM updates to the browser over an open WebSocket connection without full-page reloads.
 
