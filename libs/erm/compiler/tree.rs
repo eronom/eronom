@@ -26,6 +26,30 @@ pub fn process_component_tree(
     for_counter: &mut usize,
     state_var_sources: &mut HashMap<String, String>,
 ) -> anyhow::Result<ProcessResult> {
+    process_component_tree_with_scope(
+        file_path,
+        content,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        None,
+    )
+}
+
+pub fn process_component_tree_with_scope(
+    file_path: &str,
+    content: &str,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scope_id_override: Option<&str>,
+) -> anyhow::Result<ProcessResult> {
     let local_components = extract_local_components(content);
     let preprocessed = preprocess_erm_template(content)?;
     validate_template_directives(&preprocessed, file_path)?;
@@ -52,9 +76,13 @@ pub fn process_component_tree(
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
 
-    let mut hasher = FnvHasher::default();
-    hasher.write(content.as_bytes());
-    let scope_id = format!("data-e-{:x}", hasher.finish());
+    let scope_id = if let Some(override_id) = scope_id_override {
+        override_id.to_string()
+    } else {
+        let mut hasher = FnvHasher::default();
+        hasher.write(content.as_bytes());
+        format!("data-e-{:x}", hasher.finish())
+    };
 
     // 1. Initialize local ErmEval and parse parameters/scripts for SSR block evaluation
     let mut ev = ErmEval::new();
@@ -68,6 +96,7 @@ pub fn process_component_tree(
         ev.set(k, parsed.clone());
         params_map.insert(k.clone(), parsed);
     }
+    ev.set("props", eval::Value::Map(params_map.clone()));
     ev.set("__erm_params", eval::Value::Map(params_map));
 
     let mut temp_search = 0;
@@ -158,6 +187,7 @@ pub fn process_component_tree(
     let content = &compiled_content;
 
     let mut scripts = Vec::new();
+    let mut post_scripts = Vec::new();
     let mut styles = Vec::new();
     let mut state_vars = Vec::new();
     let mut use_style_bindings = Vec::new();
@@ -332,8 +362,11 @@ pub fn process_component_tree(
 
                     // EDS compile-time primitives
                     let is_eds_primitive = eds_enabled && crate::compiler::eds::is_primitive(tag_name.as_str());
+                    let has_user_component_override = component_imports.contains_key(tag_name.as_str())
+                        || local_components.contains_key(tag_name.as_str())
+                        || super::components::find_custom_component_path(tag_name, &base_dir, &component_imports).is_some();
 
-                    if is_eds_primitive && !component_imports.contains_key(tag_name.as_str()) && !local_components.contains_key(tag_name.as_str()) {
+                    if is_eds_primitive && !has_user_component_override {
                         let is_self_closing = tag_content.ends_with('/') || parts.last().map_or(false, |p| p.ends_with('/'));
                         crate::compiler::eds::validate_tag(tag_name, &raw_attrs, file_path, line_num)?;
 
@@ -408,6 +441,38 @@ pub fn process_component_tree(
                     }
 
                     if !tag_name.is_empty() && tag_name.chars().next().unwrap().is_ascii_uppercase() {
+                        let mut next_cursor = i + tag_end + 1;
+                        let child_slot: Option<String> = if !is_self_closing_tag(tag_content) {
+                            if let Some((close_start, after_close)) = find_matching_close_tag(content, i + tag_end + 1, tag_name) {
+                                next_cursor = after_close;
+                                let children_raw = &content[i + tag_end + 1..close_start];
+                                if children_raw.trim().is_empty() {
+                                    Some(String::new())
+                                } else {
+                                    let compiled_slot = super::components::compile_slotted_children(
+                                        children_raw,
+                                        content,
+                                        file_path,
+                                        &scope_id,
+                                        visited,
+                                        slot_html,
+                                        params,
+                                        if_counter,
+                                        for_counter,
+                                        state_var_sources,
+                                        &mut post_scripts,
+                                        &mut styles,
+                                        &mut state_vars,
+                                    )?;
+                                    Some(compiled_slot)
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
                         if let Some(local_comp) = local_components.get(tag_name.as_str()) {
                             resolve_local_component(
                                 tag_name,
@@ -415,16 +480,17 @@ pub fn process_component_tree(
                                 local_comp,
                                 file_path,
                                 visited,
+                                child_slot.as_deref(),
                                 params,
                                 if_counter,
                                 for_counter,
                                 state_var_sources,
-                                &mut scripts,
+                                &mut post_scripts,
                                 &mut styles,
                                 &mut state_vars,
                                 &mut html_buf,
                             )?;
-                            i += tag_end + 1;
+                            i = next_cursor;
                             continue;
                         }
 
@@ -435,16 +501,17 @@ pub fn process_component_tree(
                             &component_imports,
                             i,
                             visited,
+                            child_slot.as_deref(),
                             params,
                             if_counter,
                             for_counter,
                             state_var_sources,
-                            &mut scripts,
+                            &mut post_scripts,
                             &mut styles,
                             &mut state_vars,
                             &mut html_buf,
                         )?;
-                        i += tag_end + 1;
+                        i = next_cursor;
                         continue;
                     }
                     if tag_name == "slot" {
@@ -512,6 +579,7 @@ pub fn process_component_tree(
     }
 
     scripts.extend(block_logic);
+    scripts.extend(post_scripts);
 
     let mut bindings = Vec::new();
     let mut events = Vec::new();

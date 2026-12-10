@@ -763,7 +763,7 @@ fn extract_html_id_attrs(html: &str) -> Vec<String> {
         }
         if val_end > val_start && bytes.get(val_end).is_some_and(|&c| c == b'"' || c == b'\'') {
             let id_val = html[val_start..val_end].to_string();
-            if !ids.contains(&id_val) {
+            if !id_val.contains('{') && !id_val.contains('}') && !ids.contains(&id_val) {
                 ids.push(id_val);
             }
             i = val_end + 1;
@@ -807,6 +807,144 @@ pub fn scope_component_ids(html: &mut String, scripts: &mut Vec<String>) {
 
 pub fn scope_instance_ids(html: &mut String, scripts: &mut Vec<String>, prefix: &str) {
     rewrite_scoped_ids(html, scripts, prefix, prefix, "");
+}
+
+/// Prefix only compiler-generated ERM IDs (`erm-bind-`, `erm-evt-`, `erm-if-`, `erm-for-`, `erm-prov-`, `erm-suspense-`)
+/// inside slotted child content so user-authored DOM IDs remain directly addressable by the parent.
+pub fn scope_generated_ids(html: &mut String, scripts: &mut [String], prefix: &str) {
+    let ids = extract_html_id_attrs(html);
+    for id in &ids {
+        let is_generated = id.starts_with("erm-bind-")
+            || id.starts_with("erm-evt-")
+            || id.starts_with("erm-if-")
+            || id.starts_with("erm-for-")
+            || id.starts_with("erm-prov-")
+            || id.starts_with("erm-suspense-");
+        if !is_generated {
+            continue;
+        }
+        let old_dq = format!("id=\"{}\"", id);
+        let new_dq = format!("id=\"{}{}\"", prefix, id);
+        *html = html.replace(&old_dq, &new_dq);
+        let old_sq = format!("id='{}'", id);
+        let new_sq = format!("id='{}{}'", prefix, id);
+        *html = html.replace(&old_sq, &new_sq);
+
+        let dq_pat = format!("\"{}\"", id);
+        let dq_rep = format!("\"{}{}\"", prefix, id);
+        let sq_pat = format!("'{}'", id);
+        let sq_rep = format!("'{}{}'", prefix, id);
+        for s in scripts.iter_mut() {
+            *s = s.replace(&dq_pat, &dq_rep).replace(&sq_pat, &sq_rep);
+        }
+    }
+}
+
+/// Check if a tag's inner content (`TagName attr="val" /`) is self-closing outside quotes and braces.
+pub fn is_self_closing_tag(tag_content: &str) -> bool {
+    let mut in_quote: Option<char> = None;
+    let mut brace_depth = 0usize;
+    let mut last_sig: Option<char> = None;
+
+    for ch in tag_content.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            last_sig = Some(ch);
+            continue;
+        }
+        match ch {
+            '"' | '\'' if brace_depth == 0 => {
+                in_quote = Some(ch);
+                last_sig = Some(ch);
+            }
+            '{' => {
+                brace_depth += 1;
+                last_sig = Some(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                last_sig = Some(ch);
+            }
+            c if c.is_whitespace() => {}
+            c => {
+                last_sig = Some(c);
+            }
+        }
+    }
+    last_sig == Some('/')
+}
+
+/// Find the matching `</TagName>` closing tag starting right after `<TagName ...>`.
+/// Returns `(close_tag_start, index_after_close_tag)` if found.
+pub fn find_matching_close_tag(content: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{}", tag_name);
+    let close_prefix = format!("</{}", tag_name);
+    let mut depth = 1usize;
+    let mut pos = start;
+
+    while pos < content.len() {
+        if content[pos..].starts_with("<!--") {
+            if let Some(end_comm) = content[pos + 4..].find("-->") {
+                pos = pos + 4 + end_comm + 3;
+                continue;
+            }
+        }
+        if content[pos..].starts_with("<script") {
+            if let Some(end_sc) = content[pos..].find("</script>") {
+                pos += end_sc + 9;
+                continue;
+            }
+        }
+        if content[pos..].starts_with("<style") {
+            if let Some(end_st) = content[pos..].find("</style>") {
+                pos += end_st + 8;
+                continue;
+            }
+        }
+
+        if content[pos..].starts_with(&close_prefix) {
+            let after = pos + close_prefix.len();
+            let boundary_ok = after >= content.len()
+                || content[after..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| c.is_whitespace() || c == '>');
+            if boundary_ok {
+                if let Some(rel_end) = content[after..].find('>') {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((pos, after + rel_end + 1));
+                    }
+                    pos = after + rel_end + 1;
+                    continue;
+                }
+            }
+        } else if content[pos..].starts_with(&open_prefix) {
+            let after = pos + open_prefix.len();
+            let boundary_ok = after < content.len()
+                && content[after..]
+                    .chars()
+                    .next()
+                    .map_or(false, |c| c.is_whitespace() || c == '>' || c == '/');
+            if boundary_ok {
+                if let Some(tag_end_abs) = super::blocks::find_tag_end(content, pos) {
+                    let inner = content[pos + 1..tag_end_abs].trim();
+                    if !is_self_closing_tag(inner) {
+                        depth += 1;
+                    }
+                    pos = tag_end_abs + 1;
+                    continue;
+                }
+            }
+        }
+
+        let ch = content[pos..].chars().next()?;
+        pos += ch.len_utf8();
+    }
+
+    None
 }
 
 pub fn inject_state_name(input: &str, name: &str, scoped_name: &str) -> String {

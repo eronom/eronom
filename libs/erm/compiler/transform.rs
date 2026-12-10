@@ -630,7 +630,20 @@ pub fn preprocess_function_template(content: &str) -> anyhow::Result<String> {
         } else {
             trimmed_params
         };
-        let param_binding = if !clean_params.is_empty() {
+        let is_component_fn = hdr
+            .name
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_uppercase());
+        let param_binding = if is_component_fn {
+            if clean_params.starts_with('{') {
+                format!("const {} = useProps();\n", clean_params)
+            } else if !clean_params.is_empty() {
+                format!("let {} = useProps();\n", clean_params)
+            } else {
+                "const props = useProps();\n".to_string()
+            }
+        } else if !clean_params.is_empty() {
             format!("let {} = useParams();\n", clean_params)
         } else {
             "".to_string()

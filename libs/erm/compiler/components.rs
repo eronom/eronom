@@ -1,6 +1,279 @@
 use std::collections::HashMap;
+use crate::eval::{self, ErmEval};
 use super::utils::*;
-use super::tree::process_component_tree;
+use super::tree::{process_component_tree, process_component_tree_with_scope};
+
+fn extract_parent_scripts_from_content(content: &str) -> String {
+    let mut parent_scripts = String::new();
+    let mut temp_search = 0;
+    while let Some(start_idx) = content[temp_search..].find("<script") {
+        let script_start = temp_search + start_idx;
+        if let Some(end_idx) = content[script_start..].find("</script>") {
+            let script_end = script_start + end_idx;
+            parent_scripts.push_str(&content[script_start..script_end + 9]);
+            parent_scripts.push('\n');
+            temp_search = script_end + 9;
+        } else {
+            break;
+        }
+    }
+    parent_scripts
+}
+
+pub fn compile_slotted_children(
+    children_raw: &str,
+    parent_content: &str,
+    file_path: &str,
+    parent_scope_id: &str,
+    visited: &mut HashMap<String, String>,
+    parent_slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scripts: &mut Vec<String>,
+    styles: &mut Vec<String>,
+    state_vars: &mut Vec<String>,
+) -> anyhow::Result<String> {
+    let parent_scripts = extract_parent_scripts_from_content(parent_content);
+    let parent_scripts_res = if !parent_scripts.is_empty() {
+        let mut dummy_if = 9999;
+        let mut dummy_for = 9999;
+        process_component_tree_with_scope(
+            file_path,
+            &parent_scripts,
+            visited,
+            None,
+            params,
+            &mut dummy_if,
+            &mut dummy_for,
+            state_var_sources,
+            Some(parent_scope_id),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let mut children_full = parent_scripts;
+    children_full.push_str(children_raw);
+    let children_res = process_component_tree_with_scope(
+        file_path,
+        &children_full,
+        visited,
+        parent_slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        Some(parent_scope_id),
+    )?;
+
+    let mut children_html = children_res.html;
+    let mut children_scripts = Vec::new();
+    for s in children_res.scripts {
+        let is_parent_script = parent_scripts_res
+            .as_ref()
+            .map_or(false, |r| r.scripts.contains(&s));
+        if !is_parent_script {
+            children_scripts.push(s);
+        }
+    }
+
+    *if_counter += 1;
+    let slot_prefix = format!("erm-slot-{}-", *if_counter);
+    scope_generated_ids(&mut children_html, &mut children_scripts, &slot_prefix);
+
+    for s in children_scripts {
+        if !scripts.contains(&s) {
+            scripts.push(s);
+        }
+    }
+    for s in children_res.styles {
+        let is_parent_style = parent_scripts_res
+            .as_ref()
+            .map_or(false, |r| r.styles.contains(&s));
+        if !is_parent_style && !styles.contains(&s) {
+            styles.push(s);
+        }
+    }
+    for v in children_res.state_vars {
+        if !state_vars.contains(&v) {
+            state_vars.push(v);
+        }
+    }
+
+    Ok(children_html)
+}
+
+fn is_plain_literal_expr(expr: &str) -> bool {
+    let t = expr.trim();
+    if t.is_empty() || t == "true" || t == "false" || t == "null" {
+        return true;
+    }
+    if t.parse::<f64>().is_ok() {
+        return true;
+    }
+    (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+}
+
+fn parse_full_param_value(raw: &str) -> eval::Value {
+    let trimmed = raw.trim();
+    if let Ok((Some(parsed_val), consumed)) = eval::parse_js_value(trimmed, None) {
+        if consumed == trimmed.len()
+            && matches!(
+                parsed_val,
+                eval::Value::Number(_) | eval::Value::Boolean(_) | eval::Value::Null
+            )
+        {
+            return parsed_val;
+        }
+    }
+    eval::Value::String(raw.to_string())
+}
+
+fn build_component_props_and_eval(
+    tag_content: &str,
+    parent_params: &HashMap<String, String>,
+    sub_scripts: &[String],
+) -> (HashMap<String, String>, ErmEval, bool) {
+    let raw_attrs = parse_raw_attributes(tag_content);
+    let mut comp_params = parent_params.clone();
+    let mut has_dynamic_prop = false;
+    let mut props_map = HashMap::new();
+
+    for (k, v) in parent_params {
+        props_map.insert(k.clone(), parse_full_param_value(v));
+    }
+
+    for (k, raw_val) in &raw_attrs {
+        if k.starts_with("on") && k.len() > 2 {
+            has_dynamic_prop = true;
+            continue;
+        }
+        let trimmed = raw_val.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2 {
+            let inner = trimmed[1..trimmed.len() - 1].trim();
+            if !is_plain_literal_expr(inner) {
+                has_dynamic_prop = true;
+                continue;
+            }
+            if let Ok((Some(parsed_val), _)) = eval::parse_js_value(inner, None) {
+                comp_params.insert(k.clone(), parsed_val.to_string());
+                props_map.insert(k.clone(), parsed_val);
+            }
+        } else if raw_val.is_empty() && !tag_content.contains(&format!("{}=", k)) {
+            comp_params.insert(k.clone(), "true".to_string());
+            props_map.insert(k.clone(), eval::Value::Boolean(true));
+        } else {
+            comp_params.insert(k.clone(), raw_val.clone());
+            props_map.insert(k.clone(), parse_full_param_value(raw_val));
+        }
+    }
+
+    let mut ev = ErmEval::new();
+    for (k, v) in &props_map {
+        ev.set(k, v.clone());
+    }
+    ev.set("props", eval::Value::Map(props_map.clone()));
+    ev.set("__erm_params", eval::Value::Map(props_map));
+
+    let mut script_all = String::new();
+    for s in sub_scripts {
+        script_all.push_str(s);
+        script_all.push('\n');
+    }
+    let script_for_eval = script_all
+        .replace("useProps()", "__erm_params")
+        .replace("useParams()", "__erm_params");
+    let _ = ev.parse_script_vars(&script_for_eval);
+
+    (comp_params, ev, has_dynamic_prop)
+}
+
+fn is_trivial_component_stmt(stmt: &str) -> bool {
+    for raw_line in stmt.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let no_comment = if let Some(pos) = line.find(" // line:") {
+            line[..pos].trim()
+        } else {
+            line
+        };
+        if no_comment.is_empty() {
+            continue;
+        }
+        if no_comment.ends_with("= useProps();")
+            || no_comment.ends_with("= useProps()")
+            || no_comment.ends_with("= useParams();")
+            || no_comment.ends_with("= useParams()")
+            || no_comment == "let anchorId = \"\";"
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn try_elide_static_component(
+    sub_html: &mut String,
+    sub_scripts: &mut Vec<String>,
+    state_vars: &[String],
+    comp_ev: &mut ErmEval,
+    has_dynamic_prop: bool,
+) -> bool {
+    if !state_vars.is_empty() || has_dynamic_prop {
+        return false;
+    }
+
+    let mut bind_patches: Vec<(String, String)> = Vec::new();
+    for s in sub_scripts.iter() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || is_trivial_component_stmt(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("bindText(\"") {
+            if let Some(id_end) = trimmed[10..].find('"') {
+                let id = &trimmed[10..10 + id_end];
+                if let Some(get_start) = trimmed.find("() => (") {
+                    if let Some(get_end) = trimmed[get_start + 7..].rfind(')') {
+                        let expr = &trimmed[get_start + 7..get_start + 7 + get_end];
+                        if let Ok(val) = comp_ev.eval(expr) {
+                            let val_str = if val == eval::Value::Null {
+                                String::new()
+                            } else {
+                                val.to_string()
+                            };
+                            bind_patches.push((id.to_string(), val_str));
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+
+    for (id, val_str) in bind_patches {
+        if !val_str.is_empty() {
+            let id_pattern = format!("id=\"{}\"", id);
+            if let Some(pos) = sub_html.find(&id_pattern) {
+                if let Some(close_tag) = sub_html[pos..].find('>') {
+                    let insert_pos = pos + close_tag + 1;
+                    sub_html.insert_str(insert_pos, &val_str);
+                }
+            }
+        }
+    }
+
+    sub_scripts.clear();
+    true
+}
 
 pub fn resolve_suspense_loading(
     tag_name: &str,
@@ -155,6 +428,56 @@ pub fn resolve_suspense_loading(
     }
 }
 
+pub fn find_custom_component_path(
+    tag_name: &str,
+    base_dir: &str,
+    component_imports: &HashMap<String, String>,
+) -> Option<std::path::PathBuf> {
+    let comp_filename = format!("{}.erm", tag_name);
+
+    if let Some(import_path) = component_imports.get(tag_name) {
+        let path_buf = std::path::PathBuf::from(base_dir).join(import_path);
+        if path_buf.extension().map_or(true, |ext| ext != "erm") {
+            if path_buf.exists() {
+                return Some(path_buf);
+            }
+            let mut path_with_ext = path_buf.clone();
+            path_with_ext.set_extension("erm");
+            if path_with_ext.exists() {
+                return Some(path_with_ext);
+            }
+        } else if path_buf.exists() {
+            return Some(path_buf);
+        }
+    }
+
+    let mut curr = std::path::PathBuf::from(base_dir);
+    loop {
+        let p_comp = curr.join(&comp_filename);
+        if file_exists_or_vfs(&p_comp) {
+            return Some(p_comp);
+        }
+        let p_comp_dir = curr.join("components").join(&comp_filename);
+        if file_exists_or_vfs(&p_comp_dir) {
+            return Some(p_comp_dir);
+        }
+        if let Some(parent) = curr.parent() {
+            if curr.join("eronom.toml").exists() || curr.join("Cargo.toml").exists() || curr.join(".git").exists() {
+                break;
+            }
+            curr = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+
+    let fallback_app = std::path::PathBuf::from("app/components").join(&comp_filename);
+    if file_exists_or_vfs(&fallback_app) {
+        return Some(fallback_app);
+    }
+    None
+}
+
 pub fn resolve_custom_component(
     tag_name: &str,
     tag_content: &str,
@@ -162,6 +485,7 @@ pub fn resolve_custom_component(
     component_imports: &HashMap<String, String>,
     i: usize,
     visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
     params: &HashMap<String, String>,
     if_counter: &mut usize,
     for_counter: &mut usize,
@@ -171,57 +495,7 @@ pub fn resolve_custom_component(
     state_vars: &mut Vec<String>,
     html_buf: &mut String,
 ) -> anyhow::Result<()> {
-    let comp_filename = format!("{}.erm", tag_name);
-    let mut comp_path = None;
-
-    if let Some(import_path) = component_imports.get(tag_name) {
-        let path_buf = std::path::PathBuf::from(base_dir).join(import_path);
-        if path_buf.extension().map_or(true, |ext| ext != "erm") {
-            if path_buf.exists() {
-                comp_path = Some(path_buf);
-            } else {
-                let mut path_with_ext = path_buf.clone();
-                path_with_ext.set_extension("erm");
-                if path_with_ext.exists() {
-                    comp_path = Some(path_with_ext);
-                }
-            }
-        } else {
-            if path_buf.exists() {
-                comp_path = Some(path_buf);
-            }
-        }
-    }
-
-    if comp_path.is_none() {
-        let mut curr = std::path::PathBuf::from(base_dir);
-        loop {
-            let p_comp = curr.join(&comp_filename);
-            if file_exists_or_vfs(&p_comp) {
-                comp_path = Some(p_comp);
-                break;
-            }
-            let p_comp_dir = curr.join("components").join(&comp_filename);
-            if file_exists_or_vfs(&p_comp_dir) {
-                comp_path = Some(p_comp_dir);
-                break;
-            }
-            if let Some(parent) = curr.parent() {
-                if curr.join("eronom.toml").exists() || curr.join("Cargo.toml").exists() || curr.join(".git").exists() {
-                    break;
-                }
-                curr = parent.to_path_buf();
-            } else {
-                break;
-            }
-        }
-        if comp_path.is_none() {
-            let fallback_app = std::path::PathBuf::from("app/components").join(&comp_filename);
-            if file_exists_or_vfs(&fallback_app) {
-                comp_path = Some(fallback_app);
-            }
-        }
-    }
+    let comp_path = find_custom_component_path(tag_name, base_dir, component_imports);
 
     if let Some(comp_path) = comp_path {
         let canonical_comp_path = if comp_path.exists() {
@@ -230,6 +504,11 @@ pub fn resolve_custom_component(
             comp_path.clone()
         };
         let comp_path_str = canonical_comp_path.to_string_lossy().into_owned();
+        let comp_stack_key = format!("stack:custom:{}", comp_path_str);
+        if visited.get(&comp_stack_key).map_or(false, |v| v == "IN_PROGRESS") {
+            return Ok(());
+        }
+        visited.insert(comp_stack_key.clone(), "IN_PROGRESS".to_string());
 
         let anchor_id = format!("erm-anchor-{}-{}", tag_name.to_lowercase(), i);
         let attrs = parse_tag_attributes(tag_content);
@@ -243,38 +522,81 @@ pub fn resolve_custom_component(
             format!("{{ {} }}", props_fields.join(", "))
         };
 
-        let sub_html = if !visited.contains_key(&comp_path_str) {
-            visited.insert(comp_path_str.clone(), "".to_string()); // placeholder to avoid infinite recursion
-            let comp_content = read_file_or_vfs(&canonical_comp_path)?;
-            let mut sub_res = process_component_tree(&comp_path_str, &comp_content, visited, None, params, if_counter, for_counter, state_var_sources)?;
-            let mut sub_html = sub_res.html;
-            let mut sub_scripts = sub_res.scripts;
-            scope_component_ids(&mut sub_html, &mut sub_scripts);
-            
+        let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[]);
+        let comp_content = read_file_or_vfs(&canonical_comp_path)?;
+        let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
+        let sub_res = process_component_tree(
+            &comp_path_str,
+            &comp_content,
+            visited,
+            slot_marker,
+            &comp_params,
+            if_counter,
+            for_counter,
+            state_var_sources,
+        );
+        visited.remove(&comp_stack_key);
+        let mut sub_res = sub_res?;
+
+        let mut sub_html = sub_res.html;
+        let mut sub_scripts = sub_res.scripts;
+        let (_, mut comp_ev, has_dynamic_prop) =
+            build_component_props_and_eval(tag_content, params, &sub_scripts);
+
+        let is_static = try_elide_static_component(
+            &mut sub_html,
+            &mut sub_scripts,
+            &sub_res.state_vars,
+            &mut comp_ev,
+            has_dynamic_prop,
+        );
+
+        for s in sub_res.styles.drain(..) {
+            if !styles.contains(&s) {
+                styles.push(s);
+            }
+        }
+        for v in sub_res.state_vars {
+            if !state_vars.contains(&v) {
+                state_vars.push(v);
+            }
+        }
+
+        if is_static {
+            sub_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &[]);
+            *if_counter += 1;
+            let instance_prefix = format!("erm-ci-{}-", *if_counter);
+            scope_instance_ids(&mut sub_html, &mut sub_scripts, &instance_prefix);
+            if let Some(slot_content) = slot_html {
+                sub_html = sub_html.replace("__ERM_SLOT_CONTENT__", slot_content);
+            }
+            html_buf.push_str(&sub_html);
+            return Ok(());
+        }
+
+        scope_component_ids(&mut sub_html, &mut sub_scripts);
+        let fn_def_key = format!("fn_def:{}", comp_path_str);
+        if !visited.contains_key(&fn_def_key) {
+            visited.insert(fn_def_key, "1".to_string());
             let sub_combined_script = sub_scripts.join("\n");
+            let fallback_html = sub_html
+                .replace("__erm_anchor_id_prefix__", "${anchorId}")
+                .replace("__ERM_SLOT_CONTENT__", "")
+                .replace("`", "\\`");
             let component_def = format!(
                 "async function {}(anchorId, props) {{\n  const useProps = (p = props) => erm.useProps(p);\n  try {{\n    let el = document.getElementById(anchorId);\n    if (el && el.innerHTML.trim() === \"\") {{\n      el.innerHTML = `{}`;\n    }}\n  }} catch(e) {{ console.error(e); }}\n  {}\n}};\n",
-                tag_name, sub_html.replace("__erm_anchor_id_prefix__", "${anchorId}").replace("`", "\\`"), sub_combined_script
+                tag_name, fallback_html, sub_combined_script
             );
-            
             scripts.push(component_def);
-            styles.append(&mut sub_res.styles);
-            for v in sub_res.state_vars {
-                if !state_vars.contains(&v) { state_vars.push(v); }
-            }
-            
-            visited.insert(comp_path_str.clone(), sub_html.clone());
-            sub_html
-        } else {
-            visited.get(&comp_path_str).cloned().unwrap_or_default()
-        };
+        }
 
-        let sub_html_scoped = sub_html.replace("__erm_anchor_id_prefix__", &format!("__erm_anchor_id_prefix__{}", anchor_id));
-        html_buf.push_str(&format!(
-            "<div id=\"__erm_anchor_id_prefix__{}\" class=\"erm-anchor\">{}</div>",
-            anchor_id, sub_html_scoped
-        ));
-
+        let evaluated_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &[]);
+        let mut sub_html_scoped = evaluated_html
+            .replace("__erm_anchor_id_prefix__", &format!("__erm_anchor_id_prefix__{}", anchor_id));
+        if let Some(slot_content) = slot_html {
+            sub_html_scoped = sub_html_scoped.replace("__ERM_SLOT_CONTENT__", slot_content);
+        }
+        html_buf.push_str(&sub_html_scoped);
         scripts.push(format!("await {}(anchorId + \"{}\", {});", tag_name, anchor_id, props_js));
         Ok(())
     } else {
@@ -429,6 +751,7 @@ pub fn resolve_local_component(
     local_comp: &LocalFunctionComponent,
     file_path: &str,
     visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
     params: &HashMap<String, String>,
     if_counter: &mut usize,
     for_counter: &mut usize,
@@ -444,23 +767,14 @@ pub fn resolve_local_component(
     }
     visited.insert(comp_stack_key.clone(), "IN_PROGRESS".to_string());
 
-    let attrs = parse_tag_attributes(tag_content);
-
-    let mut comp_params = params.clone();
-    for (k, v) in &attrs {
-        let clean_v = if (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')) {
-            v[1..v.len() - 1].to_string()
-        } else {
-            v.clone()
-        };
-        comp_params.insert(k.clone(), clean_v);
-    }
+    let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[]);
+    let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
 
     let sub_res = process_component_tree(
         file_path,
         &local_comp.full_erm,
         visited,
-        None,
+        slot_marker,
         &comp_params,
         if_counter,
         for_counter,
@@ -474,7 +788,24 @@ pub fn resolve_local_component(
     let instance_prefix = format!("erm-ci-{}-", *if_counter);
     let mut sub_html = sub_res.html;
     let mut sub_scripts = sub_res.scripts;
+    let (_, mut comp_ev, has_dynamic_prop) =
+        build_component_props_and_eval(tag_content, params, &sub_scripts);
+
+    let is_static = try_elide_static_component(
+        &mut sub_html,
+        &mut sub_scripts,
+        &sub_res.state_vars,
+        &mut comp_ev,
+        has_dynamic_prop,
+    );
+    if is_static {
+        sub_html = evaluate_braces_in_html(&sub_html, &mut comp_ev, &sub_res.state_vars);
+    }
+
     super::utils::scope_instance_ids(&mut sub_html, &mut sub_scripts, &instance_prefix);
+    if let Some(slot_content) = slot_html {
+        sub_html = sub_html.replace("__ERM_SLOT_CONTENT__", slot_content);
+    }
 
     for s in sub_res.styles {
         if !styles.contains(&s) {

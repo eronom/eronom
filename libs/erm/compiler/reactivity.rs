@@ -101,9 +101,14 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
 
             if i > 0 && html[i-1..i].chars().next().unwrap().is_ascii_whitespace() && html[i..].starts_with("on") {
                 let mut k = i + 2;
+                let mut ev_start = i + 2;
+                if k < html.len() && html.as_bytes()[k] == b':' {
+                    k += 1;
+                    ev_start = k;
+                }
                 while k < html.len() && html[k..k+1].chars().next().unwrap().is_ascii_alphabetic() { k += 1; }
-                if k < html.len() && html[k..k+1].starts_with('=') {
-                    let attr_name = &html[i..k];
+                if k > ev_start && k < html.len() && html[k..k+1].starts_with('=') {
+                    let attr_name = &html[ev_start..k];
                     if k + 1 < html.len() && html[k+1..k+2].starts_with('{') {
                         let mut depth = 1;
                         let mut j = k + 2;
@@ -117,7 +122,7 @@ pub fn parse_reactivity(html: &str, bindings: &mut Vec<String>, events: &mut Vec
                             let raw_expr = &html[k + 2..j - 1];
                             let expr = crate::frontend::transpile_expr_reactivity(raw_expr, states)
                                 .unwrap_or_else(|| raw_expr.to_string());
-                            let event_type = attr_name[2..].to_lowercase();
+                            let event_type = attr_name.to_lowercase();
                             
                             // Check for existing ID attribute to avoid duplicate IDs
                             let last_lt = out.rfind('<').unwrap_or(0);
@@ -180,7 +185,11 @@ pub fn get_event_attribute_name(prefix: &str) -> Option<String> {
     if trimmed.ends_with('=') {
         let name_part = trimmed[..trimmed.len() - 1].trim_end();
         if let Some(last_word) = name_part.split(|c: char| c.is_ascii_whitespace() || c == '<' || c == '>').last() {
-            if last_word.starts_with("on") && last_word.len() > 2 {
+            if let Some(rest) = last_word.strip_prefix("on:") {
+                if !rest.is_empty() {
+                    return Some(rest.to_lowercase());
+                }
+            } else if last_word.starts_with("on") && last_word.len() > 2 {
                 let event_name = last_word[2..].to_lowercase();
                 return Some(event_name);
             }

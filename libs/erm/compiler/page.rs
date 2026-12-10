@@ -377,15 +377,37 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         }
     }
 
-    let mut scripts_to_inject = Vec::new();
-    scripts_to_inject.push(params_js);
-    if !declarations.is_empty() {
-        scripts_to_inject.push(declarations);
-    }
-    scripts_to_inject.extend(result.scripts);
+    let has_runtime_scripts = result.scripts.iter().any(|s| {
+        s.lines().any(|raw_line| {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                return false;
+            }
+            let no_comment = if let Some(pos) = line.find(" // line:") {
+                line[..pos].trim()
+            } else {
+                line
+            };
+            if no_comment.is_empty() {
+                return false;
+            }
+            !(no_comment.ends_with("= useProps();")
+                || no_comment.ends_with("= useProps()")
+                || no_comment.ends_with("= useParams();")
+                || no_comment.ends_with("= useParams()"))
+        })
+    });
+    let needs_client_runtime = has_runtime_scripts || !result.state_vars.is_empty();
 
     let mut script_assets = String::new();
-    if !scripts_to_inject.is_empty() || !result.state_vars.is_empty() {
+    if needs_client_runtime {
+        let mut scripts_to_inject = Vec::new();
+        scripts_to_inject.push(params_js);
+        if !declarations.is_empty() {
+            scripts_to_inject.push(declarations);
+        }
+        scripts_to_inject.extend(result.scripts);
+
         let runtime_path = if is_prod {
             let manifest = ASSET_MANIFEST.lock().unwrap();
             manifest.get("/modules/erm/runtime.js")

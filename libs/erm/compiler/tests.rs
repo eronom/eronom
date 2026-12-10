@@ -1329,6 +1329,130 @@ fn test_use_style_dynamic_reference_preserves_declaration() {
     assert!(res.contains("style"));
 }
 
+#[test]
+fn test_standalone_uppercase_function_component_uses_useprops() {
+    let comp_src = r#"
+    export function Badge(props) {
+        <span>{props.label || "Default"}</span>
+    }
+    "#;
+    let preprocessed = preprocess_function_template(comp_src).unwrap();
+    assert!(preprocessed.contains("let props = useProps();"));
+    assert!(!preprocessed.contains("useParams()"));
+
+    let page_src = r#"
+    export fn page(params) {
+        <h1>{params.id}</h1>
+    }
+    "#;
+    let page_preprocessed = preprocess_function_template(page_src).unwrap();
+    assert!(page_preprocessed.contains("let params = useParams();"));
+}
+
+#[test]
+fn test_custom_component_slot_wrapperless_ssr_and_zero_js() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "eronom_phase2_static_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+
+    let card_erm = r#"
+export function Card(props) {
+    const style = useStyle({
+        card: {
+            borderRadius: "12px",
+            border: "1px solid #333"
+        }
+    });
+
+    <div class="{style.card} {props.class || ''}" data-pad="{props.p || 'md'}">
+        <slot />
+    </div>
+}
+"#;
+    std::fs::write(temp_dir.join("components/Card.erm"), card_erm).unwrap();
+
+    let page_erm = r#"
+<script>
+import Card from '../components/Card.erm';
+</script>
+
+<Card p="24px" class="featured">
+    <h2>Title</h2>
+    <p>Pure static HTML body</p>
+</Card>
+"#;
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(!res.contains("erm-anchor"), "Wrapper div erm-anchor must not be emitted:\n{}", res);
+    assert!(res.contains(".erm-card-"));
+    assert!(res.contains("featured"));
+    assert!(res.contains("data-pad=\"24px\""));
+    assert!(res.contains(">Title</h2>"));
+    assert!(res.contains(">Pure static HTML body</p>"));
+    assert!(!res.contains("<script"), "Static page with static Card.erm must ship zero JS: {}", res);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_custom_component_slotted_reactive_child_keeps_parent_reactivity() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "eronom_phase2_slot_react_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+
+    let card_erm = r#"
+export function Card(props) {
+    const style = useStyle({
+        card: { padding: "16px" }
+    });
+    <section class={style.card}>
+        <slot />
+    </section>
+}
+"#;
+    std::fs::write(temp_dir.join("components/Card.erm"), card_erm).unwrap();
+
+    let page_erm = r#"
+<script>
+    let count = useState(0);
+</script>
+<Card>
+    <p id="counter-out">Count: {count}</p>
+    <button on:click={() => count++}>Increment</button>
+</Card>
+"#;
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(!res.contains("erm-anchor"), "erm-anchor emitted:\n{}", res);
+    assert!(!res.contains("async function Card"), "Static Card.erm should not emit Card JS wrapper");
+    assert!(res.contains("<section"));
+    assert!(res.contains("id=\"counter-out\""));
+    assert!(res.contains("bindText("));
+    assert!(res.contains("bindEvent("));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 
 
 

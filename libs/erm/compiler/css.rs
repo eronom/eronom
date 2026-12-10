@@ -75,7 +75,7 @@ pub fn scope_html(html: &str, scope_id: &str) -> anyhow::Result<String> {
             let is_component = !tag_name.is_empty() && tag_name.chars().next().unwrap().is_ascii_uppercase();
             let is_global = matches!(tag_name, "html" | "head" | "body" | "!DOCTYPE" | "script" | "style");
 
-            if !is_component && !is_global {
+            if !is_component && !is_global && !tag_content.contains(scope_id) {
                 result.push('<');
                 result.push_str(tag_name);
                 result.push(' ');
@@ -122,18 +122,46 @@ fn camel_to_kebab(s: &str) -> String {
     result
 }
 
-fn split_top_level_props(props_str: &str) -> Vec<&str> {
+fn skip_ws_and_comments(s: &str, mut pos: usize) -> usize {
+    while pos < s.len() {
+        let ch = s[pos..].chars().next().unwrap();
+        if ch.is_whitespace() || ch == ',' {
+            pos += ch.len_utf8();
+        } else if s[pos..].starts_with("//") {
+            if let Some(nl) = s[pos..].find('\n') {
+                pos += nl + 1;
+            } else {
+                pos = s.len();
+            }
+        } else if s[pos..].starts_with("/*") {
+            if let Some(end_c) = s[pos + 2..].find("*/") {
+                pos += 2 + end_c + 2;
+            } else {
+                pos = s.len();
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn split_top_level_props(props_str: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let mut start = 0;
+    let mut current = String::new();
     let mut in_string: Option<char> = None;
     let mut escaped = false;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
+    let mut idx = 0usize;
 
-    for (idx, c) in props_str.char_indices() {
+    while idx < props_str.len() {
+        let c = props_str[idx..].chars().next().unwrap();
         if escaped {
             escaped = false;
+            current.push(c);
+            idx += c.len_utf8();
             continue;
         }
         if let Some(q) = in_string {
@@ -142,25 +170,65 @@ fn split_top_level_props(props_str: &str) -> Vec<&str> {
             } else if c == q {
                 in_string = None;
             }
+            current.push(c);
+            idx += c.len_utf8();
+            continue;
+        }
+        if props_str[idx..].starts_with("//") {
+            if let Some(nl) = props_str[idx..].find('\n') {
+                idx += nl + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if props_str[idx..].starts_with("/*") {
+            if let Some(end_c) = props_str[idx + 2..].find("*/") {
+                idx += 2 + end_c + 2;
+            } else {
+                break;
+            }
             continue;
         }
         match c {
-            '\'' | '"' | '`' => in_string = Some(c),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            ',' | ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                parts.push(&props_str[start..idx]);
-                start = idx + c.len_utf8();
+            '\'' | '"' | '`' => {
+                in_string = Some(c);
+                current.push(c);
             }
-            _ => {}
+            '(' => {
+                paren_depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(c);
+            }
+            '[' => {
+                bracket_depth += 1;
+                current.push(c);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                current.push(c);
+            }
+            '{' => {
+                brace_depth += 1;
+                current.push(c);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(c);
+            }
+            ',' | ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                parts.push(current);
+                current = String::new();
+            }
+            _ => current.push(c),
         }
+        idx += c.len_utf8();
     }
-    if start <= props_str.len() {
-        parts.push(&props_str[start..]);
+    if !current.trim().is_empty() {
+        parts.push(current);
     }
     parts
 }
@@ -354,17 +422,12 @@ pub fn extract_use_style_with_bindings(script: &str, scope_id: &str) -> UseStyle
                         let mut class_map = Vec::new();
                         let mut p = 0;
                         while p < inner_obj.len() {
-                            while p < inner_obj.len() && (inner_obj[p..].chars().next().unwrap().is_whitespace() || inner_obj[p..].starts_with(',')) {
-                                p += 1;
-                            }
+                            p = skip_ws_and_comments(inner_obj, p);
                             if p >= inner_obj.len() { break; }
                             if let Some(colon_pos) = inner_obj[p..].find(':') {
                                 let key = strip_outer_quotes(inner_obj[p..p + colon_pos].trim());
                                 let after_colon = p + colon_pos + 1;
-                                let mut brace_start = after_colon;
-                                while brace_start < inner_obj.len() && inner_obj[brace_start..].chars().next().unwrap().is_whitespace() {
-                                    brace_start += 1;
-                                }
+                                let brace_start = skip_ws_and_comments(inner_obj, after_colon);
                                 if brace_start < inner_obj.len() && inner_obj[brace_start..].starts_with('{') {
                                     if let Some(cb) = super::utils::find_matching_close_brace(&inner_obj[brace_start + 1..]) {
                                         let props_str = &inner_obj[brace_start + 1..brace_start + 1 + cb];
