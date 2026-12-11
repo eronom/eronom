@@ -185,6 +185,13 @@ fn find_toolchain_in_context(
 
 /// Find a toolchain executable by name (e.g. "cranelift" -> "eronom-cranelift")
 pub fn find_toolchain(name: &str) -> Option<PathBuf> {
+    let env_key = format!("ERONOM_{}_PATH", name.to_ascii_uppercase().replace('-', "_"));
+    if let Ok(explicit) = std::env::var(&env_key) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -270,16 +277,23 @@ fn check_workspace_repo(name: &str) -> bool {
     false
 }
 
-/// Execute a Cranelift AOT compilation using the decoupled `eronom-cranelift` toolchain binary
-pub fn run_cranelift_build(script: &Path, output: &Path, target: Option<&str>) -> anyhow::Result<()> {
+fn invoke_cranelift_compile(
+    script: &Path,
+    output: Option<&Path>,
+    payload_output: Option<&Path>,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
     let toolchain_bin = ensure_toolchain("cranelift")?;
 
     let mut cmd = Command::new(&toolchain_bin);
-    cmd.arg("compile")
-        .arg(script)
-        .arg("-o")
-        .arg(output);
+    cmd.arg("compile").arg(script);
 
+    if let Some(out) = output {
+        cmd.arg("-o").arg(out);
+    }
+    if let Some(payload) = payload_output {
+        cmd.arg("--emit-payload").arg(payload);
+    }
     if let Some(t) = target {
         cmd.arg("--target").arg(t);
     }
@@ -293,6 +307,21 @@ pub fn run_cranelift_build(script: &Path, output: &Path, target: Option<&str>) -
     }
 
     Ok(())
+}
+
+/// Execute a Cranelift AOT compilation using the decoupled `eronom-cranelift` toolchain binary
+pub fn run_cranelift_build(script: &Path, output: &Path, target: Option<&str>) -> anyhow::Result<()> {
+    invoke_cranelift_compile(script, Some(output), None, target)
+}
+
+/// Execute a Cranelift AOT build emitting an external `.eraot` payload and clean generic stub binary.
+pub fn run_cranelift_external_build(
+    script: &Path,
+    stub_output: Option<&Path>,
+    payload_output: &Path,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    invoke_cranelift_compile(script, stub_output, Some(payload_output), target)
 }
 
 /// List available and installed Eronom toolchains

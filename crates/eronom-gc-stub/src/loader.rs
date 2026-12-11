@@ -1,6 +1,8 @@
 //! Relocates an `AotNativePayload` into executable memory and runs the compiled entrypoint.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use eronom_core::aot_payload::{
     AotArch, AotNativePayload, AotRelocKind, AotSec, AotTargetKind,
@@ -12,6 +14,74 @@ use eronom_core::aot_rt::{
 use crate::platform::{ExecutableRegion, align_up};
 
 pub type SymbolResolverFn = fn(&str) -> Option<*const ()>;
+
+static AOT_APP_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Returns the application root directory resolved when loading the active AOT payload.
+#[allow(dead_code)]
+pub fn get_aot_app_root() -> Option<&'static Path> {
+    AOT_APP_ROOT.get().map(|p| p.as_path())
+}
+
+fn record_app_root_from_file(file_path: &Path) {
+    let dir = match file_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let canonical = dir.canonicalize().unwrap_or(dir);
+    let _ = AOT_APP_ROOT.set(canonical);
+}
+
+fn parse_explicit_payload_arg(args: &[String]) -> Option<PathBuf> {
+    if args.len() >= 3 && (args[1] == "--run-payload" || args[1] == "--payload") {
+        return Some(PathBuf::from(&args[2]));
+    }
+    if let Some(arg) = args.get(1) {
+        if let Some(val) = arg.strip_prefix("--payload=") {
+            if !val.is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+    }
+    None
+}
+
+fn discover_sidecar_payload(exe_path: &Path) -> Option<PathBuf> {
+    if let Some(exe_dir) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let app_sidecar = exe_dir.join("app.eraot");
+        if app_sidecar.is_file() {
+            return Some(app_sidecar);
+        }
+        if let Some(stem) = exe_path.file_stem().and_then(|s| s.to_str()) {
+            let named_sidecar = exe_dir.join(format!("{}.eraot", stem));
+            if named_sidecar.is_file() {
+                return Some(named_sidecar);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_sidecar = cwd.join("app.eraot");
+        if cwd_sidecar.is_file() {
+            return Some(cwd_sidecar);
+        }
+    }
+    None
+}
+
+fn run_external_payload_file(path: &Path, extra_resolver: Option<SymbolResolverFn>) -> ! {
+    record_app_root_from_file(path);
+    match std::fs::read(path)
+        .map_err(|e| format!("Failed to read AOT payload '{}': {}", path.display(), e))
+        .and_then(|bytes| AotNativePayload::decode(&bytes))
+        .and_then(|payload| execute_payload(&payload, extra_resolver))
+    {
+        Ok(code) => std::process::exit(code as i32),
+        Err(err) => {
+            eprintln!("AOT payload execution error: {}", err);
+            std::process::exit(1);
+        }
+    }
+}
 
 fn is_got_reloc(kind: AotRelocKind) -> bool {
     matches!(
@@ -224,21 +294,12 @@ pub fn execute_payload(
     Ok(result)
 }
 
-/// Runs the standalone stub executable from `--run-payload <file>` or embedded footer bytes.
+/// Runs the standalone stub executable from `--run-payload <file>`, `--payload <file>`,
+/// an embedded footer payload, or an adjacent `app.eraot` sidecar file.
 pub fn run_stub_cli(stub_label: &str, extra_resolver: Option<SymbolResolverFn>) -> ! {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() == 3 && args[1] == "--run-payload" {
-        match std::fs::read(&args[2])
-            .map_err(|e| format!("Failed to read AOT payload '{}': {}", args[2], e))
-            .and_then(|bytes| AotNativePayload::decode(&bytes))
-            .and_then(|payload| execute_payload(&payload, extra_resolver))
-        {
-            Ok(code) => std::process::exit(code as i32),
-            Err(err) => {
-                eprintln!("AOT payload execution error: {}", err);
-                std::process::exit(1);
-            }
-        }
+    if let Some(payload_path) = parse_explicit_payload_arg(&args) {
+        run_external_payload_file(&payload_path, extra_resolver);
     }
 
     let exe_path = match std::env::current_exe() {
@@ -258,15 +319,24 @@ pub fn run_stub_cli(stub_label: &str, extra_resolver: Option<SymbolResolverFn>) 
     };
 
     match AotNativePayload::extract_from_executable_bytes(&exe_bytes) {
-        Ok(Some(payload)) => match execute_payload(&payload, extra_resolver) {
-            Ok(code) => std::process::exit(code as i32),
-            Err(err) => {
-                eprintln!("Runtime execution error: {}", err);
-                std::process::exit(1);
+        Ok(Some(payload)) => {
+            record_app_root_from_file(&exe_path);
+            match execute_payload(&payload, extra_resolver) {
+                Ok(code) => std::process::exit(code as i32),
+                Err(err) => {
+                    eprintln!("Runtime execution error: {}", err);
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         Ok(None) => {
-            eprintln!("{}: no embedded Eronom AOT payload found.", stub_label);
+            if let Some(sidecar) = discover_sidecar_payload(&exe_path) {
+                run_external_payload_file(&sidecar, extra_resolver);
+            }
+            eprintln!(
+                "{}: no embedded Eronom AOT payload found (and no app.eraot sidecar found).",
+                stub_label
+            );
             std::process::exit(1);
         }
         Err(err) => {

@@ -297,20 +297,60 @@ fn native_res_redirect(args: Vec<Value>) -> Value {
     Value::null()
 }
 
+fn resolve_candidate_in_base(base: &std::path::Path, rel: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidate = base.join(rel);
+    if !candidate.is_file() {
+        return None;
+    }
+    if let (Ok(canon_base), Ok(canon_cand)) = (base.canonicalize(), candidate.canonicalize()) {
+        if !canon_cand.starts_with(&canon_base) {
+            return None;
+        }
+        return Some(canon_cand);
+    }
+    Some(candidate)
+}
+
+fn resolve_safe_static_path(raw_path: &str) -> Option<std::path::PathBuf> {
+    let normalized = raw_path.replace('\\', "/");
+    let clean = normalized.trim_start_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let rel = std::path::Path::new(clean);
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if let Some(app_root) = loader::get_aot_app_root() {
+        if let Some(found) = resolve_candidate_in_base(app_root, rel) {
+            return Some(found);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = resolve_candidate_in_base(&cwd, rel) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn native_context_serve_static(args: Vec<Value>) -> Value {
     let Some(path_str) = args.first().and_then(|v| v.as_str()) else {
         finish_aot_response(b"{\"error\":\"Not Found\"}".to_vec(), "application/json; charset=utf-8", Some(&Value::number(404.0)));
         return Value::null();
     };
-    let clean = path_str.trim_start_matches('/');
-    let p = std::path::Path::new(clean);
-    if !p.is_file() {
+    let Some(resolved) = resolve_safe_static_path(path_str) else {
         finish_aot_response(b"{\"error\":\"Not Found\"}".to_vec(), "application/json; charset=utf-8", Some(&Value::number(404.0)));
         return Value::null();
-    }
-    match std::fs::read(p) {
+    };
+    match std::fs::read(&resolved) {
         Ok(bytes) => {
-            let mime = mime_type_for_path(clean);
+            let mime = mime_type_for_path(resolved.to_string_lossy().as_ref());
             finish_aot_response(bytes, mime, None);
         }
         Err(_) => {

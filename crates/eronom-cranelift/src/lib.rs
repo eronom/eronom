@@ -3726,26 +3726,18 @@ fn select_stub_tier(is_server: bool, needs_tls_or_crypto: bool, eir_needs_gc: bo
     }
 }
 
-/// Serializes an AOT object module and attaches it to `stub_path` to produce a standalone executable.
-pub fn package_object_with_gc_stub(
-    obj_bytes: &[u8],
-    target: &Triple,
-    stub_path: &Path,
+fn write_executable_with_windows_mirror(
     output_path: &Path,
+    bytes: &[u8],
+    target: &Triple,
 ) -> anyhow::Result<()> {
-    let payload = payload::object_bytes_to_aot_payload(obj_bytes, target)?;
-    let stub_bytes = std::fs::read(stub_path).map_err(|e| {
-        anyhow::anyhow!("Failed to read runtime stub '{}': {}", stub_path.display(), e)
-    })?;
-    let final_bytes = payload.append_to_stub(&stub_bytes);
-
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
 
-    std::fs::write(output_path, &final_bytes)?;
+    std::fs::write(output_path, bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3759,11 +3751,55 @@ pub fn package_object_with_gc_stub(
             output_path.with_extension("exe")
         };
         if exe_path != output_path {
-            std::fs::write(&exe_path, &final_bytes)?;
+            std::fs::write(&exe_path, bytes)?;
         }
     }
 
     Ok(())
+}
+
+fn resolve_stub_binary_for_tier(
+    stub_tier: StubTier,
+    target_triple: &Triple,
+) -> anyhow::Result<std::path::PathBuf> {
+    match stub_tier {
+        StubTier::HttpTls => find_http_gc_stub(target_triple).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_GC_STUB_PATH.",
+                target_triple
+            )
+        }),
+        StubTier::HttpPlain => find_http_plain_stub(target_triple)
+            .or_else(|| find_http_gc_stub(target_triple))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Could not locate prebuilt eronom-http-plain-stub or eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_PLAIN_STUB_PATH.",
+                    target_triple
+                )
+            }),
+        StubTier::Core => find_gc_stub(target_triple).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate prebuilt eronom-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_GC_STUB_PATH.",
+                target_triple
+            )
+        }),
+        StubTier::None => unreachable!(),
+    }
+}
+
+/// Serializes an AOT object module and attaches it to `stub_path` to produce a standalone executable.
+pub fn package_object_with_gc_stub(
+    obj_bytes: &[u8],
+    target: &Triple,
+    stub_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    let payload = payload::object_bytes_to_aot_payload(obj_bytes, target)?;
+    let stub_bytes = std::fs::read(stub_path).map_err(|e| {
+        anyhow::anyhow!("Failed to read runtime stub '{}': {}", stub_path.display(), e)
+    })?;
+    let final_bytes = payload.append_to_stub(&stub_bytes);
+    write_executable_with_windows_mirror(output_path, &final_bytes, target)
 }
 
 /// Determines whether an E-IR module requires `eronom-gc-stub` (heap GC, dynamic NaN-boxed values, floats, closures, or globals).
@@ -4014,12 +4050,19 @@ pub fn eir_requires_gc_stub(eir: &EirModule) -> bool {
     false
 }
 
-/// Compiles an Eronom source script ahead-of-time directly using Cranelift.
-pub fn build_cranelift_binary(
+struct PreparedAotCompilation {
+    module_name: String,
+    eir_module: EirModule,
+    is_server: bool,
+    stub_tier: StubTier,
+    backend: CraneliftBackend,
+}
+
+fn prepare_aot_compilation(
     script_path: &Path,
-    output_path: &Path,
     target: Option<&str>,
-) -> anyhow::Result<()> {
+    force_stub: bool,
+) -> anyhow::Result<PreparedAotCompilation> {
     let stmts = parse_and_resolve_imports(script_path)
         .map_err(|e| anyhow::anyhow!("Compile error in {}: {}", script_path.display(), e))?;
     let stmts = prune::prune_dead_top_level_stmts(stmts);
@@ -4045,8 +4088,63 @@ pub fn build_cranelift_binary(
             })
         });
 
-    let stub_tier = select_stub_tier(is_server, needs_tls_or_crypto, eir_requires_gc_stub(&eir_module));
-    let uses_gc_stub = stub_tier != StubTier::None;
+    let mut stub_tier = select_stub_tier(is_server, needs_tls_or_crypto, eir_requires_gc_stub(&eir_module));
+    if force_stub && stub_tier == StubTier::None {
+        stub_tier = StubTier::Core;
+    }
+
+    let mut backend = CraneliftBackend::new(&module_name, target)?;
+    backend.is_server = is_server;
+    backend.uses_gc_stub = stub_tier != StubTier::None;
+
+    Ok(PreparedAotCompilation {
+        module_name,
+        eir_module,
+        is_server,
+        stub_tier,
+        backend,
+    })
+}
+
+/// Compiles an Eronom script into a standalone `.eraot` payload and optionally writes a clean
+/// un-appended runtime stub executable (`eronom-gc-stub` / `eronom-http-*-stub`) beside it.
+pub fn build_cranelift_external_bundle(
+    script_path: &Path,
+    payload_output_path: &Path,
+    stub_output_path: Option<&Path>,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    let prep = prepare_aot_compilation(script_path, target, true)?;
+    let target_triple = prep.backend.target_triple.clone();
+    let stub_path = resolve_stub_binary_for_tier(prep.stub_tier, &target_triple)?;
+    let obj_bytes = prep.backend.compile_module(&prep.eir_module)?;
+    let payload = payload::object_bytes_to_aot_payload(&obj_bytes, &target_triple)?;
+    let encoded_payload = payload.encode();
+
+    if let Some(parent) = payload_output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(payload_output_path, &encoded_payload)?;
+
+    if let Some(out_bin) = stub_output_path {
+        let stub_bytes = std::fs::read(&stub_path).map_err(|e| {
+            anyhow::anyhow!("Failed to read runtime stub '{}': {}", stub_path.display(), e)
+        })?;
+        write_executable_with_windows_mirror(out_bin, &stub_bytes, &target_triple)?;
+    }
+
+    Ok(())
+}
+
+/// Compiles an Eronom source script ahead-of-time directly using Cranelift.
+pub fn build_cranelift_binary(
+    script_path: &Path,
+    output_path: &Path,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    let prep = prepare_aot_compilation(script_path, target, false)?;
 
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -4054,42 +4152,19 @@ pub fn build_cranelift_binary(
         }
     }
 
-    let mut backend = CraneliftBackend::new(&module_name, target)?;
-    backend.is_server = is_server;
-    backend.uses_gc_stub = uses_gc_stub;
-    let target_os = backend.target_triple.operating_system;
-    let target_arch = backend.target_triple.architecture;
-    let target_triple = backend.target_triple.clone();
+    let target_os = prep.backend.target_triple.operating_system;
+    let target_arch = prep.backend.target_triple.architecture;
+    let target_triple = prep.backend.target_triple.clone();
 
-    if uses_gc_stub {
-        let stub_path = match stub_tier {
-            StubTier::HttpTls => find_http_gc_stub(&target_triple).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Could not locate prebuilt eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http --bin eronom-http-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_GC_STUB_PATH.",
-                    target_triple
-                )
-            })?,
-            StubTier::HttpPlain => find_http_plain_stub(&target_triple)
-                .or_else(|| find_http_gc_stub(&target_triple))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Could not locate prebuilt eronom-http-plain-stub or eronom-http-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub --features http-plain --bin eronom-http-plain-stub`, or set ERONOM_STUBS_DIR / ERONOM_HTTP_PLAIN_STUB_PATH.",
-                        target_triple
-                    )
-                })?,
-            StubTier::Core => find_gc_stub(&target_triple).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Could not locate prebuilt eronom-gc-stub for target '{}'. Run `eronom toolchain add stubs`, build with `cargo build -p eronom-gc-stub`, or set ERONOM_STUBS_DIR / ERONOM_GC_STUB_PATH.",
-                    target_triple
-                )
-            })?,
-            StubTier::None => unreachable!(),
-        };
-        let obj_bytes = backend.compile_module(&eir_module)?;
+    if prep.stub_tier != StubTier::None {
+        let stub_path = resolve_stub_binary_for_tier(prep.stub_tier, &target_triple)?;
+        let obj_bytes = prep.backend.compile_module(&prep.eir_module)?;
         return package_object_with_gc_stub(&obj_bytes, &target_triple, &stub_path, output_path);
     }
 
-    let obj_bytes = backend.compile_module(&eir_module)?;
+    let module_name = prep.module_name;
+    let is_server = prep.is_server;
+    let obj_bytes = prep.backend.compile_module(&prep.eir_module)?;
 
     let temp_dir = std::env::temp_dir();
     let temp_obj = temp_dir.join(format!("er_clif_{}_{}.o", module_name, std::process::id()));
@@ -7206,5 +7281,137 @@ raw {
         let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
         let expected = "hello vishnu\nAABC\n110\n300\n777\n888\n909\n4\n65\n40\n";
         assert_eq!(stdout, expected, "Unexpected zero-GC allocators stdout:\n{}", stdout);
+    }
+
+    #[test]
+    fn test_external_eraot_sidecar_and_safe_static_serving_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("eronom_ext_eraot_e2e_{}", unique));
+        let dist_dir = root_dir.join("dist");
+        let other_cwd = root_dir.join("other_cwd");
+        std::fs::create_dir_all(dist_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        std::fs::write(dist_dir.join("assets").join("hello.txt"), "hello from dist asset").unwrap();
+        std::fs::write(root_dir.join("secret.txt"), "top-secret-file").unwrap();
+
+        let script_path = root_dir.join("server.er");
+        let script = format!(
+            r#"
+import {{ router }} from "std/http"
+
+let app = router()
+app.get("/", (c) => {{
+    return c.html("<h1>External Eraot Works</h1>")
+}})
+app.get("/api/ping", (c) => {{
+    return c.json({{ ok: true, mode: "external" }})
+}})
+app.static("/assets", "assets")
+app.listen({port}, () => {{}})
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+
+        let stub_bin = dist_dir.join("ermproject");
+        let payload_bin = dist_dir.join("app.eraot");
+        let build_res = build_cranelift_external_bundle(
+            &script_path,
+            &payload_bin,
+            Some(&stub_bin),
+            None,
+        );
+        assert!(build_res.is_ok(), "External bundle build failed: {:?}", build_res.err());
+
+        let actual_bin = if stub_bin.exists() {
+            stub_bin.clone()
+        } else {
+            stub_bin.with_extension("exe")
+        };
+        assert!(actual_bin.exists(), "Generic stub executable missing");
+        assert!(payload_bin.is_file(), "External app.eraot payload missing");
+
+        // Generic stub must NOT contain an embedded footer payload
+        let exe_bytes = std::fs::read(&actual_bin).unwrap();
+        assert!(
+            eronom_core::aot_payload::AotNativePayload::extract_from_executable_bytes(&exe_bytes)
+                .unwrap()
+                .is_none(),
+            "Generic external executable must not contain an embedded AOT payload footer"
+        );
+
+        let mut child = Command::new(&actual_bin)
+            .current_dir(&other_cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn external eraot server");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let home_resp = send_http(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let ping_resp = send_http(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let asset_resp = send_http(b"GET /assets/hello.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let traversal_resp = send_http(b"GET /assets/../secret.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("wait child");
+        let _ = std::fs::remove_dir_all(&root_dir);
+
+        let srv_stderr = String::from_utf8_lossy(&output.stderr);
+        let home_resp = home_resp.expect("GET / response");
+        let ping_resp = ping_resp.expect("GET /api/ping response");
+        let asset_resp = asset_resp.expect("GET /assets/hello.txt response");
+        let traversal_resp = traversal_resp.expect("GET /assets/../secret.txt response");
+
+        assert!(
+            home_resp.contains("200") && home_resp.contains("<h1>External Eraot Works</h1>"),
+            "Unexpected GET /: {}\nstderr: {}",
+            home_resp, srv_stderr
+        );
+        assert!(
+            ping_resp.contains("200") && ping_resp.contains("\"mode\":\"external\""),
+            "Unexpected GET /api/ping: {}\nstderr: {}",
+            ping_resp, srv_stderr
+        );
+        assert!(
+            asset_resp.contains("200") && asset_resp.contains("hello from dist asset"),
+            "Unexpected GET /assets/hello.txt: {}\nstderr: {}",
+            asset_resp, srv_stderr
+        );
+        assert!(
+            traversal_resp.contains("404") && !traversal_resp.contains("top-secret-file"),
+            "Path traversal must return 404: {}",
+            traversal_resp
+        );
     }
 }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 const COMPILE_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::concat_params!(eronom_clap::params!(
     "-o, --output <output>       Output binary path",
+    "--emit-payload <payload>    Emit standalone .eraot payload file",
     "-t, --target <target>       Target platform (e.g. windows, macos, linux)",
     "-h, --help                  Print help",
 ));
@@ -69,15 +70,32 @@ fn main() -> anyhow::Result<()> {
         let output = parsed
             .option("--output")
             .or_else(|| parsed.option("-o"))
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("Output binary path is required via -o or --output"))?;
+            .map(PathBuf::from);
+
+        let payload_output = parsed
+            .option("--emit-payload")
+            .map(PathBuf::from);
 
         let target = parsed
             .option("--target")
             .or_else(|| parsed.option("-t"))
             .map(|s| s.to_string());
 
-        eronom_cranelift::build_cranelift_binary(&script, &output, target.as_deref())?;
+        if let Some(payload_path) = payload_output {
+            eronom_cranelift::build_cranelift_external_bundle(
+                &script,
+                &payload_path,
+                output.as_deref(),
+                target.as_deref(),
+            )?;
+        } else {
+            let output_bin = output.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Output binary path is required via -o or --output (unless --emit-payload is given)"
+                )
+            })?;
+            eronom_cranelift::build_cranelift_binary(&script, &output_bin, target.as_deref())?;
+        }
         return Ok(());
     }
 
