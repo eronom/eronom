@@ -583,36 +583,87 @@ mod tests {
         assert_eq!(p2, std::path::PathBuf::from("/tmp/dist/app.eraot"));
     }
 
-    #[test]
-    fn test_build_project_ssg_external_bundle_http_e2e() {
+    struct ExternalTestBins {
+        clif: std::path::PathBuf,
+        http_plain: std::path::PathBuf,
+        eronom: std::path::PathBuf,
+    }
+
+    fn find_debug_external_test_bins() -> Option<ExternalTestBins> {
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let debug_dir = manifest_root.join("target").join("debug");
+        let name = |base: &str| {
+            if cfg!(windows) {
+                format!("{}.exe", base)
+            } else {
+                base.to_string()
+            }
+        };
+        let clif = debug_dir.join(name("eronom-cranelift"));
+        let http_plain = debug_dir.join(name("eronom-http-plain-stub"));
+        let eronom = debug_dir.join(name("eronom"));
+        if clif.is_file() && http_plain.is_file() && eronom.is_file() {
+            Some(ExternalTestBins {
+                clif,
+                http_plain,
+                eronom,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn bind_ephemeral_test_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().unwrap().port()
+    }
+
+    fn send_http_with_retry(port: u16, req_bytes: &[u8]) -> Option<String> {
         use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
+        use std::net::TcpStream;
         use std::time::{Duration, Instant};
 
-        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let debug_clif = manifest_root.join("target").join("debug").join(if cfg!(windows) {
-            "eronom-cranelift.exe"
-        } else {
-            "eronom-cranelift"
-        });
-        let debug_http_plain = manifest_root.join("target").join("debug").join(if cfg!(windows) {
-            "eronom-http-plain-stub.exe"
-        } else {
-            "eronom-http-plain-stub"
-        });
-        let debug_eronom = manifest_root.join("target").join("debug").join(if cfg!(windows) {
-            "eronom.exe"
-        } else {
-            "eronom"
-        });
-        if !debug_clif.is_file() || !debug_http_plain.is_file() || !debug_eronom.is_file() {
-            return;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(mut stream) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    stream.write_all(req_bytes).ok()?;
+                    let mut buf = String::new();
+                    let _ = stream.read_to_string(&mut buf);
+                    return Some(buf);
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
         }
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+    fn assert_dir_has_no_source_scripts(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                assert_dir_has_no_source_scripts(&path);
+            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                assert!(
+                    ext != "er" && ext != "erm",
+                    "Source script leaked into external dist bundle: {}",
+                    path.display()
+                );
+            }
+        }
+    }
 
+    #[test]
+    fn test_build_project_ssg_external_bundle_http_e2e() {
+        let Some(bins) = find_debug_external_test_bins() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -641,7 +692,7 @@ mod tests {
         )
         .unwrap();
 
-        let build_out = Command::new(&debug_eronom)
+        let build_out = Command::new(&bins.eronom)
             .arg("build")
             .arg(&proj_dir)
             .arg("--ssg")
@@ -649,8 +700,8 @@ mod tests {
             .arg("--external")
             .arg("-o")
             .arg(&dist_dir)
-            .env("ERONOM_CRANELIFT_PATH", &debug_clif)
-            .env("ERONOM_HTTP_PLAIN_STUB_PATH", &debug_http_plain)
+            .env("ERONOM_CRANELIFT_PATH", &bins.clif)
+            .env("ERONOM_HTTP_PLAIN_STUB_PATH", &bins.http_plain)
             .output()
             .expect("run eronom build --ssg --cranelift --external");
         assert!(
@@ -678,30 +729,11 @@ mod tests {
             .spawn()
             .expect("spawn dist/ermproject");
 
-        let send_http = |req_bytes: &[u8]| -> Option<String> {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(mut stream) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        stream.write_all(req_bytes).ok()?;
-                        let mut buf = String::new();
-                        let _ = stream.read_to_string(&mut buf);
-                        return Some(buf);
-                    }
-                    Err(_) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => return None,
-                }
-            }
-        };
-
-        let home = send_http(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        let ping = send_http(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        let rt_js = send_http(b"GET /modules/erm/runtime.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        let leak_eraot = send_http(b"GET /app.eraot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        let leak_toml = send_http(b"GET /eronom.toml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let home = send_http_with_retry(port, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let ping = send_http_with_retry(port, b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let rt_js = send_http_with_retry(port, b"GET /modules/erm/runtime.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let leak_eraot = send_http_with_retry(port, b"GET /app.eraot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let leak_toml = send_http_with_retry(port, b"GET /eronom.toml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
 
         let _ = srv.kill();
         let srv_out = srv.wait_with_output().expect("wait server");
@@ -719,6 +751,166 @@ mod tests {
         assert!(rt_js.contains("200"), "GET /modules/erm/runtime.js: {}", rt_js);
         assert!(leak_eraot.contains("404"), "app.eraot must not be exposed: {}", leak_eraot);
         assert!(leak_toml.contains("404"), "eronom.toml must not be exposed: {}", leak_toml);
+    }
+
+    #[test]
+    fn test_build_project_ssr_external_bundle_http_e2e() {
+        let Some(bins) = find_debug_external_test_bins() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_ext_ssr_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        std::fs::create_dir_all(proj_dir.join("app/pages/user")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        std::fs::write(
+            proj_dir.join("eronom.toml"),
+            format!("[server]\nport = {}\n", port),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<script server>\nlet heading = \"SSR Home\";\nlet items = [\"Alpha\", \"Beta\"];\nlet showList = c.req.query.show == \"1\";\n</script>\n<h1>{heading}</h1>\n@if showList {\n<ul>@for item in items {<li>{item}</li>}</ul>\n} @else {\n<p>Hidden</p>\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/user/[id].erm"),
+            "<script server>\nlet uid = c.req.params.id;\nlet note = c.req.query.note;\n</script>\n<section><h2>User: {uid}</h2>@if note {<p class=\"note\">{note}</p>}</section>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, ssr: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&bins.eronom)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--ssr")
+            .arg("--cranelift")
+            .arg("--external")
+            .arg("-o")
+            .arg(&dist_dir)
+            .env("ERONOM_CRANELIFT_PATH", &bins.clif)
+            .env("ERONOM_HTTP_PLAIN_STUB_PATH", &bins.http_plain)
+            .output()
+            .expect("run eronom build --ssr --cranelift --external");
+        assert!(
+            build_out.status.success(),
+            "CLI SSR build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let bin_path = dist_dir.join(if cfg!(windows) {
+            "ermproject.exe"
+        } else {
+            "ermproject"
+        });
+        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
+        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
+        assert_dir_has_no_source_scripts(&dist_dir);
+
+        let mut srv = Command::new(&bin_path)
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dist/ermproject");
+
+        let home_hidden = send_http_with_retry(
+            port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let home_shown = send_http_with_retry(
+            port,
+            b"GET /?show=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let user_page = send_http_with_retry(
+            port,
+            b"GET /user/alice?note=<bad>&x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let user_no_note = send_http_with_retry(
+            port,
+            b"GET /user/bob HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ping = send_http_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let leak_eraot = send_http_with_retry(
+            port,
+            b"GET /app.eraot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home_hidden = home_hidden.expect("GET / response");
+        let home_shown = home_shown.expect("GET /?show=1 response");
+        let user_page = user_page.expect("GET /user/alice response");
+        let user_no_note = user_no_note.expect("GET /user/bob response");
+        let ping = ping.expect("GET /api/ping response");
+        let leak_eraot = leak_eraot.expect("GET /app.eraot response");
+
+        assert!(
+            home_hidden.contains("200")
+                && home_hidden.contains("SSR Home</h1>")
+                && home_hidden.contains(">Hidden</p>")
+                && !home_hidden.contains("Alpha</li>"),
+            "GET /: {}\nstderr: {}",
+            home_hidden,
+            stderr
+        );
+        assert!(
+            home_shown.contains("200")
+                && home_shown.contains("Alpha</li>")
+                && home_shown.contains("Beta</li>")
+                && !home_shown.contains(">Hidden</p>"),
+            "GET /?show=1: {}\nstderr: {}",
+            home_shown,
+            stderr
+        );
+        assert!(
+            user_page.contains("200")
+                && user_page.contains("User: alice</h2>")
+                && user_page.contains("&lt;bad&gt;</p>")
+                && !user_page.contains("<bad>"),
+            "GET /user/alice: {}\nstderr: {}",
+            user_page,
+            stderr
+        );
+        assert!(
+            user_no_note.contains("200")
+                && user_no_note.contains("User: bob</h2>")
+                && !user_no_note.contains("class=\"note\""),
+            "GET /user/bob: {}\nstderr: {}",
+            user_no_note,
+            stderr
+        );
+        assert!(
+            ping.contains("200") && ping.contains("\"ssr\":true"),
+            "GET /api/ping: {}\nstderr: {}",
+            ping,
+            stderr
+        );
+        assert!(
+            leak_eraot.contains("404"),
+            "app.eraot must not be exposed: {}",
+            leak_eraot
+        );
     }
 }
 

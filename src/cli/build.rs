@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use crate::compiler;
@@ -177,6 +178,138 @@ pub fn generate_server_er_aot_ssg(
     code
 }
 
+/// Lowered page entry compiled into `_erm_pages/<module>.er` for native Cranelift AOT builds.
+#[derive(Debug, Clone)]
+pub struct AotLoweredPageEntry {
+    pub route_path: String,
+    pub import_path: String,
+    pub fn_name: String,
+}
+
+fn route_specificity_key(route: &PageRoute) -> (usize, String, String) {
+    let dynamic_segments = route
+        .route_path
+        .split('/')
+        .filter(|seg| seg.starts_with(':') || seg.starts_with('*'))
+        .count();
+    (
+        dynamic_segments,
+        route.route_path.clone(),
+        route.rel_path.clone(),
+    )
+}
+
+fn assemble_aot_server_with_handlers(
+    extra_imports: &[String],
+    page_handlers: &[String],
+    api_routes: &[String],
+    public_static: &[String],
+    port: u16,
+) -> String {
+    let base = generate_server_er_aot_ssg(&[], api_routes, public_static, port);
+    let listen_stmt = format!(
+        "app.listen({}, () => {{\n  print(\"Server running on port {}\")\n}})\n",
+        port, port
+    );
+    let prefix = base.strip_suffix(&listen_stmt).unwrap_or(base.as_str());
+
+    let mut code = String::with_capacity(base.len() + 512);
+    for imp in extra_imports {
+        code.push_str(imp);
+        if !imp.ends_with('\n') {
+            code.push('\n');
+        }
+    }
+    code.push_str(prefix);
+    for handler in page_handlers {
+        code.push_str(handler);
+        if !handler.ends_with('\n') {
+            code.push('\n');
+        }
+    }
+    code.push_str(&listen_stmt);
+    code
+}
+
+/// Compiles all SSR page `.erm` files into `.er` HTML builder modules under `build/_erm_pages/`.
+pub fn emit_ssr_aot_pages(
+    base_path: &Path,
+    build_dir: &Path,
+    routes: &[PageRoute],
+) -> anyhow::Result<Vec<AotLoweredPageEntry>> {
+    let pages_dir = build_dir.join("_erm_pages");
+    if pages_dir.exists() {
+        fs::remove_dir_all(&pages_dir)?;
+    }
+    fs::create_dir_all(&pages_dir)?;
+    fs::write(pages_dir.join("_helpers.er"), compiler::shared_er_html_helpers())?;
+
+    let mut sorted_routes = routes.to_vec();
+    sorted_routes.sort_by_key(route_specificity_key);
+
+    let mut used_fn_names = HashSet::new();
+    let mut entries = Vec::with_capacity(sorted_routes.len());
+
+    for (idx, route) in sorted_routes.iter().enumerate() {
+        let base_fn = compiler::page_fn_name_from_route(&route.route_path);
+        let fn_name = if used_fn_names.insert(base_fn.clone()) {
+            base_fn
+        } else {
+            let mut disambiguated = format!("{}_{}", base_fn, idx);
+            let mut counter = idx;
+            while !used_fn_names.insert(disambiguated.clone()) {
+                counter += 1;
+                disambiguated = format!("{}_{}", base_fn, counter);
+            }
+            disambiguated
+        };
+
+        let src_path = base_path.join(&route.rel_path);
+        let erm_src = fs::read_to_string(&src_path)?;
+        let lowered = compiler::compile_erm_to_er_builder(
+            &src_path.to_string_lossy(),
+            &erm_src,
+            &fn_name,
+            true,
+            false,
+        )?;
+
+        let file_name = format!("{}.er", fn_name);
+        fs::write(pages_dir.join(&file_name), &lowered.er_source)?;
+
+        entries.push(AotLoweredPageEntry {
+            route_path: route.route_path.clone(),
+            import_path: format!("./_erm_pages/{}", file_name),
+            fn_name: lowered.fn_name,
+        });
+    }
+
+    Ok(entries)
+}
+
+/// Generates `server.aot.er` for SSR builds importing lowered `_erm_pages/*.er` HTML builders.
+pub fn generate_server_er_aot_ssr(
+    pages: &[AotLoweredPageEntry],
+    api_routes: &[String],
+    public_static: &[String],
+    port: u16,
+) -> String {
+    let imports: Vec<String> = pages
+        .iter()
+        .map(|p| format!("import {{ {} }} from \"{}\"\n", p.fn_name, p.import_path))
+        .collect();
+    let handlers: Vec<String> = pages
+        .iter()
+        .map(|p| {
+            format!(
+                "app.get(\"{}\", (c) => {{\n  return c.html({}(c))\n}})\n\n",
+                p.route_path, p.fn_name
+            )
+        })
+        .collect();
+    assemble_aot_server_with_handlers(&imports, &handlers, api_routes, public_static, port)
+}
+
 fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<String>) -> anyhow::Result<()> {
     for entry in fs::read_dir(curr)? {
         let entry = entry?;
@@ -196,6 +329,7 @@ fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<St
             || rel_str.starts_with("modules/")
             || rel_str.starts_with("app/pages/")
             || rel_str.starts_with("server/")
+            || rel_str.starts_with("_erm_pages/")
             || rel_str.ends_with(".er")
             || rel_str.ends_with(".erm")
         {
@@ -723,10 +857,17 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
 
     match mode {
         BuildMode::Ssr => {
-            // Write the generated server.er file
+            // Write server.er (for VM/runner) plus lowered _erm_pages + server.aot.er (for Cranelift AOT)
             let server_er_content = generate_server_er(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
             fs::write(server_er_path, server_er_content)?;
+
+            let aot_pages = emit_ssr_aot_pages(&base_path, &build_dir, &routes)?;
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let aot_server_content =
+                generate_server_er_aot_ssr(&aot_pages, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
         BuildMode::Ssg | BuildMode::Ppr => {
             // Write generated server.er (for runner/start) and server.aot.er (for Cranelift AOT)
@@ -942,6 +1083,53 @@ myapp.get("/", untouched);
         assert!(!dist_dir.join("server.er").exists());
         assert!(!dist_dir.join("server.aot.er").exists());
         assert!(!dist_dir.join("server").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_generate_server_er_aot_ssr_and_external_bundle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_aot_ssr_build_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages/user")).unwrap();
+        fs::create_dir_all(temp_dir.join("server/api")).unwrap();
+
+        fs::write(
+            temp_dir.join("app/pages/index.erm"),
+            "<script server>\nlet title = \"Dynamic SSR\";\n</script>\n<h1>{title}</h1>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("app/pages/user/[id].erm"),
+            "<script server>\nlet uid = c.req.params.id;\n</script>\n<p>User: {uid}</p>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true }) })\n",
+        )
+        .unwrap();
+        fs::write(temp_dir.join("styles.css"), "body { color: #222; }").unwrap();
+
+        build_project(temp_dir.to_str().unwrap(), BuildMode::Ssr).unwrap();
+        let build_dir = temp_dir.join("build");
+        assert!(build_dir.join("_erm_pages/_helpers.er").is_file());
+        let aot_server = fs::read_to_string(build_dir.join("server.aot.er")).unwrap();
+        assert!(aot_server.contains("./_erm_pages/"));
+        assert!(aot_server.contains("c.html("));
+        assert!(aot_server.contains("app.get(\"/user/:id\""));
+        assert!(aot_server.contains("c.file(\"styles.css\")"));
+
+        let dist_dir = temp_dir.join("dist");
+        copy_external_bundle_assets(&build_dir, &dist_dir).unwrap();
+        assert!(dist_dir.join("manifest.json").is_file());
+        assert!(!dist_dir.join("_erm_pages").exists());
+        assert!(!dist_dir.join("server.er").exists());
+        assert!(!dist_dir.join("server.aot.er").exists());
+        assert!(!dist_dir.join("app/pages/index.erm").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
