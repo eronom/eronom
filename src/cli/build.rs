@@ -651,32 +651,26 @@ fn replace_hmr_import(src: &str, replacement: &str) -> String {
     let mut search_from = 0usize;
     while let Some(off) = src[search_from..].find("import") {
         let start = search_from + off;
+        let prev_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        if !prev_ok {
+            search_from = start + 6;
+            continue;
+        }
         let mut p = skip_ws_idx(src, start + 6);
         if bytes.get(p) != Some(&b'{') {
             search_from = start + 6;
             continue;
         }
-        p = skip_ws_idx(src, p + 1);
-        if !src[p..].starts_with("createHotContext") {
+        let Some(close_brace_rel) = src[p + 1..].find('}') else {
+            break;
+        };
+        let specifiers = &src[p + 1..p + 1 + close_brace_rel];
+        if specifiers.contains(';') || specifiers.contains("from") {
             search_from = start + 6;
             continue;
         }
-        p = skip_ws_idx(src, p + "createHotContext".len());
-        if bytes.get(p) != Some(&b',') {
-            search_from = start + 6;
-            continue;
-        }
-        p = skip_ws_idx(src, p + 1);
-        if !src[p..].starts_with("showError") {
-            search_from = start + 6;
-            continue;
-        }
-        p = skip_ws_idx(src, p + "showError".len());
-        if bytes.get(p) != Some(&b'}') {
-            search_from = start + 6;
-            continue;
-        }
-        p = skip_ws_idx(src, p + 1);
+        p = skip_ws_idx(src, p + 1 + close_brace_rel + 1);
         if !src[p..].starts_with("from") {
             search_from = start + 6;
             continue;
@@ -698,7 +692,7 @@ fn replace_hmr_import(src: &str, replacement: &str) -> String {
         let Some(&close_q) = bytes.get(after_path) else {
             break;
         };
-        if close_q != b'\'' && close_q != b'"' {
+        if close_q != q {
             search_from = start + 6;
             continue;
         }
@@ -984,7 +978,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     // Strip HMR development dependency from production runtime
     let prod_runtime = replace_hmr_import(
         &runtime_src,
-        "const createHotContext = () => ({ data: {} }); const showError = (e) => { console.error(e); };",
+        "const createHotContext = () => ({ data: {}, accept: () => {}, dispose: () => {}, invalidate: () => {}, prune: () => {}, decline: () => {}, on: () => {} }); const showError = (e) => { console.error(e); }; const clearError = () => {};",
     );
     let minified_runtime = compiler::minify_js(&prod_runtime);
     let runtime_hash = compiler::compute_asset_hash(minified_runtime.as_bytes());
@@ -1129,6 +1123,17 @@ mod tests {
         // Verify hashed assets exist on disk in build/assets/
         let runtime_file = build_dir.join(runtime_hashed.trim_start_matches('/'));
         assert!(runtime_file.exists());
+        let runtime_data = fs::read_to_string(&runtime_file).unwrap();
+        assert!(
+            !runtime_data.contains("./hmr.js"),
+            "Production runtime.js must strip ./hmr.js import"
+        );
+        assert!(
+            runtime_data.contains("clearError")
+                && runtime_data.contains("dispose")
+                && runtime_data.contains("accept"),
+            "Production runtime.js must provide no-op HMR stubs"
+        );
 
         let styles_file = build_dir.join(styles_hashed.trim_start_matches('/'));
         assert!(styles_file.exists());
@@ -1161,6 +1166,10 @@ myapp.get("/", untouched);
         let runtime = "import { createHotContext, showError } from './hmr.js';\nexport const x = 1;";
         let stripped = replace_hmr_import(runtime, "const h = 0;");
         assert_eq!(stripped, "const h = 0;\nexport const x = 1;");
+
+        let runtime3 = "import { createHotContext, showError, clearError } from './hmr.js';\nexport const y = 2;";
+        let stripped3 = replace_hmr_import(runtime3, "const h = 0;");
+        assert_eq!(stripped3, "const h = 0;\nexport const y = 2;");
     }
 
     #[test]
