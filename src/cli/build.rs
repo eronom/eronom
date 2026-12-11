@@ -231,12 +231,10 @@ fn assemble_aot_server_with_handlers(
     code
 }
 
-/// Compiles all SSR page `.erm` files into `.er` HTML builder modules under `build/_erm_pages/`.
-pub fn emit_ssr_aot_pages(
-    base_path: &Path,
+fn init_aot_pages_workspace(
     build_dir: &Path,
     routes: &[PageRoute],
-) -> anyhow::Result<Vec<AotLoweredPageEntry>> {
+) -> anyhow::Result<(std::path::PathBuf, Vec<PageRoute>)> {
     let pages_dir = build_dir.join("_erm_pages");
     if pages_dir.exists() {
         fs::remove_dir_all(&pages_dir)?;
@@ -246,24 +244,40 @@ pub fn emit_ssr_aot_pages(
 
     let mut sorted_routes = routes.to_vec();
     sorted_routes.sort_by_key(route_specificity_key);
+    Ok((pages_dir, sorted_routes))
+}
 
+fn allocate_unique_page_fn_name(
+    route_path: &str,
+    idx: usize,
+    used_fn_names: &mut HashSet<String>,
+) -> String {
+    let base_fn = compiler::page_fn_name_from_route(route_path);
+    if used_fn_names.insert(base_fn.clone()) {
+        return base_fn;
+    }
+    let mut counter = idx;
+    let mut disambiguated = format!("{}_{}", base_fn, counter);
+    while !used_fn_names.insert(disambiguated.clone()) {
+        counter += 1;
+        disambiguated = format!("{}_{}", base_fn, counter);
+    }
+    disambiguated
+}
+
+/// Compiles all SSR page `.erm` files into `.er` HTML builder modules under `build/_erm_pages/`.
+pub fn emit_ssr_aot_pages(
+    base_path: &Path,
+    build_dir: &Path,
+    routes: &[PageRoute],
+) -> anyhow::Result<Vec<AotLoweredPageEntry>> {
+    let (pages_dir, sorted_routes) = init_aot_pages_workspace(build_dir, routes)?;
+    fs::write(pages_dir.join("_ppr.er"), compiler::shared_er_ppr_helpers())?;
     let mut used_fn_names = HashSet::new();
     let mut entries = Vec::with_capacity(sorted_routes.len());
 
     for (idx, route) in sorted_routes.iter().enumerate() {
-        let base_fn = compiler::page_fn_name_from_route(&route.route_path);
-        let fn_name = if used_fn_names.insert(base_fn.clone()) {
-            base_fn
-        } else {
-            let mut disambiguated = format!("{}_{}", base_fn, idx);
-            let mut counter = idx;
-            while !used_fn_names.insert(disambiguated.clone()) {
-                counter += 1;
-                disambiguated = format!("{}_{}", base_fn, counter);
-            }
-            disambiguated
-        };
-
+        let fn_name = allocate_unique_page_fn_name(&route.route_path, idx, &mut used_fn_names);
         let src_path = base_path.join(&route.rel_path);
         let erm_src = fs::read_to_string(&src_path)?;
         let lowered = compiler::compile_erm_to_er_builder(
@@ -285,6 +299,170 @@ pub fn emit_ssr_aot_pages(
     }
 
     Ok(entries)
+}
+
+/// Partitioned page mode for Partial Prerendering (PPR) under Cranelift AOT.
+#[derive(Debug, Clone)]
+pub enum AotPprPageKind {
+    PureStatic {
+        html_path: String,
+    },
+    FullSsr {
+        import_path: String,
+        fn_name: String,
+    },
+    StreamedShell {
+        html_path: String,
+        import_path: String,
+        holes: Vec<compiler::LoweredPprHole>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AotPprPageEntry {
+    pub route_path: String,
+    pub kind: AotPprPageKind,
+}
+
+/// Partitions PPR `.erm` pages into static shell `.html` files and lowered `_erm_pages/*.er` dynamic hole builders.
+pub fn emit_ppr_aot_pages(
+    base_path: &Path,
+    build_dir: &Path,
+    routes: &[PageRoute],
+) -> anyhow::Result<Vec<AotPprPageEntry>> {
+    let (pages_dir, sorted_routes) = init_aot_pages_workspace(build_dir, routes)?;
+    fs::write(pages_dir.join("_ppr.er"), compiler::shared_er_ppr_helpers())?;
+    let mut used_fn_names = HashSet::new();
+    let mut entries = Vec::with_capacity(sorted_routes.len());
+
+    for (idx, route) in sorted_routes.iter().enumerate() {
+        let fn_name = allocate_unique_page_fn_name(&route.route_path, idx, &mut used_fn_names);
+        let src_path = base_path.join(&route.rel_path);
+        let erm_src = fs::read_to_string(&src_path)?;
+        let ppr = compiler::compile_erm_to_ppr_page(
+            &src_path.to_string_lossy(),
+            &erm_src,
+            &fn_name,
+            true,
+            false,
+        )?;
+
+        let html_rel = get_ssg_html_path(&route.rel_path);
+        let html_dest = build_dir.join(&html_rel);
+
+        if ppr.requires_full_ssr {
+            if html_dest.exists() {
+                let _ = fs::remove_file(&html_dest);
+            }
+            let file_name = format!("{}.er", fn_name);
+            if let Some(ref er_src) = ppr.er_source {
+                fs::write(pages_dir.join(&file_name), er_src)?;
+            }
+            let target_fn = ppr
+                .holes
+                .first()
+                .map(|h| h.fn_name.clone())
+                .unwrap_or_else(|| ppr.base_fn_name.clone());
+            entries.push(AotPprPageEntry {
+                route_path: route.route_path.clone(),
+                kind: AotPprPageKind::FullSsr {
+                    import_path: format!("./_erm_pages/{}", file_name),
+                    fn_name: target_fn,
+                },
+            });
+            continue;
+        }
+
+        if let Some(ref shell) = ppr.shell_html {
+            if let Some(parent) = html_dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&html_dest, shell)?;
+        }
+
+        if ppr.is_pure_static || ppr.holes.is_empty() {
+            entries.push(AotPprPageEntry {
+                route_path: route.route_path.clone(),
+                kind: AotPprPageKind::PureStatic { html_path: html_rel },
+            });
+        } else {
+            let file_name = format!("{}.er", fn_name);
+            if let Some(ref er_src) = ppr.er_source {
+                fs::write(pages_dir.join(&file_name), er_src)?;
+            }
+            entries.push(AotPprPageEntry {
+                route_path: route.route_path.clone(),
+                kind: AotPprPageKind::StreamedShell {
+                    html_path: html_rel,
+                    import_path: format!("./_erm_pages/{}", file_name),
+                    holes: ppr.holes,
+                },
+            });
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Generates `server.aot.er` for PPR builds serving static shells followed by streamed dynamic hole chunks.
+pub fn generate_server_er_aot_ppr(
+    pages: &[AotPprPageEntry],
+    api_routes: &[String],
+    public_static: &[String],
+    port: u16,
+) -> String {
+    let mut imports = Vec::new();
+    let has_streamed_holes = pages
+        .iter()
+        .any(|p| matches!(p.kind, AotPprPageKind::StreamedShell { .. }));
+    if has_streamed_holes {
+        imports.push("import { __erm_ppr_chunk } from \"./_erm_pages/_ppr.er\"\n".to_string());
+    }
+
+    let mut handlers = Vec::with_capacity(pages.len());
+    for page in pages {
+        match &page.kind {
+            AotPprPageKind::PureStatic { html_path } => {
+                handlers.push(format!(
+                    "app.get(\"{}\", (c) => {{\n  return c.file(\"{}\")\n}})\n\n",
+                    page.route_path, html_path
+                ));
+            }
+            AotPprPageKind::FullSsr { import_path, fn_name } => {
+                imports.push(format!("import {{ {} }} from \"{}\"\n", fn_name, import_path));
+                handlers.push(format!(
+                    "app.get(\"{}\", (c) => {{\n  return c.html({}(c))\n}})\n\n",
+                    page.route_path, fn_name
+                ));
+            }
+            AotPprPageKind::StreamedShell {
+                html_path,
+                import_path,
+                holes,
+            } => {
+                let hole_names: Vec<&str> = holes.iter().map(|h| h.fn_name.as_str()).collect();
+                imports.push(format!(
+                    "import {{ {} }} from \"{}\"\n",
+                    hole_names.join(", "),
+                    import_path
+                ));
+                let mut body = format!(
+                    "app.get(\"{}\", (c) => {{\n  c.streamStart(200, \"text/html; charset=utf-8\")\n  let __ppr_tail = c.streamShell(\"{}\")\n",
+                    page.route_path, html_path
+                );
+                for hole in holes {
+                    body.push_str(&format!(
+                        "  c.streamWrite(__erm_ppr_chunk(\"{}\", {}(c)))\n",
+                        hole.hole_id, hole.fn_name
+                    ));
+                }
+                body.push_str("  c.streamEnd(__ppr_tail)\n  return c\n})\n\n");
+                handlers.push(body);
+            }
+        }
+    }
+
+    assemble_aot_server_with_handlers(&imports, &handlers, api_routes, public_static, port)
 }
 
 /// Generates `server.aot.er` for SSR builds importing lowered `_erm_pages/*.er` HTML builders.
@@ -869,7 +1047,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
                 generate_server_er_aot_ssr(&aot_pages, &api_routes, &public_static, port);
             fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
-        BuildMode::Ssg | BuildMode::Ppr => {
+        BuildMode::Ssg => {
             // Write generated server.er (for runner/start) and server.aot.er (for Cranelift AOT)
             let server_er_content = generate_server_er_ssg(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
@@ -878,6 +1056,19 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
             let mut public_static = Vec::new();
             collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
             let aot_server_content = generate_server_er_aot_ssg(&routes, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
+        }
+        BuildMode::Ppr => {
+            // Write server.er (for runner/start) plus static shells + hole builders in _erm_pages + streaming server.aot.er
+            let server_er_content = generate_server_er_ssg(&routes, &api_routes, port);
+            let server_er_path = build_dir.join("server.er");
+            fs::write(server_er_path, server_er_content)?;
+
+            let ppr_pages = emit_ppr_aot_pages(&base_path, &build_dir, &routes)?;
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let aot_server_content =
+                generate_server_er_aot_ppr(&ppr_pages, &api_routes, &public_static, port);
             fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
     }
@@ -1130,6 +1321,60 @@ myapp.get("/", untouched);
         assert!(!dist_dir.join("server.er").exists());
         assert!(!dist_dir.join("server.aot.er").exists());
         assert!(!dist_dir.join("app/pages/index.erm").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_generate_server_er_aot_ppr_and_external_bundle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_aot_ppr_build_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages")).unwrap();
+        fs::create_dir_all(temp_dir.join("server/api")).unwrap();
+
+        fs::write(
+            temp_dir.join("app/pages/index.erm"),
+            "<script server>\nlet deal = c.req.query.deal || \"Special\";\n</script>\n<h1>PPR Storefront</h1>\n<Loading fallback={<div class=\"skeleton\">Loading deal...</div>}>\n  <div class=\"deal-card\"><h3>{deal}</h3></div>\n</Loading>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("app/pages/about.erm"),
+            "<h1>About</h1>\n<Loading fallback={<span>Wait...</span>}><p>Static Evaluated Body</p></Loading>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true }) })\n",
+        )
+        .unwrap();
+
+        build_project(temp_dir.to_str().unwrap(), BuildMode::Ppr).unwrap();
+        let build_dir = temp_dir.join("build");
+        let shell_index = fs::read_to_string(build_dir.join("app/pages/index.html")).unwrap();
+        assert!(shell_index.contains("PPR Storefront"));
+        assert!(shell_index.contains("data-erm-hole=\"0\""));
+        assert!(shell_index.contains("Loading deal..."));
+
+        let shell_about = fs::read_to_string(build_dir.join("app/pages/about.html")).unwrap();
+        assert!(shell_about.contains("Static Evaluated Body"));
+        assert!(!shell_about.contains("data-erm-hole"));
+        assert!(!shell_about.contains("Wait..."));
+
+        let aot_server = fs::read_to_string(build_dir.join("server.aot.er")).unwrap();
+        assert!(aot_server.contains("__erm_ppr_chunk"));
+        assert!(aot_server.contains("c.streamStart(200, \"text/html; charset=utf-8\")"));
+        assert!(aot_server.contains("c.streamShell(\"app/pages/index.html\")"));
+        assert!(aot_server.contains("c.file(\"app/pages/about.html\")"));
+
+        let dist_dir = temp_dir.join("dist");
+        copy_external_bundle_assets(&build_dir, &dist_dir).unwrap();
+        assert!(dist_dir.join("app/pages/index.html").is_file());
+        assert!(dist_dir.join("app/pages/about.html").is_file());
+        assert!(!dist_dir.join("_erm_pages").exists());
+        assert!(!dist_dir.join("server.aot.er").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

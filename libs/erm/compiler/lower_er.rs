@@ -23,6 +23,23 @@ pub struct LoweredErmPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredPprHole {
+    pub hole_id: String,
+    pub fn_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoweredPprPage {
+    pub base_fn_name: String,
+    pub is_pure_static: bool,
+    pub requires_full_ssr: bool,
+    pub shell_html: Option<String>,
+    pub er_source: Option<String>,
+    pub holes: Vec<LoweredPprHole>,
+    pub uses_client_runtime: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ErTemplateNode {
     Static(String),
     Expr {
@@ -61,6 +78,22 @@ export fn __erm_to_str(val) {
     return ""
   }
   return "" + val
+}
+"#
+}
+
+/// Returns shared Eronom runtime helper functions for PPR streaming hole chunks.
+pub fn shared_er_ppr_helpers() -> &'static str {
+    r#"export fn __erm_ppr_chunk(id, frag) {
+  let cid = ""
+  if (id != null) {
+    cid = "" + id
+  }
+  let body = ""
+  if (frag != null) {
+    body = "" + frag
+  }
+  return "<template data-erm-hole-content=\"" + cid + "\">" + body + "</template><script>(function()\{var h=document.querySelector('[data-erm-hole=\"" + cid + "\"]');var t=document.querySelector('template[data-erm-hole-content=\"" + cid + "\"]');if(h&&t)\{h.replaceWith(t.content);t.remove();\}var s=document.currentScript;if(s)s.remove();\})()</script>"
 }
 "#
 }
@@ -641,18 +674,331 @@ pub(crate) fn emit_nodes_push_statements(
     }
 }
 
-/// Lowers an `.erm` page (with layout, components, scoped CSS, directives, and expressions) into
-/// a self-contained Eronom `.er` builder module suitable for Cranelift AOT compilation.
-pub fn compile_erm_to_er_builder(
+struct PreparedErmTemplate {
+    server_blocks: Vec<String>,
+    server_stmts: Vec<String>,
+    full_template: String,
+    uses_client_runtime: bool,
+}
+
+enum PprTemplateSegment {
+    Outer(String),
+    Hole { fallback: String, body: String },
+}
+
+fn find_loading_tag_open(src: &str, pos: usize) -> Option<usize> {
+    if src[pos..].starts_with("<Loading") {
+        let next = src.as_bytes().get(pos + 8).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(8);
+        }
+    }
+    if src[pos..].starts_with("<Suspense") {
+        let next = src.as_bytes().get(pos + 9).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(9);
+        }
+    }
+    None
+}
+
+fn find_loading_tag_close(src: &str, pos: usize) -> Option<usize> {
+    let prefix_len = if src[pos..].starts_with("</Loading") {
+        9
+    } else if src[pos..].starts_with("</Suspense") {
+        10
+    } else {
+        return None;
+    };
+    let mut k = pos + prefix_len;
+    let bytes = src.as_bytes();
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if bytes.get(k) == Some(&b'>') {
+        Some(k + 1)
+    } else {
+        None
+    }
+}
+
+fn scan_tag_open_end_balanced(src: &str, attr_start: usize) -> Option<(usize, bool)> {
+    let bytes = src.as_bytes();
+    let mut i = attr_start;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(close_rel) = find_matching_close_brace(&src[i + 1..]) {
+                i = i + 1 + close_rel + 1;
+                continue;
+            }
+        }
+        if b == b'>' {
+            let trimmed_before = src[attr_start..i].trim_end();
+            let self_closing = trimmed_before.ends_with('/');
+            return Some((i + 1, self_closing));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_loading_fallback_attr(attrs: &str) -> String {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(close_rel) = find_matching_close_brace(&attrs[i + 1..]) {
+                i = i + 1 + close_rel + 1;
+                continue;
+            }
+        }
+        let prev_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if prev_boundary && attrs[i..].starts_with("fallback") {
+            let mut p = i + 8;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b'=') {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if bytes.get(p) == Some(&b'{') {
+                    if let Some(close_rel) = find_matching_close_brace(&attrs[p + 1..]) {
+                        return attrs[p + 1..p + 1 + close_rel].trim().to_string();
+                    }
+                } else if matches!(bytes.get(p), Some(b'"' | b'\'')) {
+                    let q = bytes[p];
+                    let val_start = p + 1;
+                    let mut val_end = val_start;
+                    while val_end < bytes.len() && bytes[val_end] != q {
+                        if bytes[val_end] == b'\\' && val_end + 1 < bytes.len() {
+                            val_end += 2;
+                        } else {
+                            val_end += 1;
+                        }
+                    }
+                    return attrs[val_start..val_end].trim().to_string();
+                }
+            }
+        }
+        i += 1;
+    }
+    "<div class=\"erm-loading\">Loading...</div>".to_string()
+}
+
+fn transform_loading_boundaries(src: &str, unwrap_only: bool) -> String {
+    let ranges = ScriptStyleRanges::new(src);
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut last = 0usize;
+
+    while i < bytes.len() {
+        if let Some(skip_to) = ranges.get_skip_pos(i) {
+            i = skip_to;
+            continue;
+        }
+        if src[i..].starts_with("<!--") {
+            i = src[i..]
+                .find("-->")
+                .map(|rel| i + rel + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if let Some(tag_len) = find_loading_tag_open(src, i) {
+            if let Some((open_end, self_closing)) = scan_tag_open_end_balanced(src, i + tag_len) {
+                if self_closing {
+                    i = open_end;
+                    continue;
+                }
+                let attrs_slice = &src[i + tag_len..open_end - 1];
+                let fallback = extract_loading_fallback_attr(attrs_slice);
+
+                let mut depth = 1usize;
+                let mut scan = open_end;
+                let mut close_tag_start = None;
+                let mut close_tag_end = None;
+
+                while scan < bytes.len() {
+                    if let Some(skip_to) = ranges.get_skip_pos(scan) {
+                        scan = skip_to;
+                        continue;
+                    }
+                    if src[scan..].starts_with("<!--") {
+                        scan = src[scan..]
+                            .find("-->")
+                            .map(|rel| scan + rel + 3)
+                            .unwrap_or(bytes.len());
+                        continue;
+                    }
+                    if let Some(nested_len) = find_loading_tag_open(src, scan) {
+                        if let Some((nested_end, nested_self)) =
+                            scan_tag_open_end_balanced(src, scan + nested_len)
+                        {
+                            if !nested_self {
+                                depth += 1;
+                            }
+                            scan = nested_end;
+                            continue;
+                        }
+                    }
+                    if let Some(c_end) = find_loading_tag_close(src, scan) {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_tag_start = Some(scan);
+                            close_tag_end = Some(c_end);
+                            break;
+                        }
+                        scan = c_end;
+                        continue;
+                    }
+                    let ch_len = src[scan..].chars().next().map_or(1, |c| c.len_utf8());
+                    scan += ch_len;
+                }
+
+                if let (Some(inner_end), Some(full_end)) = (close_tag_start, close_tag_end) {
+                    out.push_str(&src[last..i]);
+                    let unwrapped_inner = transform_loading_boundaries(&src[open_end..inner_end], true);
+                    if unwrap_only {
+                        out.push_str(&unwrapped_inner);
+                    } else {
+                        out.push_str("<erm-ppr-hole><erm-ppr-fallback>");
+                        out.push_str(&fallback);
+                        out.push_str("</erm-ppr-fallback><erm-ppr-body>");
+                        out.push_str(&unwrapped_inner);
+                        out.push_str("</erm-ppr-body></erm-ppr-hole>");
+                    }
+                    last = full_end;
+                    i = full_end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = src[i..].chars().next().map_or(1, |c| c.len_utf8());
+        i += ch_len;
+    }
+
+    out.push_str(&src[last..]);
+    out
+}
+
+fn find_synthetic_open_tag_end(s: &str, from: usize, tag_prefix: &str) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while let Some(rel) = s[pos..].find(tag_prefix) {
+        let start = pos + rel;
+        let after = start + tag_prefix.len();
+        let next = s.as_bytes().get(after).copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            if let Some(gt_rel) = s[after..].find('>') {
+                return Some((start, after + gt_rel + 1));
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+fn split_ppr_template_holes(html: &str) -> Vec<PprTemplateSegment> {
+    let mut segments = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some((hole_start, after_hole_open)) =
+        find_synthetic_open_tag_end(html, cursor, "<erm-ppr-hole")
+    {
+        let Some((_fb_start, after_fb_open)) =
+            find_synthetic_open_tag_end(html, after_hole_open, "<erm-ppr-fallback")
+        else {
+            break;
+        };
+        let Some(fb_close_rel) = html[after_fb_open..].find("</erm-ppr-fallback>") else {
+            break;
+        };
+        let fb_end = after_fb_open + fb_close_rel;
+        let after_fb_close = fb_end + "</erm-ppr-fallback>".len();
+
+        let Some((_body_start, after_body_open)) =
+            find_synthetic_open_tag_end(html, after_fb_close, "<erm-ppr-body")
+        else {
+            break;
+        };
+        let Some(body_close_rel) = html[after_body_open..].find("</erm-ppr-body>") else {
+            break;
+        };
+        let body_end = after_body_open + body_close_rel;
+        let after_body_close = body_end + "</erm-ppr-body>".len();
+
+        let Some(hole_close_rel) = html[after_body_close..].find("</erm-ppr-hole>") else {
+            break;
+        };
+        let after_hole_close = after_body_close + hole_close_rel + "</erm-ppr-hole>".len();
+
+        if hole_start > cursor {
+            segments.push(PprTemplateSegment::Outer(html[cursor..hole_start].to_string()));
+        }
+        segments.push(PprTemplateSegment::Hole {
+            fallback: html[after_fb_open..fb_end].to_string(),
+            body: html[after_body_open..body_end].to_string(),
+        });
+        cursor = after_hole_close;
+    }
+
+    if cursor < html.len() {
+        segments.push(PprTemplateSegment::Outer(html[cursor..].to_string()));
+    }
+    segments
+}
+
+fn prepare_erm_for_er_lowering(
     file_path: &str,
     content: &str,
-    fn_name: &str,
     is_prod: bool,
-    include_helpers: bool,
-) -> anyhow::Result<LoweredErmPage> {
+    rewrite_loading_holes: bool,
+) -> anyhow::Result<PreparedErmTemplate> {
     let cleaned = strip_template_comments(content);
     let (server_blocks, client_template_raw) = extract_server_script_blocks(&cleaned);
-    let preprocessed = preprocess_erm_template(&client_template_raw)?;
+    let staged_raw = if rewrite_loading_holes {
+        transform_loading_boundaries(&client_template_raw, false)
+    } else {
+        client_template_raw
+    };
+    let preprocessed = preprocess_erm_template(&staged_raw)?;
     validate_template_directives(&preprocessed, file_path)?;
 
     let server_stmts = collect_server_script_lines(&server_blocks, &preprocessed);
@@ -848,9 +1194,67 @@ pub fn compile_erm_to_er_builder(
         is_prod,
     );
     let full_template = wrap_html_document_shell(clean_html, &style_assets, &script_assets, is_prod);
-    let nodes = parse_er_template_nodes(&full_template);
 
-    let is_pure_static = server_blocks.is_empty()
+    Ok(PreparedErmTemplate {
+        server_blocks,
+        server_stmts,
+        full_template,
+        uses_client_runtime,
+    })
+}
+
+fn split_top_level_server_imports(server_stmts: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut imports = Vec::new();
+    let mut body = Vec::new();
+    for stmt in server_stmts {
+        if stmt.trim_start().starts_with("import ") {
+            if !imports.contains(stmt) {
+                imports.push(stmt.clone());
+            }
+        } else {
+            body.push(stmt.clone());
+        }
+    }
+    (imports, body)
+}
+
+fn append_er_builder_fn(
+    out: &mut String,
+    fn_name: &str,
+    body_stmts: &[String],
+    nodes: &[ErTemplateNode],
+    static_literal: Option<&str>,
+) {
+    out.push_str(&format!("export fn {}(c) {{\n", fn_name));
+    for stmt in body_stmts {
+        out.push_str(&format!("  {}\n", stmt));
+    }
+    if let Some(html_literal) = static_literal {
+        out.push_str(&format!(
+            "  return {}\n}}\n",
+            escape_er_string_literal(html_literal)
+        ));
+    } else {
+        out.push_str("  let __erm_buf = []\n");
+        let mut loop_counter = 0usize;
+        emit_nodes_push_statements(nodes, "__erm_buf", "  ", &mut loop_counter, out);
+        out.push_str("  return __erm_buf.join(\"\")\n}\n");
+    }
+}
+
+/// Lowers an `.erm` page (with layout, components, scoped CSS, directives, and expressions) into
+/// a self-contained Eronom `.er` builder module suitable for Cranelift AOT compilation.
+pub fn compile_erm_to_er_builder(
+    file_path: &str,
+    content: &str,
+    fn_name: &str,
+    is_prod: bool,
+    include_helpers: bool,
+) -> anyhow::Result<LoweredErmPage> {
+    let prepared = prepare_erm_for_er_lowering(file_path, content, is_prod, false)?;
+    let nodes = parse_er_template_nodes(&prepared.full_template);
+
+    let is_pure_static = prepared.server_blocks.is_empty()
         && matches!(nodes.as_slice(), [] | [ErTemplateNode::Static(_)]);
     let static_html = if is_pure_static {
         match nodes.as_slice() {
@@ -862,6 +1266,7 @@ pub fn compile_erm_to_er_builder(
         None
     };
 
+    let (top_imports, body_stmts) = split_top_level_server_imports(&prepared.server_stmts);
     let mut er_source = String::new();
     if include_helpers {
         er_source.push_str(shared_er_html_helpers());
@@ -869,29 +1274,144 @@ pub fn compile_erm_to_er_builder(
     } else {
         er_source.push_str("import { __erm_escape_html, __erm_to_str } from \"./_helpers.er\"\n\n");
     }
-
-    er_source.push_str(&format!("export fn {}(c) {{\n", fn_name));
-    for stmt in &server_stmts {
-        er_source.push_str(&format!("  {}\n", stmt));
+    for imp in &top_imports {
+        er_source.push_str(imp);
+        er_source.push('\n');
+    }
+    if !top_imports.is_empty() {
+        er_source.push('\n');
     }
 
-    if let Some(ref html_literal) = static_html {
-        er_source.push_str(&format!(
-            "  return {}\n}}\n",
-            escape_er_string_literal(html_literal)
-        ));
-    } else {
-        er_source.push_str("  let __erm_buf = []\n");
-        let mut loop_counter = 0usize;
-        emit_nodes_push_statements(&nodes, "__erm_buf", "  ", &mut loop_counter, &mut er_source);
-        er_source.push_str("  return __erm_buf.join(\"\")\n}\n");
-    }
+    append_er_builder_fn(
+        &mut er_source,
+        fn_name,
+        &body_stmts,
+        &nodes,
+        static_html.as_deref(),
+    );
 
     Ok(LoweredErmPage {
         fn_name: fn_name.to_string(),
         er_source,
         is_pure_static,
         static_html,
-        uses_client_runtime,
+        uses_client_runtime: prepared.uses_client_runtime,
+    })
+}
+
+/// Partitions an `.erm` page for Partial Prerendering (PPR), producing a static HTML shell with
+/// fallback `<div data-erm-hole="N">` markers and `.er` dynamic hole builder functions for `app.eraot`.
+/// Purely static `<Loading>` boundaries are folded directly into the shell at build time.
+pub fn compile_erm_to_ppr_page(
+    file_path: &str,
+    content: &str,
+    fn_name: &str,
+    is_prod: bool,
+    include_helpers: bool,
+) -> anyhow::Result<LoweredPprPage> {
+    let prepared = prepare_erm_for_er_lowering(file_path, content, is_prod, true)?;
+    let segments = split_ppr_template_holes(&prepared.full_template);
+
+    let outer_has_dynamic = segments.iter().any(|seg| match seg {
+        PprTemplateSegment::Outer(html) => parse_er_template_nodes(html)
+            .iter()
+            .any(|node| !matches!(node, ErTemplateNode::Static(_))),
+        PprTemplateSegment::Hole { .. } => false,
+    });
+
+    if outer_has_dynamic {
+        let ssr = compile_erm_to_er_builder(file_path, content, fn_name, is_prod, include_helpers)?;
+        let hole_fn = ssr.fn_name.clone();
+        return Ok(LoweredPprPage {
+            base_fn_name: fn_name.to_string(),
+            is_pure_static: false,
+            requires_full_ssr: true,
+            shell_html: None,
+            er_source: Some(ssr.er_source),
+            holes: vec![LoweredPprHole {
+                hole_id: String::new(),
+                fn_name: hole_fn,
+            }],
+            uses_client_runtime: ssr.uses_client_runtime,
+        });
+    }
+
+    let mut shell_html = String::with_capacity(prepared.full_template.len());
+    let mut holes: Vec<LoweredPprHole> = Vec::new();
+    let mut hole_defs: Vec<(String, Vec<ErTemplateNode>)> = Vec::new();
+
+    for seg in segments {
+        match seg {
+            PprTemplateSegment::Outer(html) => shell_html.push_str(&html),
+            PprTemplateSegment::Hole { fallback, body } => {
+                let body_nodes = parse_er_template_nodes(&body);
+                let hole_is_dynamic = body_nodes
+                    .iter()
+                    .any(|n| !matches!(n, ErTemplateNode::Static(_)));
+                if !hole_is_dynamic {
+                    // Purely static <Loading> content evaluates directly into the shell at build time.
+                    shell_html.push_str(&body);
+                } else {
+                    let hole_id = holes.len().to_string();
+                    let hole_fn = format!("{}_hole_{}", fn_name, hole_id);
+                    shell_html.push_str(&format!(
+                        "<div data-erm-hole=\"{}\">{}</div>",
+                        hole_id, fallback
+                    ));
+                    holes.push(LoweredPprHole {
+                        hole_id,
+                        fn_name: hole_fn.clone(),
+                    });
+                    hole_defs.push((hole_fn, body_nodes));
+                }
+            }
+        }
+    }
+
+    if holes.is_empty() {
+        return Ok(LoweredPprPage {
+            base_fn_name: fn_name.to_string(),
+            is_pure_static: true,
+            requires_full_ssr: false,
+            shell_html: Some(shell_html),
+            er_source: None,
+            holes,
+            uses_client_runtime: prepared.uses_client_runtime,
+        });
+    }
+
+    let (top_imports, body_stmts) = split_top_level_server_imports(&prepared.server_stmts);
+    let mut er_source = String::new();
+    if include_helpers {
+        er_source.push_str(shared_er_html_helpers());
+        er_source.push('\n');
+        er_source.push_str(shared_er_ppr_helpers());
+        er_source.push('\n');
+    } else {
+        er_source.push_str("import { __erm_escape_html, __erm_to_str } from \"./_helpers.er\"\n\n");
+    }
+    for imp in &top_imports {
+        er_source.push_str(imp);
+        er_source.push('\n');
+    }
+    if !top_imports.is_empty() {
+        er_source.push('\n');
+    }
+
+    for (idx, (hole_fn, body_nodes)) in hole_defs.iter().enumerate() {
+        if idx > 0 {
+            er_source.push('\n');
+        }
+        append_er_builder_fn(&mut er_source, hole_fn, &body_stmts, body_nodes, None);
+    }
+
+    Ok(LoweredPprPage {
+        base_fn_name: fn_name.to_string(),
+        is_pure_static: false,
+        requires_full_ssr: false,
+        shell_html: Some(shell_html),
+        er_source: Some(er_source),
+        holes,
+        uses_client_runtime: prepared.uses_client_runtime,
     })
 }

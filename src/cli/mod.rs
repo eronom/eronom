@@ -912,5 +912,161 @@ mod tests {
             leak_eraot
         );
     }
+
+    #[test]
+    fn test_build_project_ppr_external_bundle_streaming_http_e2e() {
+        let Some(bins) = find_debug_external_test_bins() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_ext_ppr_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        std::fs::create_dir_all(proj_dir.join("app/pages")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        std::fs::write(
+            proj_dir.join("eronom.toml"),
+            format!("[server]\nport = {}\n", port),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<script server>\nlet title = c.req.query.deal || \"DefaultDeal\";\nlet badges = [\"Flash\", \"Verified\"];\n</script>\n<header><h1>PPR Shell Banner</h1></header>\n<Loading fallback={<div class=\"skeleton\">Loading deals...</div>}>\n  <div class=\"deal-card\"><h3>Deal: {title}</h3><ul>@for b in badges {<li>{b}</li>}</ul></div>\n</Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/about.erm"),
+            "<h1>About PPR</h1>\n<Loading fallback={<span>ShouldNotRemain</span>}><p>Static Block Folded</p></Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, ppr: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&bins.eronom)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--ppr")
+            .arg("--cranelift")
+            .arg("--external")
+            .arg("-o")
+            .arg(&dist_dir)
+            .env("ERONOM_CRANELIFT_PATH", &bins.clif)
+            .env("ERONOM_HTTP_PLAIN_STUB_PATH", &bins.http_plain)
+            .output()
+            .expect("run eronom build --ppr --cranelift --external");
+        assert!(
+            build_out.status.success(),
+            "CLI PPR build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let bin_path = dist_dir.join(if cfg!(windows) {
+            "ermproject.exe"
+        } else {
+            "ermproject"
+        });
+        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
+        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
+        assert_dir_has_no_source_scripts(&dist_dir);
+
+        let shell_disk = std::fs::read_to_string(dist_dir.join("app/pages/index.html")).unwrap();
+        assert!(shell_disk.contains("PPR Shell Banner"));
+        assert!(shell_disk.contains("data-erm-hole=\"0\""));
+        assert!(shell_disk.contains("Loading deals..."));
+
+        let about_disk = std::fs::read_to_string(dist_dir.join("app/pages/about.html")).unwrap();
+        assert!(about_disk.contains("Static Block Folded"));
+        assert!(!about_disk.contains("ShouldNotRemain"));
+
+        let mut srv = Command::new(&bin_path)
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dist/ermproject");
+
+        let home = send_http_with_retry(
+            port,
+            b"GET /?deal=<Turbo>&v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let about = send_http_with_retry(
+            port,
+            b"GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ping = send_http_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let leak_eraot = send_http_with_retry(
+            port,
+            b"GET /app.eraot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home = home.expect("GET / response");
+        let about = about.expect("GET /about response");
+        let ping = ping.expect("GET /api/ping response");
+        let leak_eraot = leak_eraot.expect("GET /app.eraot response");
+
+        let home_lower = home.to_ascii_lowercase();
+        assert!(
+            home.contains("200")
+                && home_lower.contains("transfer-encoding: chunked")
+                && home.contains("PPR Shell Banner")
+                && home.contains("data-erm-hole=\"0\"")
+                && home.contains("Loading deals...")
+                && home.contains("<template data-erm-hole-content=\"0\">")
+                && home.contains("Deal: &lt;Turbo&gt;")
+                && home.contains("Flash</li>")
+                && home.contains("Verified</li>")
+                && home.contains("</body></html>"),
+            "GET / chunked PPR response:\n{}\nstderr: {}",
+            home,
+            stderr
+        );
+        let shell_pos = home.find("data-erm-hole=\"0\"").unwrap();
+        let hole_pos = home.find("<template data-erm-hole-content=\"0\">").unwrap();
+        let close_pos = home.rfind("</body></html>").unwrap();
+        assert!(
+            shell_pos < hole_pos && hole_pos < close_pos,
+            "Expected shell -> hole template -> closing tags order in:\n{}",
+            home
+        );
+        assert!(
+            about.contains("200")
+                && about.contains("Static Block Folded")
+                && !about.contains("ShouldNotRemain"),
+            "GET /about response: {}\nstderr: {}",
+            about,
+            stderr
+        );
+        assert!(
+            ping.contains("200") && ping.contains("\"ppr\":true"),
+            "GET /api/ping response: {}\nstderr: {}",
+            ping,
+            stderr
+        );
+        assert!(
+            leak_eraot.contains("404"),
+            "app.eraot must not be exposed: {}",
+            leak_eraot
+        );
+    }
 }
 

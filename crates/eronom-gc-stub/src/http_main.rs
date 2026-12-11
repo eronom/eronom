@@ -16,7 +16,10 @@ use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
 use eronom_net::natives::resolve_net_stdlib_global;
-use eronom_net::{er_clif_aot_serve, er_clif_aot_write_response, er_http_create_timer};
+use eronom_net::{
+    er_clif_aot_begin_stream, er_clif_aot_end_stream, er_clif_aot_serve, er_clif_aot_write_chunk,
+    er_clif_aot_write_response, er_http_create_timer,
+};
 
 #[global_allocator]
 static GLOBAL: eronom_core::alloc::MiMalloc = eronom_core::alloc::MiMalloc;
@@ -34,6 +37,9 @@ struct AotResponseState {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     finished: bool,
+    stream_started: bool,
+    stream_ended: bool,
+    res_token: usize,
 }
 
 impl AotResponseState {
@@ -42,6 +48,9 @@ impl AotResponseState {
         self.headers.clear();
         self.body = None;
         self.finished = false;
+        self.stream_started = false;
+        self.stream_ended = false;
+        self.res_token = 0;
     }
 }
 
@@ -360,8 +369,159 @@ fn native_context_serve_static(args: Vec<Value>) -> Value {
     Value::null()
 }
 
+fn ensure_aot_stream_started(status_opt: Option<i32>, content_type_opt: Option<&str>) -> Option<*mut c_void> {
+    let (already_started, already_ended, token_ptr, status, header_pairs) = ACTIVE_AOT_RESP.with(|r| {
+        let mut resp = r.borrow_mut();
+        if resp.stream_ended || (resp.finished && !resp.stream_started) {
+            return (resp.stream_started, true, std::ptr::null_mut(), 200, Vec::new());
+        }
+        if resp.stream_started {
+            return (true, false, resp.res_token as *mut c_void, 200, Vec::new());
+        }
+        if let Some(st) = status_opt {
+            resp.status = Some(st);
+        }
+        if let Some(ct) = content_type_opt {
+            if !ct.is_empty() && !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                resp.headers.push(("content-type".to_string(), ct.to_string()));
+            }
+        } else if !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            resp.headers.push(("content-type".to_string(), "text/html; charset=utf-8".to_string()));
+        }
+        let st = resp.status.unwrap_or(200);
+        let hdrs = resp.headers.clone();
+        let tok = resp.res_token as *mut c_void;
+        resp.stream_started = true;
+        resp.finished = true;
+        (false, false, tok, st, hdrs)
+    });
+    if already_ended || token_ptr.is_null() {
+        return None;
+    }
+    if already_started {
+        return Some(token_ptr);
+    }
+    let key_ptrs: Vec<*const c_char> = header_pairs.iter().map(|(k, _)| k.as_ptr() as *const c_char).collect();
+    let key_lens: Vec<usize> = header_pairs.iter().map(|(k, _)| k.len()).collect();
+    let val_ptrs: Vec<*const c_char> = header_pairs.iter().map(|(_, v)| v.as_ptr() as *const c_char).collect();
+    let val_lens: Vec<usize> = header_pairs.iter().map(|(_, v)| v.len()).collect();
+    let ok = unsafe {
+        er_clif_aot_begin_stream(
+            token_ptr,
+            status,
+            key_ptrs.as_ptr(),
+            key_lens.as_ptr(),
+            val_ptrs.as_ptr(),
+            val_lens.as_ptr(),
+            header_pairs.len(),
+        )
+    };
+    if ok { Some(token_ptr) } else { None }
+}
+
+fn value_as_bytes(val: Value) -> Vec<u8> {
+    if val.is_null() {
+        Vec::new()
+    } else if let Some(s) = val.as_str() {
+        s.as_bytes().to_vec()
+    } else {
+        val.to_string().into_bytes()
+    }
+}
+
+fn slice_shell_closing_tags(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    const HTML_CLOSE: &[u8] = b"</html>";
+    const BODY_CLOSE: &[u8] = b"</body>";
+    if end >= HTML_CLOSE.len() && bytes[end - HTML_CLOSE.len()..end].eq_ignore_ascii_case(HTML_CLOSE) {
+        let mut before_html = end - HTML_CLOSE.len();
+        while before_html > 0 && bytes[before_html - 1].is_ascii_whitespace() {
+            before_html -= 1;
+        }
+        if before_html >= BODY_CLOSE.len()
+            && bytes[before_html - BODY_CLOSE.len()..before_html].eq_ignore_ascii_case(BODY_CLOSE)
+        {
+            let split = before_html - BODY_CLOSE.len();
+            return (&bytes[..split], &bytes[split..]);
+        }
+    }
+    (bytes, b"")
+}
+
+fn native_context_stream_start(args: Vec<Value>) -> Value {
+    let mut status_opt = None;
+    let mut ct_storage: Option<String> = None;
+    if let Some(&first) = args.first() {
+        if first.is_number() {
+            let n = first.as_number() as i32;
+            if n > 0 {
+                status_opt = Some(n);
+            }
+            if let Some(ct) = args.get(1).and_then(|v| v.as_str()) {
+                ct_storage = Some(ct.to_string());
+            }
+        } else if let Some(ct) = first.as_str() {
+            ct_storage = Some(ct.to_string());
+        }
+    }
+    let ok = ensure_aot_stream_started(status_opt, ct_storage.as_deref()).is_some();
+    Value::boolean(ok)
+}
+
+fn native_context_stream_write(args: Vec<Value>) -> Value {
+    let Some(tok) = ensure_aot_stream_started(None, None) else {
+        return Value::boolean(false);
+    };
+    let Some(&chunk_val) = args.first() else {
+        return Value::boolean(true);
+    };
+    let bytes = value_as_bytes(chunk_val);
+    if bytes.is_empty() {
+        return Value::boolean(true);
+    }
+    let ok = unsafe { er_clif_aot_write_chunk(tok, bytes.as_ptr() as *const c_char, bytes.len()) };
+    Value::boolean(ok)
+}
+
+fn native_context_stream_shell(args: Vec<Value>) -> Value {
+    let Some(path_str) = args.first().and_then(|v| v.as_str()) else {
+        return Value(intern_rust_str(""));
+    };
+    let Some(resolved) = resolve_safe_static_path(path_str) else {
+        return Value(intern_rust_str(""));
+    };
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return Value(intern_rust_str(""));
+    };
+    let (prefix, tail) = slice_shell_closing_tags(&bytes);
+    if let Some(tok) = ensure_aot_stream_started(None, Some("text/html; charset=utf-8")) {
+        if !prefix.is_empty() {
+            let _ = unsafe { er_clif_aot_write_chunk(tok, prefix.as_ptr() as *const c_char, prefix.len()) };
+        }
+    }
+    let tail_str = std::str::from_utf8(tail).unwrap_or("</body></html>");
+    Value::string(get_or_create_string(tail_str))
+}
+
+fn native_context_stream_end(args: Vec<Value>) -> Value {
+    let Some(tok) = ensure_aot_stream_started(None, None) else {
+        return Value::boolean(false);
+    };
+    let bytes = args.first().copied().map(value_as_bytes).unwrap_or_default();
+    let ok = unsafe { er_clif_aot_end_stream(tok, bytes.as_ptr() as *const c_char, bytes.len()) };
+    ACTIVE_AOT_RESP.with(|r| {
+        let mut resp = r.borrow_mut();
+        resp.stream_ended = true;
+        resp.finished = true;
+    });
+    Value::boolean(ok)
+}
+
 fn build_res_object() -> u64 {
-    let kv: [u64; 30] = [
+    let kv: [u64; 38] = [
         intern_rust_str("status"),
         Value::native_function(native_res_status).0,
         intern_rust_str("setStatus"),
@@ -392,8 +552,16 @@ fn build_res_object() -> u64 {
         Value::native_function(native_context_serve_static).0,
         intern_rust_str("serveStatic"),
         Value::native_function(native_context_serve_static).0,
+        intern_rust_str("streamStart"),
+        Value::native_function(native_context_stream_start).0,
+        intern_rust_str("streamWrite"),
+        Value::native_function(native_context_stream_write).0,
+        intern_rust_str("streamShell"),
+        Value::native_function(native_context_stream_shell).0,
+        intern_rust_str("streamEnd"),
+        Value::native_function(native_context_stream_end).0,
     ];
-    er_aot_make_object(kv.as_ptr(), 15)
+    er_aot_make_object(kv.as_ptr(), 19)
 }
 
 fn build_request_context(
@@ -519,7 +687,7 @@ fn build_request_context(
     let res_obj = build_res_object();
     unsafe { std::ptr::write_volatile(&mut ctx_roots[5], res_obj) };
 
-    let ctx_kv: [u64; 34] = [
+    let ctx_kv: [u64; 42] = [
         intern_rust_str("req"),
         req_obj,
         intern_rust_str("res"),
@@ -554,8 +722,16 @@ fn build_request_context(
         Value::native_function(native_context_serve_static).0,
         intern_rust_str("serveStatic"),
         Value::native_function(native_context_serve_static).0,
+        intern_rust_str("streamStart"),
+        Value::native_function(native_context_stream_start).0,
+        intern_rust_str("streamWrite"),
+        Value::native_function(native_context_stream_write).0,
+        intern_rust_str("streamShell"),
+        Value::native_function(native_context_stream_shell).0,
+        intern_rust_str("streamEnd"),
+        Value::native_function(native_context_stream_end).0,
     ];
-    let ctx_val = er_aot_make_object(ctx_kv.as_ptr(), 17);
+    let ctx_val = er_aot_make_object(ctx_kv.as_ptr(), 21);
     er_aot_pop_roots();
     ctx_val
 }
@@ -620,7 +796,11 @@ extern "C" fn aot_http_request_handler(
     let headers_raw = unsafe { raw_str(headers_ptr, headers_len) };
     let body = unsafe { raw_str(body_ptr, body_len) };
 
-    ACTIVE_AOT_RESP.with(|r| r.borrow_mut().reset());
+    ACTIVE_AOT_RESP.with(|r| {
+        let mut resp = r.borrow_mut();
+        resp.reset();
+        resp.res_token = res_token as usize;
+    });
 
     let mut frame_roots = [Value::null().0; 5];
     frame_roots[0] = fetch_val;
@@ -633,6 +813,23 @@ extern "C" fn aot_http_request_handler(
     let call_args = [ctx_val, srv_val];
     let ret_val = er_aot_call_value(fetch_val, call_args.as_ptr(), 2);
     unsafe { std::ptr::write_volatile(&mut frame_roots[2], ret_val) };
+
+    let (stream_started, stream_ended, stream_tok) = ACTIVE_AOT_RESP.with(|r| {
+        let resp = r.borrow();
+        (resp.stream_started, resp.stream_ended, resp.res_token)
+    });
+    if stream_started {
+        if !stream_ended && stream_tok != 0 {
+            unsafe {
+                er_clif_aot_end_stream(stream_tok as *mut c_void, std::ptr::null(), 0);
+            }
+        }
+        ACTIVE_AOT_RESP.with(|r| r.borrow_mut().reset());
+        er_aot_pop_roots();
+        er_aot_tick_event_loop();
+        er_aot_gc_safepoint();
+        return;
+    }
 
     let mut status: i32 = 200;
     let mut header_pairs: Vec<(String, String)> = Vec::new();
@@ -730,6 +927,7 @@ extern "C" fn aot_http_request_handler(
         );
     }
 
+    ACTIVE_AOT_RESP.with(|r| r.borrow_mut().reset());
     er_aot_pop_roots();
     er_aot_tick_event_loop();
     er_aot_gc_safepoint();
@@ -799,4 +997,22 @@ pub fn run_http_stub() {
 #[allow(dead_code)]
 fn main() {
     run_http_stub();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slice_shell_closing_tags;
+
+    #[test]
+    fn test_slice_shell_closing_tags_splits_case_insensitive_end() {
+        let html = b"<!DOCTYPE html><html><body><h1>Shell</h1></BODY>\n</html>\n";
+        let (prefix, tail) = slice_shell_closing_tags(html);
+        assert_eq!(prefix, b"<!DOCTYPE html><html><body><h1>Shell</h1>");
+        assert_eq!(tail, b"</BODY>\n</html>\n");
+
+        let no_tail = b"<div>Fragment Only</div>";
+        let (p2, t2) = slice_shell_closing_tags(no_tail);
+        assert_eq!(p2, no_tail);
+        assert!(t2.is_empty());
+    }
 }

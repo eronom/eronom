@@ -82,6 +82,28 @@ unsafe extern "C" {
         body_len: usize,
     );
 
+    pub fn er_clif_aot_begin_stream(
+        token_ptr: *mut c_void,
+        status: i32,
+        header_keys: *const *const c_char,
+        header_key_lens: *const usize,
+        header_vals: *const *const c_char,
+        header_val_lens: *const usize,
+        header_count: usize,
+    ) -> bool;
+
+    pub fn er_clif_aot_write_chunk(
+        token_ptr: *mut c_void,
+        data: *const c_char,
+        data_len: usize,
+    ) -> bool;
+
+    pub fn er_clif_aot_end_stream(
+        token_ptr: *mut c_void,
+        data: *const c_char,
+        data_len: usize,
+    ) -> bool;
+
     pub fn er_clif_aot_serve(
         port: i32,
         handler: extern "C" fn(

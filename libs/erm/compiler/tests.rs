@@ -1851,6 +1851,53 @@ fn test_compile_erm_to_er_builder_static_elision_and_pure_return() {
     assert!(!stmts.is_empty());
 }
 
+fn eval_er_test_string_array(check_script: &str, tag: &str) -> Vec<String> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("eronom_lower_er_{}_{}", tag, unique));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let mut vm = crate::vm::execute::VM::new();
+    vm.register_global(
+        "arrayLen",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_len),
+    );
+    vm.register_global(
+        "arrayPush",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_push),
+    );
+    crate::vm::er_http::register_eronom_file_api(&mut vm).unwrap();
+
+    let check_file = temp_dir.join("check.er");
+    std::fs::write(&check_file, check_script).unwrap();
+    let stmts = crate::frontend::parse_and_resolve_imports(&check_file)
+        .expect("Lowered .er module + driver must parse cleanly");
+    let func = crate::vm::compiler::Compiler::new()
+        .compile(&stmts)
+        .expect("Lowered .er module must compile cleanly");
+    let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Function(Box::new(func)));
+    vm.run_function_ptr(ptr).expect("VM run failed");
+
+    let res_val = *vm
+        .get_global("__test_result")
+        .expect("__test_result global missing");
+    assert!(res_val.is_array());
+    let out = unsafe {
+        if let crate::vm::gc::GcData::Array(ref arr) = (*res_val.as_gc_ptr()).data {
+            arr.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        } else {
+            panic!("Expected array result");
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    out
+}
+
 #[test]
 fn test_compile_erm_to_er_builder_dynamic_if_for_escape_and_execution() {
     let content = r#"
@@ -1903,24 +1950,6 @@ fn test_compile_erm_to_er_builder_dynamic_if_for_escape_and_execution() {
     assert!(lowered.er_source.contains("__erm_escape_html(role)"));
     assert!(lowered.er_source.contains("__erm_escape_html(clicks)"));
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let temp_dir = std::env::temp_dir().join(format!("eronom_lower_er_test_{}", unique));
-    std::fs::create_dir_all(&temp_dir).unwrap();
-
-    let mut vm = crate::vm::execute::VM::new();
-    vm.register_global(
-        "arrayLen",
-        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_len),
-    );
-    vm.register_global(
-        "arrayPush",
-        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_push),
-    );
-    crate::vm::er_http::register_eronom_file_api(&mut vm).unwrap();
-
     let check_script = format!(
         r#"{}
 let out1 = render_page_dashboard({{
@@ -1939,32 +1968,9 @@ export let __test_result = [out1, out2]
 "#,
         lowered.er_source
     );
-    let check_file = temp_dir.join("dashboard_check.er");
-    std::fs::write(&check_file, &check_script).unwrap();
-    let stmts = crate::frontend::parse_and_resolve_imports(&check_file)
-        .expect("Lowered dynamic .er module + driver must parse cleanly");
-    let func = crate::vm::compiler::Compiler::new()
-        .compile(&stmts)
-        .expect("Lowered .er module must compile cleanly");
-    let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Function(Box::new(func)));
-    vm.run_function_ptr(ptr).expect("VM run failed");
-
-    let res_val = *vm
-        .get_global("__test_result")
-        .expect("__test_result global missing");
-    assert!(res_val.is_array());
-    let (out1, out2) = unsafe {
-        if let crate::vm::gc::GcData::Array(ref arr) = (*res_val.as_gc_ptr()).data {
-            (
-                arr[0].as_str().unwrap_or("").to_string(),
-                arr[1].as_str().unwrap_or("").to_string(),
-            )
-        } else {
-            panic!("Expected array result");
-        }
-    };
-
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    let results = eval_er_test_string_array(&check_script, "ssr");
+    let out1 = &results[0];
+    let out2 = &results[1];
 
     assert!(
         out1.contains("Role: &lt;script&gt;admin&lt;/script&gt;"),
@@ -2003,6 +2009,85 @@ export let __test_result = [out1, out2]
         "Expected @empty branch in out2:\n{}",
         out2
     );
+}
+
+#[test]
+fn test_compile_erm_to_ppr_page_splits_dynamic_holes_and_folds_static() {
+    let static_loading_src = r#"
+    <header>Static Header</header>
+    <Loading fallback={<div class="skeleton">Loading static...</div>}>
+        <div class="ready">Evaluated At Build Time</div>
+    </Loading>
+    "#;
+    let ppr_static = compile_erm_to_ppr_page(
+        "app/pages/about.erm",
+        static_loading_src,
+        "render_page_about",
+        true,
+        false,
+    )
+    .expect("compile pure static <Loading> PPR page");
+    assert!(ppr_static.is_pure_static);
+    assert!(!ppr_static.requires_full_ssr);
+    assert!(ppr_static.holes.is_empty());
+    let static_shell = ppr_static.shell_html.expect("static shell");
+    assert!(static_shell.contains("Evaluated At Build Time"));
+    assert!(!static_shell.contains("data-erm-hole"));
+    assert!(!static_shell.contains("Loading static..."));
+
+    let dynamic_ppr_src = r#"
+    <script server>
+        let user = c.req.query.user;
+        let items = ["One", "Two"];
+    </script>
+    <header>Static Shell Banner</header>
+    <Loading fallback={<div class="skeleton">Loading dynamic...</div>}>
+        <section>
+            <h3>User: {user}</h3>
+            <ul>@for item in items {<li>{item}</li>}</ul>
+        </section>
+    </Loading>
+    <Loading fallback={<span>Static 2 fallback</span>}>
+        <p>Static Panel</p>
+    </Loading>
+    "#;
+    let ppr_dyn = compile_erm_to_ppr_page(
+        "app/pages/index.erm",
+        dynamic_ppr_src,
+        "render_page_index",
+        true,
+        true,
+    )
+    .expect("compile mixed static + dynamic <Loading> PPR page");
+    assert!(!ppr_dyn.is_pure_static);
+    assert!(!ppr_dyn.requires_full_ssr);
+    assert_eq!(ppr_dyn.holes.len(), 1);
+    assert_eq!(ppr_dyn.holes[0].hole_id, "0");
+    assert_eq!(ppr_dyn.holes[0].fn_name, "render_page_index_hole_0");
+
+    let shell = ppr_dyn.shell_html.expect("dynamic PPR static shell");
+    assert!(shell.contains("Static Shell Banner"));
+    assert!(shell.contains("data-erm-hole=\"0\""));
+    assert!(shell.contains("Loading dynamic..."));
+    assert!(shell.contains("Static Panel"));
+    assert!(!shell.contains("Static 2 fallback"));
+    assert!(!shell.contains("render_page_index_hole_0"));
+
+    let er_src = ppr_dyn.er_source.expect("dynamic hole .er builder");
+    assert!(er_src.contains("export fn render_page_index_hole_0(c)"));
+    assert!(er_src.contains("export fn __erm_ppr_chunk(id, frag)"));
+
+    let full_probe = format!(
+        "{}\nlet chunk_out = __erm_ppr_chunk(\"0\", render_page_index_hole_0({{ req: {{ query: {{ user: \"<A&B>\" }} }} }}))\nexport let __test_result = [chunk_out]\n",
+        er_src
+    );
+    let results = eval_er_test_string_array(&full_probe, "ppr");
+    let out_str = &results[0];
+    assert!(out_str.contains("<template data-erm-hole-content=\"0\">"), "{}", out_str);
+    assert!(out_str.contains("User: &lt;A&amp;B&gt;"), "{}", out_str);
+    assert!(out_str.contains(">One</li>"), "{}", out_str);
+    assert!(out_str.contains(">Two</li>"), "{}", out_str);
+    assert!(out_str.contains("h.replaceWith(t.content)"), "{}", out_str);
 }
 
 
