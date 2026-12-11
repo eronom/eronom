@@ -66,10 +66,7 @@ pub fn get_page_route(rel_path: &str) -> Option<PageRoute> {
     })
 }
 
-pub fn generate_server_script<F>(routes: &[PageRoute], api_routes: &[String], port: u16, get_render_path: F) -> String
-where
-    F: Fn(&PageRoute) -> String,
-{
+fn sort_routes_root_first(routes: &[PageRoute]) -> Vec<PageRoute> {
     let mut sorted_routes = routes.to_vec();
     sorted_routes.sort_by(|a, b| {
         if a.route_path == "/" {
@@ -80,6 +77,14 @@ where
             a.route_path.cmp(&b.route_path)
         }
     });
+    sorted_routes
+}
+
+pub fn generate_server_script<F>(routes: &[PageRoute], api_routes: &[String], port: u16, get_render_path: F) -> String
+where
+    F: Fn(&PageRoute) -> String,
+{
+    let sorted_routes = sort_routes_root_first(routes);
 
     let mut code = String::new();
     for api in api_routes {
@@ -124,6 +129,126 @@ pub fn get_ssg_html_path(rel_path: &str) -> String {
 
 pub fn generate_server_er_ssg(routes: &[PageRoute], api_routes: &[String], port: u16) -> String {
     generate_server_script(routes, api_routes, port, |r| get_ssg_html_path(&r.rel_path))
+}
+
+/// Generates an AOT-compatible SSG server entrypoint using static `c.file` and `app.static` mounts.
+pub fn generate_server_er_aot_ssg(
+    routes: &[PageRoute],
+    api_routes: &[String],
+    public_static_files: &[String],
+    port: u16,
+) -> String {
+    let sorted_routes = sort_routes_root_first(routes);
+
+    let mut code = String::new();
+    for api in api_routes {
+        code.push_str(&format!("import \"./{}\"\n", api.replace('\\', "/")));
+    }
+    if !api_routes.is_empty() {
+        code.push('\n');
+    }
+
+    code.push_str("import { router } from \"std/http\"\n\nlet app = router()\n\n");
+    code.push_str("app.static(\"/assets\", \"assets\")\n");
+    code.push_str("app.static(\"/modules\", \"modules\")\n\n");
+
+    let mut extra_static = public_static_files.to_vec();
+    extra_static.sort();
+    for rel_file in extra_static {
+        let route_path = format!("/{}", rel_file.trim_start_matches('/'));
+        code.push_str(&format!(
+            "app.get(\"{}\", (c) => {{\n  return c.file(\"{}\")\n}})\n\n",
+            route_path, rel_file
+        ));
+    }
+
+    for route in &sorted_routes {
+        let html_path = get_ssg_html_path(&route.rel_path);
+        code.push_str(&format!(
+            "app.get(\"{}\", (c) => {{\n  return c.file(\"{}\")\n}})\n\n",
+            route.route_path, html_path
+        ));
+    }
+
+    code.push_str(&format!(
+        "app.listen({}, () => {{\n  print(\"Server running on port {}\")\n}})\n",
+        port, port
+    ));
+    code
+}
+
+fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<String>) -> anyhow::Result<()> {
+    for entry in fs::read_dir(curr)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_public_static_routes(build_root, &path, out)?;
+            continue;
+        }
+        let rel = path.strip_prefix(build_root)?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str == "manifest.json"
+            || rel_str == "app.eraot"
+            || rel_str == "eronom.toml"
+            || rel_str == "server.er"
+            || rel_str == "server.aot.er"
+            || rel_str.starts_with("assets/")
+            || rel_str.starts_with("modules/")
+            || rel_str.starts_with("app/pages/")
+            || rel_str.starts_with("server/")
+            || rel_str.ends_with(".er")
+            || rel_str.ends_with(".erm")
+        {
+            continue;
+        }
+        out.push(rel_str);
+    }
+    Ok(())
+}
+
+/// Copies deployable static files and compiled HTML assets from `build_dir` to an external bundle
+/// directory while omitting intermediate `.er` and `.erm` source scripts.
+pub fn copy_external_bundle_assets(build_dir: &Path, bundle_dir: &Path) -> anyhow::Result<()> {
+    if let (Ok(cb), Ok(cd)) = (build_dir.canonicalize(), bundle_dir.canonicalize()) {
+        if cb == cd {
+            return Ok(());
+        }
+    }
+    copy_external_dir_recursive(build_dir, build_dir, bundle_dir)
+}
+
+fn copy_external_dir_recursive(
+    build_root: &Path,
+    current: &Path,
+    bundle_root: &Path,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path.strip_prefix(build_root)?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+        if path.is_dir() {
+            if rel_str == "server" || rel_str.starts_with("server/") || rel_str == "_erm_pages" {
+                continue;
+            }
+            copy_external_dir_recursive(build_root, &path, bundle_root)?;
+        } else {
+            if rel_str == "server.er"
+                || rel_str == "server.aot.er"
+                || rel_str.ends_with(".er")
+                || rel_str.ends_with(".erm")
+            {
+                continue;
+            }
+            let dest = bundle_root.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn skip_ws_idx(s: &str, pos: usize) -> usize {
@@ -604,10 +729,15 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
             fs::write(server_er_path, server_er_content)?;
         }
         BuildMode::Ssg | BuildMode::Ppr => {
-            // Write the generated server.er file for SSG/PPR
+            // Write generated server.er (for runner/start) and server.aot.er (for Cranelift AOT)
             let server_er_content = generate_server_er_ssg(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
             fs::write(server_er_path, server_er_content)?;
+
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let aot_server_content = generate_server_er_aot_ssg(&routes, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
     }
 
@@ -769,6 +899,49 @@ myapp.get("/", untouched);
         assert!(modal_html.contains(runtime_hashed), "Expected hashed runtime in modal.html");
         assert!(modal_html.contains(a11y_hashed), "Expected hashed a11y module in modal.html");
         assert!(modal_html.contains("role=\"dialog\""));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_generate_server_er_aot_ssg_and_copy_external_bundle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_aot_ssg_build_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages")).unwrap();
+        fs::create_dir_all(temp_dir.join("server/api")).unwrap();
+
+        fs::write(
+            temp_dir.join("app/pages/index.erm"),
+            "<h1>Static Home</h1>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true }) })\n",
+        )
+        .unwrap();
+        fs::write(temp_dir.join("styles.css"), "body { color: #111; }").unwrap();
+
+        build_project(temp_dir.to_str().unwrap(), BuildMode::Ssg).unwrap();
+        let build_dir = temp_dir.join("build");
+        let aot_server = fs::read_to_string(build_dir.join("server.aot.er")).unwrap();
+        assert!(aot_server.contains("app.static(\"/assets\", \"assets\")"));
+        assert!(aot_server.contains("app.static(\"/modules\", \"modules\")"));
+        assert!(aot_server.contains("c.file(\"app/pages/index.html\")"));
+        assert!(aot_server.contains("c.file(\"styles.css\")"));
+        assert!(!aot_server.contains("render("), "AOT SSG script must not rely on runtime render()");
+
+        let dist_dir = temp_dir.join("dist");
+        copy_external_bundle_assets(&build_dir, &dist_dir).unwrap();
+        assert!(dist_dir.join("manifest.json").is_file());
+        assert!(dist_dir.join("app/pages/index.html").is_file());
+        assert!(dist_dir.join("modules/erm/runtime.js").is_file());
+        assert!(!dist_dir.join("server.er").exists());
+        assert!(!dist_dir.join("server.aot.er").exists());
+        assert!(!dist_dir.join("server").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

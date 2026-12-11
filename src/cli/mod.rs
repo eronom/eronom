@@ -66,6 +66,51 @@ fn resolve_build_script_path(raw_path: &Path, raw_arg: &str) -> Option<std::path
     None
 }
 
+fn resolve_external_bundle_paths(
+    output: Option<&str>,
+    bin_name: &str,
+    is_project: bool,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let bin_file = if cfg!(windows) && !bin_name.ends_with(".exe") {
+        format!("{}.exe", bin_name)
+    } else {
+        bin_name.to_string()
+    };
+
+    let (bundle_dir, stub_path) = match output {
+        None => {
+            let dir = std::path::PathBuf::from("dist");
+            let stub = dir.join(&bin_file);
+            (dir, stub)
+        }
+        Some(raw) => {
+            let p = std::path::Path::new(raw);
+            let treat_as_dir = if is_project {
+                p.extension().is_none() || p.is_dir() || raw.ends_with('/') || raw.ends_with('\\')
+            } else {
+                p.is_dir()
+                    || raw.ends_with('/')
+                    || raw.ends_with('\\')
+                    || (!raw.contains('/') && !raw.contains('\\') && p.extension().is_none())
+            };
+            if treat_as_dir {
+                let dir = p.to_path_buf();
+                let stub = dir.join(&bin_file);
+                (dir, stub)
+            } else {
+                let dir = match p.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                    _ => std::path::PathBuf::from("."),
+                };
+                (dir, p.to_path_buf())
+            }
+        }
+    };
+
+    let payload_path = bundle_dir.join("app.eraot");
+    (bundle_dir, stub_path, payload_path)
+}
+
 fn ensure_parent_dir(path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -122,9 +167,10 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             sc,
             in_process: _,
             cranelift,
+            external,
         } => {
-            if sc && cranelift {
-                anyhow::bail!("Cannot use --sc together with --cranelift.");
+            if sc && (cranelift || external) {
+                anyhow::bail!("Cannot use --sc together with --cranelift or --external.");
             }
 
             if dir.starts_with("target=") || dir.starts_with("target:") {
@@ -137,6 +183,7 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             let is_script = resolved_script.is_some();
             let wants_binary = sc
                 || cranelift
+                || external
                 || output.is_some()
                 || target.is_some()
                 || runner_stub.is_some()
@@ -168,12 +215,12 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                 if !script_path.exists() {
                     anyhow::bail!("Source script not found: {}", script_path.display());
                 }
-                ensure_parent_dir(&out_path)?;
 
                 let use_sc = sc
-                    || (runner_stub.is_some() && !cranelift)
-                    || (no_clif && !cranelift);
+                    || (runner_stub.is_some() && !cranelift && !external)
+                    || (no_clif && !cranelift && !external);
                 if use_sc {
+                    ensure_parent_dir(&out_path)?;
                     package_self_contained(
                         script_path,
                         None,
@@ -181,10 +228,32 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         target.as_deref(),
                         runner_stub.as_deref(),
                     )?;
+                    println!("✓ Successfully built native executable: {}", out_path.display());
+                } else if external {
+                    if no_clif {
+                        anyhow::bail!("Cranelift build disabled by ERONOM_NO_CRANELIFT");
+                    }
+                    let (bundle_dir, stub_bin_path, payload_path) =
+                        resolve_external_bundle_paths(output.as_deref(), &bin_name, false);
+                    std::fs::create_dir_all(&bundle_dir)?;
+                    println!(
+                        "Compiling {} into generic stub + external payload: {} + {}",
+                        script_path.display(),
+                        stub_bin_path.display(),
+                        payload_path.display()
+                    );
+                    crate::toolchain::run_cranelift_external_build(
+                        script_path,
+                        Some(&stub_bin_path),
+                        &payload_path,
+                        target.as_deref(),
+                    )?;
+                    println!("✓ Successfully built external bundle: {}", bundle_dir.display());
                 } else {
                     if no_clif {
                         anyhow::bail!("Cranelift build disabled by ERONOM_NO_CRANELIFT");
                     }
+                    ensure_parent_dir(&out_path)?;
                     println!(
                         "Compiling {} into native standalone binary with Cranelift: {}",
                         script_path.display(),
@@ -195,8 +264,8 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         &out_path,
                         target.as_deref(),
                     )?;
+                    println!("✓ Successfully built native executable: {}", out_path.display());
                 }
-                println!("✓ Successfully built native executable: {}", out_path.display());
                 return Ok(());
             }
 
@@ -221,9 +290,14 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
 
             // If user requested a binary output from the project directory, compile or package the entrypoint
             if wants_binary {
-                let build_server = raw_path.join("build").join("server.er");
+                let build_dir = raw_path.join("build");
+                let build_aot_server = build_dir.join("server.aot.er");
+                let build_server = build_dir.join("server.er");
                 let direct_server = raw_path.join("server.er");
-                let script_to_compile = if build_server.exists() {
+                let use_cranelift = !sc && (cranelift || external) && !no_clif;
+                let script_to_compile = if use_cranelift && build_aot_server.exists() {
+                    build_aot_server
+                } else if build_server.exists() {
                     build_server
                 } else if direct_server.exists() {
                     direct_server
@@ -231,9 +305,26 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                     raw_path.join("main.er")
                 };
 
-                ensure_parent_dir(&out_path)?;
-
-                if !sc && cranelift && !no_clif {
+                if external && use_cranelift {
+                    let (bundle_dir, stub_bin_path, payload_path) =
+                        resolve_external_bundle_paths(output.as_deref(), &bin_name, true);
+                    std::fs::create_dir_all(&bundle_dir)?;
+                    build::copy_external_bundle_assets(&build_dir, &bundle_dir)?;
+                    println!(
+                        "Compiling {} into external Cranelift bundle: {} + {}",
+                        script_to_compile.display(),
+                        stub_bin_path.display(),
+                        payload_path.display()
+                    );
+                    crate::toolchain::run_cranelift_external_build(
+                        &script_to_compile,
+                        Some(&stub_bin_path),
+                        &payload_path,
+                        target.as_deref(),
+                    )?;
+                    println!("✓ Successfully built external bundle: {}", bundle_dir.display());
+                } else if use_cranelift {
+                    ensure_parent_dir(&out_path)?;
                     println!(
                         "Compiling {} into native standalone binary with Cranelift: {}",
                         script_to_compile.display(),
@@ -244,7 +335,9 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         &out_path,
                         target.as_deref(),
                     )?;
+                    println!("✓ Successfully built native executable: {}", out_path.display());
                 } else {
+                    ensure_parent_dir(&out_path)?;
                     package_self_contained(
                         &script_to_compile,
                         Some(raw_path),
@@ -252,8 +345,8 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         target.as_deref(),
                         runner_stub.as_deref(),
                     )?;
+                    println!("✓ Successfully built native executable: {}", out_path.display());
                 }
-                println!("✓ Successfully built native executable: {}", out_path.display());
             }
         }
         Commands::Start {
@@ -475,6 +568,157 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_resolve_external_bundle_paths_project_and_script() {
+        let (b1, s1, p1) = resolve_external_bundle_paths(Some("/tmp/dist"), "ermproject", true);
+        assert_eq!(b1, std::path::PathBuf::from("/tmp/dist"));
+        assert!(s1.starts_with(&b1));
+        assert_eq!(p1, b1.join("app.eraot"));
+
+        let (b2, s2, p2) = resolve_external_bundle_paths(Some("/tmp/dist/custom_srv"), "srv", false);
+        assert_eq!(b2, std::path::PathBuf::from("/tmp/dist"));
+        assert_eq!(s2, std::path::PathBuf::from("/tmp/dist/custom_srv"));
+        assert_eq!(p2, std::path::PathBuf::from("/tmp/dist/app.eraot"));
+    }
+
+    #[test]
+    fn test_build_project_ssg_external_bundle_http_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let debug_clif = manifest_root.join("target").join("debug").join(if cfg!(windows) {
+            "eronom-cranelift.exe"
+        } else {
+            "eronom-cranelift"
+        });
+        let debug_http_plain = manifest_root.join("target").join("debug").join(if cfg!(windows) {
+            "eronom-http-plain-stub.exe"
+        } else {
+            "eronom-http-plain-stub"
+        });
+        let debug_eronom = manifest_root.join("target").join("debug").join(if cfg!(windows) {
+            "eronom.exe"
+        } else {
+            "eronom"
+        });
+        if !debug_clif.is_file() || !debug_http_plain.is_file() || !debug_eronom.is_file() {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_ext_ssg_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        std::fs::create_dir_all(proj_dir.join("app/pages")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        std::fs::write(
+            proj_dir.join("eronom.toml"),
+            format!("[server]\nport = {}\n", port),
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<h1>SSG External Bundle Home</h1>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, ssg: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&debug_eronom)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--ssg")
+            .arg("--cranelift")
+            .arg("--external")
+            .arg("-o")
+            .arg(&dist_dir)
+            .env("ERONOM_CRANELIFT_PATH", &debug_clif)
+            .env("ERONOM_HTTP_PLAIN_STUB_PATH", &debug_http_plain)
+            .output()
+            .expect("run eronom build --ssg --cranelift --external");
+        assert!(
+            build_out.status.success(),
+            "CLI build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let bin_path = dist_dir.join(if cfg!(windows) {
+            "ermproject.exe"
+        } else {
+            "ermproject"
+        });
+        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
+        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
+        assert!(dist_dir.join("app/pages/index.html").is_file(), "index.html missing in dist/");
+        assert!(!dist_dir.join("server.aot.er").exists(), "Intermediate .er must not be shipped");
+        assert!(!dist_dir.join("server").exists(), "Intermediate server/ must not be shipped");
+
+        let mut srv = Command::new(&bin_path)
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dist/ermproject");
+
+        let send_http = |req_bytes: &[u8]| -> Option<String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        stream.write_all(req_bytes).ok()?;
+                        let mut buf = String::new();
+                        let _ = stream.read_to_string(&mut buf);
+                        return Some(buf);
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+
+        let home = send_http(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let ping = send_http(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let rt_js = send_http(b"GET /modules/erm/runtime.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let leak_eraot = send_http(b"GET /app.eraot HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let leak_toml = send_http(b"GET /eronom.toml HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home = home.expect("GET / response");
+        let ping = ping.expect("GET /api/ping response");
+        let rt_js = rt_js.expect("GET /modules/erm/runtime.js response");
+        let leak_eraot = leak_eraot.expect("GET /app.eraot response");
+        let leak_toml = leak_toml.expect("GET /eronom.toml response");
+
+        assert!(home.contains("200") && home.contains("SSG External Bundle Home"), "GET /: {}\nstderr: {}", home, stderr);
+        assert!(ping.contains("200") && ping.contains("\"ssg\":true"), "GET /api/ping: {}\nstderr: {}", ping, stderr);
+        assert!(rt_js.contains("200"), "GET /modules/erm/runtime.js: {}", rt_js);
+        assert!(leak_eraot.contains("404"), "app.eraot must not be exposed: {}", leak_eraot);
+        assert!(leak_toml.contains("404"), "eronom.toml must not be exposed: {}", leak_toml);
     }
 }
 

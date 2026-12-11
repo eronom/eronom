@@ -176,18 +176,24 @@ const matchPath = (pattern, path) => {
   return params
 }
 
+let __aotSharedRoutes = []
+let __aotSharedMiddlewares = []
+let __aotSharedStaticMounts = []
+
 // Script-level Router built on top of native serve()
 export const router = () => {
-  let routes = []
-  let middlewares = []
-  let staticMounts = []
-  let wsConfig = null
-  let serverInstance = null
-
   let nativeR = null
+  let routes = __aotSharedRoutes
+  let middlewares = __aotSharedMiddlewares
+  let staticMounts = __aotSharedStaticMounts
   if (typeof Eronom_nativeRoute == "function") {
     nativeR = Eronom_nativeRoute()
+    routes = []
+    middlewares = []
+    staticMounts = []
   }
+  let wsConfig = null
+  let serverInstance = null
 
   let addRoute = (method, path, handler) => {
     routes.push({ method: method, path: path, handler: handler })

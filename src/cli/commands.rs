@@ -112,6 +112,7 @@ pub enum Commands {
         sc: bool,
         in_process: bool,
         cranelift: bool,
+        external: bool,
     },
     /// Start the server in production mode
     Start {
@@ -178,6 +179,7 @@ pub const BUILD_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::
     "--ppr                       Build for Partial Prerendering (PPR)",
     "--in-process/--no-cc        Build standalone binary in-process without external cc",
     "--cranelift                 Use pure-Rust Cranelift backend (default for scripts)",
+    "--external                  Emit generic runtime binary with external app.eraot and assets",
     "-h, --help                  Print help",
 ));
 pub static BUILD_TABLE: &eronom_clap::ConvertedTable = eronom_clap::comptime_table!(BUILD_PARAMS, cold);
@@ -274,6 +276,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let sc = parsed.flag("--sc") || parsed.flag("--self-contained");
             let in_process = parsed.flag("--in-process") || parsed.flag("--no-cc");
             let cranelift = parsed.flag("--cranelift");
+            let external = parsed.flag("--external");
             Ok(Commands::Build {
                 dir,
                 target,
@@ -285,6 +288,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
                 sc,
                 in_process,
                 cranelift,
+                external,
             })
         }
         "start" => {
