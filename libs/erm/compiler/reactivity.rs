@@ -172,9 +172,23 @@ pub fn parse_reactivity_with_spread(
     states: &[String],
     track_non_state_spreads: bool,
 ) -> anyhow::Result<String> {
+    parse_reactivity_with_mode(html, bindings, events, states, track_non_state_spreads, false)
+}
+
+/// Lowers reactive text/attribute/event bindings while optionally preserving server-evaluated
+/// template expressions for `.er` lowering.
+pub fn parse_reactivity_with_mode(
+    html: &str,
+    bindings: &mut Vec<String>,
+    events: &mut Vec<String>,
+    states: &[String],
+    track_non_state_spreads: bool,
+    preserve_server_exprs: bool,
+) -> anyhow::Result<String> {
     let mut out = String::new();
     let mut i = 0;
     let mut in_tag = false;
+    let mut directive_depth = 0usize;
     while i < html.len() {
         let c = html[i..].chars().next().unwrap();
 
@@ -187,6 +201,20 @@ pub fn parse_reactivity_with_spread(
                 out.push_str(&html[i..comment_end]);
                 i = comment_end;
                 continue;
+            }
+            if preserve_server_exprs {
+                if let Some(body_start) = super::blocks::try_directive_block_header_end(html, i) {
+                    out.push_str(&html[i..body_start]);
+                    directive_depth += 1;
+                    i = body_start;
+                    continue;
+                }
+                if c == '}' && directive_depth > 0 {
+                    directive_depth -= 1;
+                    out.push('}');
+                    i += 1;
+                    continue;
+                }
             }
             if c == '<' {
                 in_tag = true;
@@ -241,11 +269,23 @@ pub fn parse_reactivity_with_spread(
                         ).into());
                     }
 
-                    let expr = crate::frontend::transpile_expr_reactivity(raw_expr, states)
-                        .unwrap_or_else(|| raw_expr.to_string());
-                    let id = format!("erm-bind-{}", j);
-                    out.push_str(&format!("<span id=\"{}\"></span>", id));
-                    bindings.push(format!("bindText(\"{}\", () => ({}));", id, expr));
+                    if preserve_server_exprs {
+                        if expr_uses_any_state(raw_expr, states) {
+                            let expr = crate::frontend::transpile_expr_reactivity(raw_expr, states)
+                                .unwrap_or_else(|| raw_expr.to_string());
+                            let id = format!("erm-bind-{}", j);
+                            out.push_str(&format!("<span id=\"{}\">{{{}}}</span>", id, raw_expr));
+                            bindings.push(format!("bindText(\"{}\", () => ({}));", id, expr));
+                        } else {
+                            out.push_str(&html[i..j]);
+                        }
+                    } else {
+                        let expr = crate::frontend::transpile_expr_reactivity(raw_expr, states)
+                            .unwrap_or_else(|| raw_expr.to_string());
+                        let id = format!("erm-bind-{}", j);
+                        out.push_str(&format!("<span id=\"{}\"></span>", id));
+                        bindings.push(format!("bindText(\"{}\", () => ({}));", id, expr));
+                    }
                     i = j;
                     continue;
                 }

@@ -5,9 +5,17 @@ use crate::eval::{self, ErmEval};
 use super::utils::*;
 use super::css::{scope_css, scope_html};
 use super::transform::{preprocess_erm_template, transform_use_effect};
-use super::reactivity::parse_reactivity_with_spread;
 use super::blocks::{find_last_for_block, find_last_if_block, find_tag_end, process_for_block_at, process_if_block_at, validate_template_directives};
-use super::components::{extract_local_components, resolve_custom_component, resolve_local_component, resolve_suspense_loading};
+use super::components::{
+    compile_slotted_children_with_options, extract_local_components,
+    resolve_custom_component_with_options, resolve_local_component_with_options,
+    resolve_suspense_loading_with_options,
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TreeProcessOptions {
+    pub preserve_server_directives: bool,
+}
 
 pub struct ProcessResult {
     pub html: String,
@@ -26,7 +34,7 @@ pub fn process_component_tree(
     for_counter: &mut usize,
     state_var_sources: &mut HashMap<String, String>,
 ) -> anyhow::Result<ProcessResult> {
-    process_component_tree_with_scope(
+    process_component_tree_with_options(
         file_path,
         content,
         visited,
@@ -36,6 +44,7 @@ pub fn process_component_tree(
         for_counter,
         state_var_sources,
         None,
+        TreeProcessOptions::default(),
     )
 }
 
@@ -49,6 +58,34 @@ pub fn process_component_tree_with_scope(
     for_counter: &mut usize,
     state_var_sources: &mut HashMap<String, String>,
     scope_id_override: Option<&str>,
+) -> anyhow::Result<ProcessResult> {
+    process_component_tree_with_options(
+        file_path,
+        content,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scope_id_override,
+        TreeProcessOptions::default(),
+    )
+}
+
+/// Compiles an ERM component tree while controlling whether `@if` / `@for` blocks and server
+/// template expressions are evaluated eagerly or preserved for `.er` lowering.
+pub fn process_component_tree_with_options(
+    file_path: &str,
+    content: &str,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scope_id_override: Option<&str>,
+    options: TreeProcessOptions,
 ) -> anyhow::Result<ProcessResult> {
     let local_components = extract_local_components(content);
     let preprocessed = preprocess_erm_template(content)?;
@@ -163,24 +200,26 @@ pub fn process_component_tree_with_scope(
     // 3. Compile all blocks (new if syntax and new for syntax) from inside out
     let mut compiled_content = content.to_string();
     let mut block_logic = Vec::new();
-    loop {
-        let last_if = find_last_if_block(&compiled_content);
-        let last_for = find_last_for_block(&compiled_content);
-        match (last_if, last_for) {
-            (Some((if_idx, cond, body_start)), Some((for_idx, header, for_body_start))) => {
-                if if_idx > for_idx {
+    if !options.preserve_server_directives {
+        loop {
+            let last_if = find_last_if_block(&compiled_content);
+            let last_for = find_last_for_block(&compiled_content);
+            match (last_if, last_for) {
+                (Some((if_idx, cond, body_start)), Some((for_idx, header, for_body_start))) => {
+                    if if_idx > for_idx {
+                        process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
+                    } else {
+                        process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
+                    }
+                }
+                (Some((if_idx, cond, body_start)), None) => {
                     process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
-                } else {
+                }
+                (None, Some((for_idx, header, for_body_start))) => {
                     process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
                 }
+                (None, None) => break,
             }
-            (Some((if_idx, cond, body_start)), None) => {
-                process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
-            }
-            (None, Some((for_idx, header, for_body_start))) => {
-                process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
-            }
-            (None, None) => break,
         }
     }
 
@@ -418,7 +457,7 @@ pub fn process_component_tree_with_scope(
                         continue;
                     }
                     if tag_name == "Loading" || tag_name == "Suspense" {
-                        if let Some(next_i) = resolve_suspense_loading(
+                        if let Some(next_i) = resolve_suspense_loading_with_options(
                             tag_name,
                             tag_content,
                             content,
@@ -434,6 +473,7 @@ pub fn process_component_tree_with_scope(
                             &mut styles,
                             &mut state_vars,
                             &mut html_buf,
+                            options,
                         )? {
                             i = next_i;
                             continue;
@@ -449,7 +489,7 @@ pub fn process_component_tree_with_scope(
                                 if children_raw.trim().is_empty() {
                                     Some(String::new())
                                 } else {
-                                    let compiled_slot = super::components::compile_slotted_children(
+                                    let compiled_slot = compile_slotted_children_with_options(
                                         children_raw,
                                         content,
                                         file_path,
@@ -463,6 +503,7 @@ pub fn process_component_tree_with_scope(
                                         &mut post_scripts,
                                         &mut styles,
                                         &mut state_vars,
+                                        options,
                                     )?;
                                     Some(compiled_slot)
                                 }
@@ -474,7 +515,7 @@ pub fn process_component_tree_with_scope(
                         };
 
                         if let Some(local_comp) = local_components.get(tag_name.as_str()) {
-                            resolve_local_component(
+                            resolve_local_component_with_options(
                                 tag_name,
                                 tag_content,
                                 local_comp,
@@ -489,12 +530,13 @@ pub fn process_component_tree_with_scope(
                                 &mut styles,
                                 &mut state_vars,
                                 &mut html_buf,
+                                options,
                             )?;
                             i = next_cursor;
                             continue;
                         }
 
-                        resolve_custom_component(
+                        resolve_custom_component_with_options(
                             tag_name,
                             tag_content,
                             &base_dir,
@@ -510,6 +552,7 @@ pub fn process_component_tree_with_scope(
                             &mut styles,
                             &mut state_vars,
                             &mut html_buf,
+                            options,
                         )?;
                         i = next_cursor;
                         continue;
@@ -585,12 +628,13 @@ pub fn process_component_tree_with_scope(
 
     let mut bindings = Vec::new();
     let mut events = Vec::new();
-    let reactive_html = parse_reactivity_with_spread(
+    let reactive_html = super::reactivity::parse_reactivity_with_mode(
         &html_buf,
         &mut bindings,
         &mut events,
         &state_vars,
         has_use_props,
+        options.preserve_server_directives,
     )?;
     let scoped_html = scope_html(&reactive_html, &scope_id)?;
 

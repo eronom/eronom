@@ -233,30 +233,31 @@ pub fn find_last_if_block(res_html: &str) -> Option<(usize, String, usize)> {
     last
 }
 
-pub fn process_for_block_at(
-    start_idx: usize,
-    res_html: &mut String,
-    for_counter: &mut usize,
-    block_logic: &mut Vec<String>,
-    state_vars: &[String],
-    ev: &mut eval::ErmEval,
-    header: String,
+pub(crate) struct ParsedForBlock {
+    pub item_var: String,
+    pub index_var: Option<String>,
+    pub collection_expr: String,
+    pub body: String,
+    pub empty_body: Option<String>,
+    pub end_idx: usize,
+}
+
+pub(crate) struct ParsedIfBlock {
+    pub branches: Vec<(Option<String>, String)>,
+    pub end_idx: usize,
+}
+
+pub(crate) fn parse_for_block_at(
+    res_html: &str,
+    header: &str,
     body_start_idx: usize,
-    scope_id: &str,
-) -> anyhow::Result<()> {
+) -> Option<ParsedForBlock> {
     let remaining = &res_html[body_start_idx..];
-    let close_idx = match find_matching_close_brace(remaining) {
-        Some(idx) => idx,
-        None => return Ok(()),
-    };
+    let close_idx = find_matching_close_brace(remaining)?;
     let absolute_close_idx = body_start_idx + close_idx;
     let body = remaining[..close_idx].to_string();
-    let body = wrap_unquoted_braces(&body);
 
-    let in_idx = match header.find(" in ") {
-        Some(idx) => idx,
-        None => return Ok(()),
-    };
+    let in_idx = header.find(" in ")?;
     let vars_part = header[0..in_idx].trim();
     let vars_part = if vars_part.starts_with('(') && vars_part.ends_with(')') {
         vars_part[1..vars_part.len() - 1].trim()
@@ -270,13 +271,12 @@ pub fn process_for_block_at(
             collection_expr_raw = collection_expr_raw[..open_paren].trim();
         }
     }
-    let collection_expr_raw = if collection_expr_raw.starts_with('(') && collection_expr_raw.ends_with(')') {
-        collection_expr_raw[1..collection_expr_raw.len() - 1].trim()
+    let collection_expr = if collection_expr_raw.starts_with('(') && collection_expr_raw.ends_with(')') {
+        collection_expr_raw[1..collection_expr_raw.len() - 1].trim().to_string()
     } else {
-        collection_expr_raw
+        collection_expr_raw.to_string()
     };
 
-    // Check for @empty { ... } or @else { ... }
     let mut actual_end_idx = absolute_close_idx + 1;
     let mut empty_body = None;
     let mut scan_empty = absolute_close_idx + 1;
@@ -314,22 +314,136 @@ pub fn process_for_block_at(
             }
             if found_brace && scan_brace < res_html.len() {
                 if let Some(empty_close) = find_matching_close_brace(&res_html[scan_brace..]) {
-                    let eb = res_html[scan_brace..scan_brace + empty_close].to_string();
-                    let eb = wrap_unquoted_braces(&eb);
-                    empty_body = Some(eb);
+                    empty_body = Some(res_html[scan_brace..scan_brace + empty_close].to_string());
                     actual_end_idx = scan_brace + empty_close + 1;
                 }
             }
         }
     }
 
-    let collection_expr = crate::frontend::transpile_expr_reactivity(collection_expr_raw, state_vars)
-        .unwrap_or_else(|| collection_expr_raw.to_string());
-    let (item_name, index_name) = if let Some(comma_idx) = vars_part.find(',') {
-        (vars_part[0..comma_idx].trim(), vars_part[comma_idx + 1..].trim())
+    let (item_var, index_var) = if let Some(comma_idx) = vars_part.find(',') {
+        let idx_v = vars_part[comma_idx + 1..].trim();
+        (
+            vars_part[0..comma_idx].trim().to_string(),
+            if idx_v.is_empty() { None } else { Some(idx_v.to_string()) },
+        )
     } else {
-        (vars_part, "")
+        (vars_part.to_string(), None)
     };
+
+    Some(ParsedForBlock {
+        item_var,
+        index_var,
+        collection_expr,
+        body,
+        empty_body,
+        end_idx: actual_end_idx,
+    })
+}
+
+pub(crate) fn parse_if_block_at(
+    res_html: &str,
+    initial_cond: String,
+    body_start_idx: usize,
+) -> ParsedIfBlock {
+    let mut branches: Vec<(Option<String>, String)> = Vec::new();
+    let mut current_cond: Option<String> = Some(initial_cond);
+    let mut current_body_start = body_start_idx;
+    let end_idx;
+
+    loop {
+        let remaining = &res_html[current_body_start..];
+        if let Some(close_idx) = find_matching_close_brace(remaining) {
+            let body = remaining[..close_idx].to_string();
+            branches.push((current_cond.take(), body));
+            let absolute_close_idx = current_body_start + close_idx;
+            if let Some(transition) = find_else_transition(res_html, absolute_close_idx + 1) {
+                match transition {
+                    ElseTransition::ElseIf(new_cond, next_body_start) => {
+                        current_cond = Some(new_cond);
+                        current_body_start = next_body_start;
+                    }
+                    ElseTransition::Else(next_body_start) => {
+                        current_cond = None;
+                        current_body_start = next_body_start;
+                    }
+                }
+            } else {
+                end_idx = absolute_close_idx + 1;
+                break;
+            }
+        } else {
+            let body = remaining.to_string();
+            branches.push((current_cond.take(), body));
+            end_idx = res_html.len();
+            break;
+        }
+    }
+
+    ParsedIfBlock { branches, end_idx }
+}
+
+pub(crate) fn try_directive_block_header_end(html: &str, start_pos: usize) -> Option<usize> {
+    if let Some((_, body_start)) = try_parse_if_header(html, start_pos) {
+        return Some(body_start);
+    }
+    if let Some((_, body_start)) = try_parse_for_header(html, start_pos) {
+        return Some(body_start);
+    }
+    if html[start_pos..].starts_with("@empty") {
+        let after = start_pos + 6;
+        if after >= html.len()
+            || !html[after..]
+                .chars()
+                .next()
+                .map_or(false, |c| c.is_alphanumeric() || c == '_')
+        {
+            let mut scan = after;
+            while scan < html.len() {
+                let c = html[scan..].chars().next().unwrap();
+                if c == '{' {
+                    return Some(scan + 1);
+                } else if !c.is_whitespace() {
+                    break;
+                }
+                scan += c.len_utf8();
+            }
+        }
+    }
+    if html[start_pos..].starts_with("@elseif") || html[start_pos..].starts_with("@else") {
+        if let Some(transition) = find_else_transition(html, start_pos) {
+            return Some(match transition {
+                ElseTransition::ElseIf(_, next_start) | ElseTransition::Else(next_start) => {
+                    next_start
+                }
+            });
+        }
+    }
+    None
+}
+
+pub fn process_for_block_at(
+    start_idx: usize,
+    res_html: &mut String,
+    for_counter: &mut usize,
+    block_logic: &mut Vec<String>,
+    state_vars: &[String],
+    ev: &mut eval::ErmEval,
+    header: String,
+    body_start_idx: usize,
+    scope_id: &str,
+) -> anyhow::Result<()> {
+    let Some(parsed) = parse_for_block_at(res_html, &header, body_start_idx) else {
+        return Ok(());
+    };
+    let body = wrap_unquoted_braces(&parsed.body);
+    let empty_body = parsed.empty_body.as_deref().map(wrap_unquoted_braces);
+    let actual_end_idx = parsed.end_idx;
+
+    let collection_expr = crate::frontend::transpile_expr_reactivity(&parsed.collection_expr, state_vars)
+        .unwrap_or_else(|| parsed.collection_expr.clone());
+    let item_name = parsed.item_var.as_str();
+    let index_name = parsed.index_var.as_deref().unwrap_or("");
     let anchor_id = format!("erm-for-{}", for_counter);
     *for_counter += 1;
     let mut ssr_html = String::new();
@@ -388,41 +502,18 @@ pub fn process_if_block_at(
     body_start_idx: usize,
     scope_id: &str,
 ) -> anyhow::Result<()> {
-    let mut branches = Vec::new();
-    let mut current_cond = initial_cond;
-    let mut current_body_start = body_start_idx;
-    let block_end_idx;
-
-    loop {
-        let remaining = &res_html[current_body_start..];
-        if let Some(close_idx) = find_matching_close_brace(remaining) {
-            let body = remaining[..close_idx].to_string();
-            let body = wrap_unquoted_braces(&body);
-            branches.push((current_cond.clone(), body));
-            let absolute_close_idx = current_body_start + close_idx;
-            if let Some(transition) = find_else_transition(res_html, absolute_close_idx + 1) {
-                match transition {
-                    ElseTransition::ElseIf(new_cond, next_body_start) => {
-                        current_cond = new_cond;
-                        current_body_start = next_body_start;
-                    }
-                    ElseTransition::Else(next_body_start) => {
-                        current_cond = "true".to_string();
-                        current_body_start = next_body_start;
-                    }
-                }
-            } else {
-                block_end_idx = absolute_close_idx + 1;
-                break;
-            }
-        } else {
-            let body = remaining.to_string();
-            let body = wrap_unquoted_braces(&body);
-            branches.push((current_cond.clone(), body));
-            block_end_idx = res_html.len();
-            break;
-        }
-    }
+    let parsed = parse_if_block_at(res_html, initial_cond, body_start_idx);
+    let block_end_idx = parsed.end_idx;
+    let branches: Vec<(String, String)> = parsed
+        .branches
+        .into_iter()
+        .map(|(cond, body)| {
+            (
+                cond.unwrap_or_else(|| "true".to_string()),
+                wrap_unquoted_braces(&body),
+            )
+        })
+        .collect();
 
     let anchor_id = format!("erm-if-{}", if_counter);
     *if_counter += 1;

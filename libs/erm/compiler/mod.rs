@@ -8,6 +8,7 @@ pub mod blocks;
 pub mod components;
 pub mod tree;
 pub mod page;
+pub mod lower_er;
 pub mod eds;
 pub mod minify;
 
@@ -24,5 +25,6 @@ pub use blocks::*;
 pub use components::*;
 pub use tree::*;
 pub use page::*;
+pub use lower_er::*;
 pub use eds::*;
 pub use minify::*;

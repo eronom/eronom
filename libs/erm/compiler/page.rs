@@ -30,23 +30,9 @@ fn is_valid_js_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, params: &HashMap<String, String>) -> anyhow::Result<String> {
-    let cleaned = super::transform::strip_template_comments(content);
-    let content = &cleaned;
-    let preprocessed = preprocess_erm_template(content)?;
-    validate_template_directives(&preprocessed, file_path)?;
-    let content = &preprocessed;
-    
-    let path = std::path::Path::new(file_path);
-    let base_dir = if path.is_file() {
-        path.parent().unwrap().to_str().unwrap()
-    } else {
-        file_path
-    };
-
-    let mut visited = HashMap::new();
-    let mut state_var_sources = HashMap::new();
-    
+pub(crate) fn discover_layout_and_loading_paths(
+    base_dir: &str,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
     // Automatic Layout support: search for layout.erm in current and parent directories.
     let mut layout_path = None;
     let mut curr = std::path::PathBuf::from(base_dir);
@@ -111,6 +97,28 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             loading_path = Some(fallback_app_loading);
         }
     }
+
+    (layout_path, loading_path)
+}
+
+pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, params: &HashMap<String, String>) -> anyhow::Result<String> {
+    let cleaned = super::transform::strip_template_comments(content);
+    let content = &cleaned;
+    let preprocessed = preprocess_erm_template(content)?;
+    validate_template_directives(&preprocessed, file_path)?;
+    let content = &preprocessed;
+    
+    let path = std::path::Path::new(file_path);
+    let base_dir = if path.is_file() {
+        path.parent().unwrap().to_str().unwrap()
+    } else {
+        file_path
+    };
+
+    let mut visited = HashMap::new();
+    let mut state_var_sources = HashMap::new();
+
+    let (layout_path, loading_path) = discover_layout_and_loading_paths(base_dir);
 
     let mut if_counter = 0;
     let mut for_counter = 0;
@@ -274,18 +282,33 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
 
     res_html = evaluate_braces_in_html(&res_html, &mut ev, &result.state_vars);
 
+    let mut styles = result.styles;
+    let style_assets = format_style_assets(&mut styles, base_dir, is_prod);
+    let script_assets = build_client_script_assets(
+        &result.scripts,
+        &result.state_vars,
+        &state_var_sources,
+        params,
+        is_prod,
+    );
+
+    let output = apply_prod_manifest_and_env(res_html.replace("__erm_anchor_id_prefix__", ""), is_prod);
+    Ok(wrap_html_document_shell(output, &style_assets, &script_assets, is_prod))
+}
+
+pub(crate) fn format_style_assets(styles: &mut Vec<String>, base_dir: &str, is_prod: bool) -> String {
     // Inject Eronom Design System styles if enabled
     if crate::compiler::css::is_eds_enabled(std::path::Path::new(base_dir)) {
         let eds_css = crate::compiler::eds::generate_root_css(Some(std::path::Path::new(base_dir)));
-        if !result.styles.iter().any(|s| s.contains("Eronom Design System (EDS)")) {
-            result.styles.insert(0, eds_css);
+        if !styles.iter().any(|s| s.contains("Eronom Design System (EDS)")) {
+            styles.insert(0, eds_css);
         }
     }
 
     let mut style_assets = String::new();
-    if !result.styles.is_empty() {
+    if !styles.is_empty() {
         style_assets.push_str("\n<style id=\"__erm_scoped_styles\">\n");
-        for s in &result.styles {
+        for s in styles.iter() {
             if is_prod {
                 style_assets.push_str(&crate::compiler::minify_css(s));
             } else {
@@ -295,7 +318,16 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         }
         style_assets.push_str("</style>\n");
     }
+    style_assets
+}
 
+pub(crate) fn build_client_script_assets(
+    scripts: &[String],
+    state_vars: &[String],
+    state_var_sources: &HashMap<String, String>,
+    params: &HashMap<String, String>,
+    is_prod: bool,
+) -> String {
     let mut params_obj = String::from("{");
     for (k, v) in params {
         let is_json_literal = (v.starts_with('{') && v.ends_with('}'))
@@ -304,7 +336,7 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             || v == "false"
             || v == "null"
             || v.parse::<f64>().is_ok();
-            
+
         if is_json_literal {
             params_obj.push_str(&format!("{}: {},", k, v));
         } else {
@@ -316,68 +348,68 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
     params_obj.push('}');
     let params_js = format!("setParams({});\nlet __params = useParams();", params_obj);
 
-    let combined_scripts = result.scripts.join("\n");
+    let combined_scripts = scripts.join("\n");
     let mut declarations = String::from("let anchorId = \"\";\n");
 
     for (k, _) in params {
         if is_valid_js_identifier(k) {
-            if !super::utils::is_js_var_declared(&combined_scripts, k) && !result.state_vars.contains(k) {
+            if !super::utils::is_js_var_declared(&combined_scripts, k) && !state_vars.contains(k) {
                 declarations.push_str(&format!("let {} = __params[\"{}\"];\n", k, k));
             }
         }
     }
 
-    for v in &result.state_vars {
+    for v in state_vars {
         if !super::utils::is_js_var_declared(&combined_scripts, v) {
-                let mut fallback_val = match v.as_str() {
-                    "activeTheme" => "'light'".to_string(),
-                    "count" => "0".to_string(),
-                    "timer" => "0".to_string(),
-                    "todos" => "[]".to_string(),
-                    "showExtraContent" => "true".to_string(),
-                    "submitted" => "false".to_string(),
-                    _ => {
-                        if params.contains_key(v) {
-                            format!("__params[\"{}\"]", v)
-                        } else {
-                            "null".to_string()
-                        }
-                    }
-                };
-
-                if let Some(source_file) = state_var_sources.get(v) {
-                    if let Ok(src_content) = std::fs::read_to_string(source_file) {
-                        if let Some(extracted) = extract_state_variable_init(&src_content, v) {
-                            fallback_val = extracted;
-                        }
+            let mut fallback_val = match v.as_str() {
+                "activeTheme" => "'light'".to_string(),
+                "count" => "0".to_string(),
+                "timer" => "0".to_string(),
+                "todos" => "[]".to_string(),
+                "showExtraContent" => "true".to_string(),
+                "submitted" => "false".to_string(),
+                _ => {
+                    if params.contains_key(v) {
+                        format!("__params[\"{}\"]", v)
+                    } else {
+                        "null".to_string()
                     }
                 }
-                let scoped_name = if let Some(source_file) = state_var_sources.get(v) {
-                    let rel_path = if let Ok(cwd) = std::env::current_dir() {
-                        if let Ok(rel) = std::path::Path::new(source_file).strip_prefix(&cwd) {
-                            rel.to_string_lossy().into_owned()
-                        } else {
-                            source_file.clone()
-                        }
+            };
+
+            if let Some(source_file) = state_var_sources.get(v) {
+                if let Ok(src_content) = std::fs::read_to_string(source_file) {
+                    if let Some(extracted) = extract_state_variable_init(&src_content, v) {
+                        fallback_val = extracted;
+                    }
+                }
+            }
+            let scoped_name = if let Some(source_file) = state_var_sources.get(v) {
+                let rel_path = if let Ok(cwd) = std::env::current_dir() {
+                    if let Ok(rel) = std::path::Path::new(source_file).strip_prefix(&cwd) {
+                        rel.to_string_lossy().into_owned()
                     } else {
                         source_file.clone()
-                    };
-                    let source_file_id: String = rel_path
-                        .chars()
-                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                        .collect();
-                    format!("{}__{}", source_file_id, v)
+                    }
                 } else {
-                    v.clone()
+                    source_file.clone()
                 };
-                declarations.push_str(&format!(
-                    "let {} = erm.init({}, \"{}\");\n",
-                    v, fallback_val, scoped_name
-                ));
+                let source_file_id: String = rel_path
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("{}__{}", source_file_id, v)
+            } else {
+                v.clone()
+            };
+            declarations.push_str(&format!(
+                "let {} = erm.init({}, \"{}\");\n",
+                v, fallback_val, scoped_name
+            ));
         }
     }
 
-    let has_runtime_scripts = result.scripts.iter().any(|s| {
+    let has_runtime_scripts = scripts.iter().any(|s| {
         s.lines().any(|raw_line| {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with("//") {
@@ -397,7 +429,7 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
                 || no_comment.ends_with("= useParams()"))
         })
     });
-    let needs_client_runtime = has_runtime_scripts || !result.state_vars.is_empty();
+    let needs_client_runtime = has_runtime_scripts || !state_vars.is_empty();
 
     let mut script_assets = String::new();
     if needs_client_runtime {
@@ -406,7 +438,7 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         if !declarations.is_empty() {
             scripts_to_inject.push(declarations);
         }
-        scripts_to_inject.extend(result.scripts);
+        scripts_to_inject.extend(scripts.iter().cloned());
 
         let (runtime_path, a11y_path) = if is_prod {
             let manifest = ASSET_MANIFEST.lock().unwrap();
@@ -474,8 +506,10 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         script_assets.push_str(&script_body);
         script_assets.push_str("\n</script>\n");
     }
+    script_assets
+}
 
-    let mut output = res_html.replace("__erm_anchor_id_prefix__", "");
+pub(crate) fn apply_prod_manifest_and_env(mut output: String, is_prod: bool) -> String {
     if is_prod {
         output = crate::compiler::inline_public_env_vars(&output);
         let manifest = ASSET_MANIFEST.lock().unwrap();
@@ -485,20 +519,28 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             }
         }
     }
+    output
+}
 
+pub(crate) fn wrap_html_document_shell(
+    mut output: String,
+    style_assets: &str,
+    script_assets: &str,
+    is_prod: bool,
+) -> String {
     if !output.contains("<html") {
         let mut final_res = String::new();
         final_res.push_str("<!DOCTYPE html><html><head>");
         if !is_prod {
             final_res.push_str("<script type=\"module\" src=\"/modules/erm/hmr.js\"></script>\n");
         }
-        final_res.push_str(&style_assets);
+        final_res.push_str(style_assets);
         final_res.push_str("</head><body>\n");
         final_res.push_str(&output);
-        final_res.push_str("\n");
-        final_res.push_str(&script_assets);
+        final_res.push('\n');
+        final_res.push_str(script_assets);
         final_res.push_str("</body></html>");
-        return Ok(final_res);
+        return final_res;
     }
 
     if !is_prod {
@@ -511,16 +553,16 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
     }
 
     if let Some(pos) = output.find("</head>") {
-        output.insert_str(pos, &style_assets);
+        output.insert_str(pos, style_assets);
     } else {
-        output.insert_str(0, &style_assets);
+        output.insert_str(0, style_assets);
     }
 
     if let Some(pos) = output.find("</body>") {
-        output.insert_str(pos, &script_assets);
+        output.insert_str(pos, script_assets);
     } else {
-        output.push_str(&script_assets);
+        output.push_str(script_assets);
     }
 
-    Ok(output)
+    output
 }

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use crate::eval::{self, ErmEval};
 use super::utils::*;
-use super::tree::{process_component_tree, process_component_tree_with_scope};
+use super::tree::{
+    TreeProcessOptions, process_component_tree_with_options, process_component_tree_with_scope,
+};
 
 fn extract_parent_scripts_from_content(content: &str) -> String {
     let mut parent_scripts = String::new();
@@ -35,6 +37,40 @@ pub fn compile_slotted_children(
     styles: &mut Vec<String>,
     state_vars: &mut Vec<String>,
 ) -> anyhow::Result<String> {
+    compile_slotted_children_with_options(
+        children_raw,
+        parent_content,
+        file_path,
+        parent_scope_id,
+        visited,
+        parent_slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scripts,
+        styles,
+        state_vars,
+        TreeProcessOptions::default(),
+    )
+}
+
+pub fn compile_slotted_children_with_options(
+    children_raw: &str,
+    parent_content: &str,
+    file_path: &str,
+    parent_scope_id: &str,
+    visited: &mut HashMap<String, String>,
+    parent_slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scripts: &mut Vec<String>,
+    styles: &mut Vec<String>,
+    state_vars: &mut Vec<String>,
+    options: TreeProcessOptions,
+) -> anyhow::Result<String> {
     let parent_scripts = extract_parent_scripts_from_content(parent_content);
     let parent_scripts_res = if !parent_scripts.is_empty() {
         let mut dummy_if = 9999;
@@ -57,7 +93,7 @@ pub fn compile_slotted_children(
 
     let mut children_full = parent_scripts;
     children_full.push_str(children_raw);
-    let children_res = process_component_tree_with_scope(
+    let children_res = process_component_tree_with_options(
         file_path,
         &children_full,
         visited,
@@ -67,6 +103,7 @@ pub fn compile_slotted_children(
         for_counter,
         state_var_sources,
         Some(parent_scope_id),
+        options,
     )?;
 
     let mut children_html = children_res.html;
@@ -388,6 +425,44 @@ pub fn resolve_suspense_loading(
     state_vars: &mut Vec<String>,
     html_buf: &mut String,
 ) -> anyhow::Result<Option<usize>> {
+    resolve_suspense_loading_with_options(
+        tag_name,
+        tag_content,
+        content,
+        i,
+        tag_end,
+        file_path,
+        visited,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scripts,
+        styles,
+        state_vars,
+        html_buf,
+        TreeProcessOptions::default(),
+    )
+}
+
+pub fn resolve_suspense_loading_with_options(
+    tag_name: &str,
+    tag_content: &str,
+    content: &str,
+    i: usize,
+    tag_end: usize,
+    file_path: &str,
+    visited: &mut HashMap<String, String>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scripts: &mut Vec<String>,
+    styles: &mut Vec<String>,
+    state_vars: &mut Vec<String>,
+    html_buf: &mut String,
+    options: TreeProcessOptions,
+) -> anyhow::Result<Option<usize>> {
     let mut parent_scripts = String::new();
     let mut temp_search = 0;
     while let Some(start_idx) = content[temp_search..].find("<script") {
@@ -406,7 +481,7 @@ pub fn resolve_suspense_loading(
     if !parent_scripts.is_empty() {
         let mut dummy_if = 9999;
         let mut dummy_for = 9999;
-        if let Ok(res) = process_component_tree(
+        if let Ok(res) = process_component_tree_with_options(
             file_path,
             &parent_scripts,
             visited,
@@ -415,6 +490,8 @@ pub fn resolve_suspense_loading(
             &mut dummy_if,
             &mut dummy_for,
             state_var_sources,
+            None,
+            options,
         ) {
             parent_scripts_res = Some(res);
         }
@@ -423,7 +500,7 @@ pub fn resolve_suspense_loading(
     let fallback_html = if let Some(fallback_expr) = extract_attribute(tag_content, "fallback") {
         let mut fallback_full = parent_scripts.clone();
         fallback_full.push_str(&fallback_expr);
-        let sub_res = process_component_tree(
+        let sub_res = process_component_tree_with_options(
             file_path,
             &fallback_full,
             visited,
@@ -432,6 +509,8 @@ pub fn resolve_suspense_loading(
             if_counter,
             for_counter,
             state_var_sources,
+            None,
+            options,
         )?;
         for s in sub_res.scripts {
             let is_parent_script = parent_scripts_res.as_ref().map_or(false, |r| r.scripts.contains(&s));
@@ -482,7 +561,7 @@ pub fn resolve_suspense_loading(
         let children_raw = &content[i + tag_end + 1..closing];
         let mut children_full = parent_scripts.clone();
         children_full.push_str(children_raw);
-        let children_res = process_component_tree(
+        let children_res = process_component_tree_with_options(
             file_path,
             &children_full,
             visited,
@@ -491,6 +570,8 @@ pub fn resolve_suspense_loading(
             if_counter,
             for_counter,
             state_var_sources,
+            None,
+            options,
         )?;
         for s in children_res.scripts {
             let is_parent_script = parent_scripts_res.as_ref().map_or(false, |r| r.scripts.contains(&s));
@@ -645,6 +726,44 @@ pub fn resolve_custom_component(
     state_vars: &mut Vec<String>,
     html_buf: &mut String,
 ) -> anyhow::Result<()> {
+    resolve_custom_component_with_options(
+        tag_name,
+        tag_content,
+        base_dir,
+        component_imports,
+        i,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scripts,
+        styles,
+        state_vars,
+        html_buf,
+        TreeProcessOptions::default(),
+    )
+}
+
+pub fn resolve_custom_component_with_options(
+    tag_name: &str,
+    tag_content: &str,
+    base_dir: &str,
+    component_imports: &HashMap<String, String>,
+    i: usize,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scripts: &mut Vec<String>,
+    styles: &mut Vec<String>,
+    state_vars: &mut Vec<String>,
+    html_buf: &mut String,
+    options: TreeProcessOptions,
+) -> anyhow::Result<()> {
     let source = resolve_component_source(tag_name, base_dir, component_imports);
 
     if let Some(source) = source {
@@ -689,7 +808,7 @@ pub fn resolve_custom_component(
         let (comp_params, _, _) =
             build_component_props_and_eval(tag_content, params, &[], Some(&anchor_id));
         let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
-        let sub_res = process_component_tree(
+        let sub_res = process_component_tree_with_options(
             &comp_path_str,
             &comp_content,
             visited,
@@ -698,6 +817,8 @@ pub fn resolve_custom_component(
             if_counter,
             for_counter,
             state_var_sources,
+            None,
+            options,
         );
         visited.remove(&comp_stack_key);
         let mut sub_res = sub_res?;
@@ -927,6 +1048,42 @@ pub fn resolve_local_component(
     state_vars: &mut Vec<String>,
     html_buf: &mut String,
 ) -> anyhow::Result<()> {
+    resolve_local_component_with_options(
+        tag_name,
+        tag_content,
+        local_comp,
+        file_path,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scripts,
+        styles,
+        state_vars,
+        html_buf,
+        TreeProcessOptions::default(),
+    )
+}
+
+pub fn resolve_local_component_with_options(
+    tag_name: &str,
+    tag_content: &str,
+    local_comp: &LocalFunctionComponent,
+    file_path: &str,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scripts: &mut Vec<String>,
+    styles: &mut Vec<String>,
+    state_vars: &mut Vec<String>,
+    html_buf: &mut String,
+    options: TreeProcessOptions,
+) -> anyhow::Result<()> {
     let comp_stack_key = format!("stack:{}:{}", file_path, tag_name);
     if visited.get(&comp_stack_key).map_or(false, |v| v == "IN_PROGRESS") {
         return Ok(());
@@ -936,7 +1093,7 @@ pub fn resolve_local_component(
     let (comp_params, _, _) = build_component_props_and_eval(tag_content, params, &[], None);
     let slot_marker = slot_html.map(|_| "__ERM_SLOT_CONTENT__");
 
-    let sub_res = process_component_tree(
+    let sub_res = process_component_tree_with_options(
         file_path,
         &local_comp.full_erm,
         visited,
@@ -945,6 +1102,8 @@ pub fn resolve_local_component(
         if_counter,
         for_counter,
         state_var_sources,
+        None,
+        options,
     );
 
     visited.remove(&comp_stack_key);

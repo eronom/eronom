@@ -1806,6 +1806,205 @@ fn test_component_spread_props_dynamic_reactivity_and_reverse_order() {
     assert!(!html.contains("el.innerHTML = `\n<div data-erm-line=\"17\" class=\"erm-card-data-e-85a0f7d9d78d9519\" data-erm-bind-id=\"${anchorId}erm-attr-76\" {...props}"), "fallback_html must strip raw spread token:\n{}", html);
 }
 
+#[test]
+fn test_compile_erm_to_er_builder_static_elision_and_pure_return() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        import Text from '@eds/Text.erm';
+    </script>
+    <Card>
+        <Text>Static Cranelift Shell</Text>
+    </Card>
+    "#;
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "index.erm",
+        content,
+        "render_page_index",
+        true,
+        true,
+    )
+    .expect("compile_erm_to_er_builder failed");
+
+    assert!(lowered.is_pure_static, "Expected static EDS page to fold cleanly");
+    assert!(!lowered.uses_client_runtime, "Expected zero client JS on pure static page");
+    assert!(
+        lowered.er_source.contains("export fn render_page_index(c)"),
+        "Missing builder function:\n{}",
+        lowered.er_source
+    );
+    assert!(
+        lowered.er_source.contains("Static Cranelift Shell")
+            && !lowered.er_source.contains("arrayPush(__erm_buf"),
+        "Static page should emit direct return literal without buffer pushes:\n{}",
+        lowered.er_source
+    );
+    assert!(
+        !lowered.er_source.contains("<script"),
+        "Pure static lowered output must not emit client <script> tags:\n{}",
+        lowered.er_source
+    );
+
+    let tokens = crate::frontend::lexer::lex(&lowered.er_source);
+    let mut parser = crate::frontend::Parser::new(tokens);
+    let stmts = parser.parse().expect("Lowered static .er output must parse cleanly");
+    assert!(!stmts.is_empty());
+}
+
+#[test]
+fn test_compile_erm_to_er_builder_dynamic_if_for_escape_and_execution() {
+    let content = r#"
+    <script server>
+        let role = c.req.query.role
+        let filter = c.req.query.q
+        let items = c.req.params.items
+    </script>
+    <script>
+        const clicks = useState(2)
+    </script>
+    <style>
+        .hero { color: #2563eb; }
+    </style>
+
+    <main class="hero">
+        <h1>Role: {role}</h1>
+        <button onClick={() => clicks++}>Clicks: {clicks}</button>
+        @if filter === "vip" {
+            <p class="vip">VIP View</p>
+        } @elseif filter === "basic" {
+            <p class="basic">Basic View</p>
+        } @else {
+            <p class="all">All View</p>
+        }
+        <ul>
+            @for item, idx in items {
+                <li>{idx}: {item}</li>
+            } @empty {
+                <li class="empty">Empty Items</li>
+            }
+        </ul>
+    </main>
+    "#;
+
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "dashboard.erm",
+        content,
+        "render_page_dashboard",
+        false,
+        true,
+    )
+    .expect("compile_erm_to_er_builder failed");
+
+    assert!(!lowered.is_pure_static);
+    assert!(lowered.uses_client_runtime);
+    assert!(lowered.er_source.contains("if (filter == \"vip\")"));
+    assert!(lowered.er_source.contains("else if (filter == \"basic\")"));
+    assert!(lowered.er_source.contains("for (item in __erm_list_0)"));
+    assert!(lowered.er_source.contains("__erm_escape_html(role)"));
+    assert!(lowered.er_source.contains("__erm_escape_html(clicks)"));
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("eronom_lower_er_test_{}", unique));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let mut vm = crate::vm::execute::VM::new();
+    vm.register_global(
+        "arrayLen",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_len),
+    );
+    vm.register_global(
+        "arrayPush",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_push),
+    );
+    crate::vm::er_http::register_eronom_file_api(&mut vm).unwrap();
+
+    let check_script = format!(
+        r#"{}
+let out1 = render_page_dashboard({{
+  req: {{
+    query: {{ role: "<script>admin</script>", q: "vip" }},
+    params: {{ items: ["First", "Second"] }}
+  }}
+}})
+let out2 = render_page_dashboard({{
+  req: {{
+    query: {{ role: "guest", q: "other" }},
+    params: {{ items: [] }}
+  }}
+}})
+export let __test_result = [out1, out2]
+"#,
+        lowered.er_source
+    );
+    let check_file = temp_dir.join("dashboard_check.er");
+    std::fs::write(&check_file, &check_script).unwrap();
+    let stmts = crate::frontend::parse_and_resolve_imports(&check_file)
+        .expect("Lowered dynamic .er module + driver must parse cleanly");
+    let func = crate::vm::compiler::Compiler::new()
+        .compile(&stmts)
+        .expect("Lowered .er module must compile cleanly");
+    let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Function(Box::new(func)));
+    vm.run_function_ptr(ptr).expect("VM run failed");
+
+    let res_val = *vm
+        .get_global("__test_result")
+        .expect("__test_result global missing");
+    assert!(res_val.is_array());
+    let (out1, out2) = unsafe {
+        if let crate::vm::gc::GcData::Array(ref arr) = (*res_val.as_gc_ptr()).data {
+            (
+                arr[0].as_str().unwrap_or("").to_string(),
+                arr[1].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            panic!("Expected array result");
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        out1.contains("Role: &lt;script&gt;admin&lt;/script&gt;"),
+        "Expected XSS-escaped role in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains("class=\"vip\">VIP View</p>"),
+        "Expected VIP branch in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(">0: First</li>") && out1.contains(">1: Second</li>"),
+        "Expected @for indexed items in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(">2</span>"),
+        "Expected server initial count=2 inside hydrated span:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(".hero"),
+        "Expected scoped <style> block preserved:\n{}",
+        out1
+    );
+
+    assert!(out2.contains("Role: guest"), "Expected guest in out2:\n{}", out2);
+    assert!(
+        out2.contains("class=\"all\">All View</p>"),
+        "Expected @else branch in out2:\n{}",
+        out2
+    );
+    assert!(
+        out2.contains("class=\"empty\">Empty Items</li>"),
+        "Expected @empty branch in out2:\n{}",
+        out2
+    );
+}
+
 
 
 
