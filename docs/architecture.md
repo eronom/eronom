@@ -14,12 +14,12 @@ flowchart TD
     subgraph Execution ["Execution & Compilation Engines"]
         AST --> BC_COMP["Bytecode Compiler (src/vm/compiler.rs)"]
         BC_COMP --> VM["Stack VM Interpreter (src/vm/execute.rs)"]
-        BC_COMP --> MIR_JIT["MIR JIT Compiler (src/jit/)"]
+        BC_COMP --> CLIF_JIT["Cranelift JIT Compiler (crates/eronom-vm/src/jit/)"]
         BC_COMP --> AOT["AOT Machine Code Gen (src/jit/aot/)"]
         BC_COMP --> CLIF["Cranelift Backend (src/toolchain/)"]
         
         VM --> GC["Mark & Sweep GC + Map Pooling (src/vm/gc.rs)"]
-        MIR_JIT --> NATIVE["Native Machine Code (x86_64 / ARM64)"]
+        CLIF_JIT --> NATIVE["Native Machine Code (x86_64 / ARM64)"]
         AOT --> BIN["Standalone Native Binary (ELF / PE64 / Mach-O)"]
     end
 
@@ -72,9 +72,9 @@ flowchart TD
 
 ## 3. Just-In-Time & Ahead-Of-Time Compilation (`src/jit/`)
 
-### MIR JIT Compiler
-- Transforms bytecode chunks into Vladimir Makarov's Medium-Level Intermediate Representation (MIR).
-- Compiles hot functions dynamically into native machine code, bypassing the bytecode interpreter loop for compute-intensive blocks.
+### Cranelift JIT Compiler (`crates/eronom-vm/src/jit/`)
+- Transforms bytecode chunks into Cranelift SSA intermediate representation (`clif.rs`).
+- Compiles hot functions dynamically into native machine code with zero C dependencies, bypassing the bytecode interpreter loop for compute-intensive blocks.
 
 ### Standalone AOT Native Generation (`src/jit/aot/`)
 - Eronom includes native object and binary writers:
@@ -83,8 +83,8 @@ flowchart TD
   - **`macho_writer.rs`**: Generates standalone Mach-O executables for macOS.
   - **`linker.rs`**: Coordinates native AOT machine code generation and executable linking without requiring an installed runtime.
 
-### Cranelift Toolchain (`src/toolchain/`)
-- Optional pure-Rust native code generation backend accessed via `eronom toolchain add cranelift` and `eronom build --cranelift`.
+### Cranelift Toolchain (`src/toolchain/`, `crates/eronom-cranelift/`)
+- Pure-Rust Cranelift native code generation backend (default for standalone `.er` builds, and manageable via `eronom toolchain add cranelift` / `eronom build --cranelift`).
 
 ---
 

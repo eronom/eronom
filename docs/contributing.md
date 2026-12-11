@@ -8,7 +8,7 @@ Thank you for contributing to Eronom! This guide outlines the development workfl
 
 To build and develop Eronom, your system needs:
 - **Rust Toolchain**: Stable `rustc` and `cargo` (1.75+).
-- **C/C++ Compiler**: GCC, Clang (Linux/macOS), or MSVC (Windows) for native C++ `uWebSockets` and Vladimir Makarov's `MIR` JIT engine.
+- **C/C++ Compiler**: GCC, Clang (Linux/macOS), or MSVC (Windows) for native C/C++ networking dependencies (`uWebSockets`, `libuv`, and `boringssl`).
 - **CMake & Make**: For building native dependencies in `deps/`.
 - **Static C++ Libraries (Optional for Linux Release Builds)**:
   - Fedora / RHEL: `sudo dnf install libstdc++-static libatomic-static`

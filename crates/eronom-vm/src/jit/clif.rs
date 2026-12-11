@@ -1358,7 +1358,3 @@ pub fn clif_reset_jit_state() {
         *cell.borrow_mut() = None;
     });
 }
-
-pub unsafe fn clif_cleanup_jit(_ptr: *mut c_void) {
-    clif_reset_jit_state();
-}

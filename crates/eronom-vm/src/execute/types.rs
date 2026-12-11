@@ -31,7 +31,6 @@ pub struct VM {
     pub stack: Vec<Value>,
     pub globals: FnvHashMap<Box<str>, Value>,
     pub error: Option<String>,
-    pub mir_ctx: Option<*mut std::ffi::c_void>,
     pub use_jit: bool,
     pub jit_threshold: usize,
     pub alloc_count_local: usize,
@@ -49,24 +48,20 @@ pub struct VM {
 
 pub type JitCompileFn = fn(&mut VM, *mut crate::vm::gc::GcObject) -> *const std::ffi::c_void;
 pub type JitResetFn = fn();
-pub type JitCleanupFn = unsafe fn(*mut std::ffi::c_void);
 pub type JitResetIcFn = fn();
 
 pub static mut JIT_COMPILE_HOOK: Option<JitCompileFn> = None;
 pub static mut JIT_RESET_HOOK: Option<JitResetFn> = None;
-pub static mut JIT_CLEANUP_HOOK: Option<JitCleanupFn> = None;
 pub static mut JIT_RESET_IC_HOOK: Option<JitResetIcFn> = None;
 
 pub fn set_jit_hooks(
     compile: JitCompileFn,
     reset: JitResetFn,
-    cleanup: JitCleanupFn,
     reset_ic: JitResetIcFn,
 ) {
     unsafe {
         JIT_COMPILE_HOOK = Some(compile);
         JIT_RESET_HOOK = Some(reset);
-        JIT_CLEANUP_HOOK = Some(cleanup);
         JIT_RESET_IC_HOOK = Some(reset_ic);
     }
 }
@@ -92,13 +87,6 @@ impl Drop for VM {
         self.free_raw_stack_for_depth(0);
         self.raw_str_pins.clear();
         trigger_jit_reset_ic();
-        if let Some(ctx) = self.mir_ctx {
-            unsafe {
-                if let Some(cleanup) = JIT_CLEANUP_HOOK {
-                    cleanup(ctx);
-                }
-            }
-        }
     }
 }
 

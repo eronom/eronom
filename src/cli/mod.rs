@@ -123,10 +123,9 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             aot,
             in_process,
             cranelift,
-            mir,
         } => {
-            if sc && (cranelift || aot || mir) {
-                anyhow::bail!("Cannot use --sc together with --cranelift, --aot, or --mir.");
+            if sc && (cranelift || aot) {
+                anyhow::bail!("Cannot use --sc together with --cranelift or --aot.");
             }
 
             if dir.starts_with("target=") || dir.starts_with("target:") {
@@ -140,7 +139,6 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             let wants_binary = sc
                 || aot
                 || cranelift
-                || mir
                 || output.is_some()
                 || target.is_some()
                 || runner_stub.is_some()
@@ -175,8 +173,8 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                 ensure_parent_dir(&out_path)?;
 
                 let use_sc = sc
-                    || (runner_stub.is_some() && !aot && !cranelift && !mir)
-                    || (no_clif && !aot && !cranelift && !mir);
+                    || (runner_stub.is_some() && !aot && !cranelift)
+                    || (no_clif && !aot && !cranelift);
                 if use_sc {
                     package_self_contained(
                         script_path,
@@ -185,7 +183,7 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         target.as_deref(),
                         runner_stub.as_deref(),
                     )?;
-                } else if (aot && !(cranelift || mir || in_process)) || (aot && no_clif) {
+                } else if (aot && !(cranelift || in_process)) || (aot && no_clif) {
                     println!(
                         "Compiling {} into native standalone binary (AOT): {}",
                         script_path.display(),
@@ -250,7 +248,7 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
 
                 ensure_parent_dir(&out_path)?;
 
-                if !sc && (cranelift || mir || (aot && in_process)) && !no_clif {
+                if !sc && (cranelift || (aot && in_process)) && !no_clif {
                     println!(
                         "Compiling {} into native standalone binary with Cranelift: {}",
                         script_to_compile.display(),

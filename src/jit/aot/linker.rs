@@ -260,15 +260,6 @@ pub fn build_aot_binary_with_target_and_options(
     build_aot_binary_full(script_path, output_path, target, prefer_in_process, custom_stub)
 }
 
-/// Build an Eronom script ahead-of-time.
-pub fn build_aot_binary_with_mir(
-    script_path: &Path,
-    output_path: &Path,
-    target: Option<&str>,
-) -> anyhow::Result<()> {
-    crate::toolchain::run_cranelift_build(script_path, output_path, target)
-}
-
 fn build_aot_binary_full(
     script_path: &Path,
     output_path: &Path,

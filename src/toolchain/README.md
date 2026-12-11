@@ -6,7 +6,7 @@ The toolchain subsystem manages optional native code generation backends, extern
 
 ## Overview
 
-Eronom supports modular backend toolchains, allowing developers to switch between Vladimir Makarov's MIR JIT framework and pure-Rust Cranelift code generation for native AOT compilation.
+Eronom manages the pure-Rust Cranelift native code generation toolchain (`eronom-cranelift`) and target runtime stubs for AOT compilation.
 
 ---
 

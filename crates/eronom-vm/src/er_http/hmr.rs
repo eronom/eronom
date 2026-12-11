@@ -158,7 +158,7 @@ pub fn check_and_reload_script_if_needed(vm: &mut VM) {
     
     println!("[HTTP] File change detected, reloading script: {}...", path);
     
-    // Safely free old MIR JIT buffers and clear code caches on reload
+    // Safely reset Cranelift JIT code caches on reload
     crate::vm::execute::types::trigger_jit_reset();
 
     let old_routes = ROUTES.with(|r| std::mem::take(&mut *r.borrow_mut()));

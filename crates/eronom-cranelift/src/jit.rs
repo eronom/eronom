@@ -1359,10 +1359,6 @@ pub fn clif_reset_jit_state() {
     });
 }
 
-pub unsafe fn clif_cleanup_jit(_ptr: *mut c_void) {
-    clif_reset_jit_state();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -179,7 +179,7 @@ mode = "ssr" # "ssr" | "ssg" | "ppr"
 output_dir = "dist"
 
 [toolchain]
-backend = "mir" # "mir" | "cranelift"
+backend = "cranelift" # "cranelift"
 ```
 
 ---

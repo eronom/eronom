@@ -23,7 +23,7 @@
 
 **Eronom** is an all-in-one execution platform engineered for low-latency web services, reactive applications, and standalone native binary compilation:
 
-1. **Custom Virtual Machine & JIT Engine**: Combines a register-based bytecode VM with Vladimir Makarov's lightweight **MIR JIT compiler** and a pure-Rust **Cranelift AOT backend**.
+1. **Custom Virtual Machine & JIT Engine**: Combines a register-based bytecode VM with a pure-Rust **Cranelift JIT & AOT compiler backend**.
 2. **Native C++ Networking with Dynamic HMR**: Powered by native C++ `uWebSockets` bindings. Reloads routing and VM logic on-the-fly *without* terminating active TCP connections or restarting the main OS process.
 3. **Colorless Structured Concurrency**: Executes non-blocking I/O and asynchronous tasks directly inside ordinary functions without the viral infectiousness of async/await function coloring.
 4. **ERM Reactive Component Engine**: Single-file component framework (`.erm`) combining server-rendered HTML, scoped CSS, and client-side reactive state binding (`useState`).
@@ -198,13 +198,13 @@ eronom/
 ├── src/
 │   ├── frontend/         # Lexer, recursive-descent parser, AST, static type checker
 │   ├── vm/               # Stack bytecode VM, Garbage Collector, uWebSockets C++ FFI
-│   ├── jit/              # Vladimir Makarov's MIR JIT and native AOT compiler (ELF/PE/Mach-O)
+│   ├── jit/              # Cranelift JIT hooks and native AOT compiler (ELF/PE/Mach-O)
 │   ├── toolchain/        # Toolchain discovery and Cranelift native backend
 │   └── cli/              # CLI argument parser and commands
 ├── libs/
 │   └── erm/              # Reactive component template compiler, SSR/SSG engine, HMR server
 ├── std/                  # Standard libraries (std/http.er, std/io.er)
-├── deps/                 # Vendored native C/C++ dependencies (mir, uWebSockets, libuv)
+├── deps/                 # Vendored native dependencies (cranelift, boringssl, uWebSockets, libuv, mimalloc)
 ├── docs/                 # In-depth architectural and developer documentation
 ├── AGENTS.md             # Developer & AI coding agent architecture manual
 └── README.md             # Project landing page and quickstart
@@ -216,7 +216,7 @@ eronom/
 
 Dive deeper into Eronom's internals and guides:
 
-* 🏗️ **[Architecture & Internals](docs/architecture.md)**: Virtual machine, instruction set, MIR JIT, AOT machine code gen, GC map pooling, and C++ FFI networking.
+* 🏗️ **[Architecture & Internals](docs/architecture.md)**: Virtual machine, instruction set, Cranelift JIT, AOT machine code gen, GC map pooling, and C++ FFI networking.
 * 📖 **[Language Tour & Syntax Guide](docs/language-tour.md)**: Comprehensive language specification, types, structs, embedding, and concurrency.
 * 🧩 **[ERM Component Framework](docs/erm-framework.md)**: Component syntax, `useState`, template blocks, scoped CSS, and SSR/SSG/PPR.
 * ⚙️ **[CLI Reference & Config](docs/cli-reference.md)**: Detailed command options, `eronom.toml` schema, and environment variables.

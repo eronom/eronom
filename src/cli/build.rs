@@ -295,12 +295,11 @@ fn is_ignored_build_file(name_str: &str, path: &Path) -> bool {
     name_str == "Cargo.lock" ||
     name_str == "cargo.log" ||
     name_str == "build.rs" ||
-    name_str == "temp_compiled.mir" ||
     name_str == "eronom" ||
     name_str == "hmr.js" ||
     name_str == "LICENSE" ||
     name_str == "README.md" ||
-    path.extension().map_or(false, |ext| ext == "rs" || ext == "py" || ext == "log" || ext == "mir" || ext == "exe")
+    path.extension().map_or(false, |ext| ext == "rs" || ext == "py" || ext == "log" || ext == "exe")
 }
 
 pub fn process_static_assets(

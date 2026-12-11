@@ -113,7 +113,6 @@ pub enum Commands {
         aot: bool,
         in_process: bool,
         cranelift: bool,
-        mir: bool,
     },
     /// Start the server in production mode
     Start {
@@ -181,7 +180,6 @@ pub const BUILD_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::
     "--aot                       Compile ahead-of-time (AOT) to standalone native binary",
     "--in-process/--no-cc        Build standalone binary in-process without external cc",
     "--cranelift                 Use pure-Rust Cranelift backend (default for scripts)",
-    "--mir                       [Deprecated] Legacy alias for native code generation",
     "-h, --help                  Print help",
 ));
 pub static BUILD_TABLE: &eronom_clap::ConvertedTable = eronom_clap::comptime_table!(BUILD_PARAMS, cold);
@@ -279,7 +277,6 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let aot = parsed.flag("--aot");
             let in_process = parsed.flag("--in-process") || parsed.flag("--no-cc");
             let cranelift = parsed.flag("--cranelift");
-            let mir = parsed.flag("--mir");
             Ok(Commands::Build {
                 dir,
                 target,
@@ -292,7 +289,6 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
                 aot,
                 in_process,
                 cranelift,
-                mir,
             })
         }
         "start" => {

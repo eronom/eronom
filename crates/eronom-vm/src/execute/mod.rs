@@ -53,7 +53,6 @@ impl VM {
             stack: Vec::with_capacity(1024),
             globals: FnvHashMap::default(),
             error: None,
-            mir_ctx: None,
             use_jit,
             jit_threshold,
             alloc_count_local: 0,
