@@ -657,6 +657,35 @@ mod tests {
         }
     }
 
+    fn assert_generic_external_stub_layout(dist_dir: &std::path::Path) -> std::path::PathBuf {
+        let bin_path = dist_dir.join(if cfg!(windows) {
+            "ermproject.exe"
+        } else {
+            "ermproject"
+        });
+        let eraot_path = dist_dir.join("app.eraot");
+        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
+        assert!(eraot_path.is_file(), "app.eraot missing in dist/");
+        assert!(!dist_dir.join("server.aot.er").exists(), "Intermediate .er must not be shipped");
+        assert!(!dist_dir.join("server").exists(), "Intermediate server/ must not be shipped");
+        assert_dir_has_no_source_scripts(dist_dir);
+
+        let bin_bytes = std::fs::read(&bin_path).expect("read dist/ermproject");
+        let embedded = eronom_core::aot_payload::AotNativePayload::extract_from_executable_bytes(&bin_bytes)
+            .expect("scan generic stub executable trailer");
+        assert!(
+            embedded.is_none(),
+            "Generic stub binary must NOT embed an ERONOM_AOT_v1 trailer"
+        );
+
+        let eraot_bytes = std::fs::read(&eraot_path).expect("read dist/app.eraot");
+        assert!(
+            eronom_core::aot_payload::AotNativePayload::decode(&eraot_bytes).is_ok(),
+            "External app.eraot must decode as valid ERONOM_AOT_v1 payload"
+        );
+        bin_path
+    }
+
     #[test]
     fn test_build_project_ssg_external_bundle_http_e2e() {
         let Some(bins) = find_debug_external_test_bins() else {
@@ -711,16 +740,8 @@ mod tests {
             String::from_utf8_lossy(&build_out.stderr)
         );
 
-        let bin_path = dist_dir.join(if cfg!(windows) {
-            "ermproject.exe"
-        } else {
-            "ermproject"
-        });
-        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
-        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
+        let bin_path = assert_generic_external_stub_layout(&dist_dir);
         assert!(dist_dir.join("app/pages/index.html").is_file(), "index.html missing in dist/");
-        assert!(!dist_dir.join("server.aot.er").exists(), "Intermediate .er must not be shipped");
-        assert!(!dist_dir.join("server").exists(), "Intermediate server/ must not be shipped");
 
         let mut srv = Command::new(&bin_path)
             .current_dir(&other_cwd)
@@ -812,14 +833,7 @@ mod tests {
             String::from_utf8_lossy(&build_out.stderr)
         );
 
-        let bin_path = dist_dir.join(if cfg!(windows) {
-            "ermproject.exe"
-        } else {
-            "ermproject"
-        });
-        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
-        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
-        assert_dir_has_no_source_scripts(&dist_dir);
+        let bin_path = assert_generic_external_stub_layout(&dist_dir);
 
         let mut srv = Command::new(&bin_path)
             .current_dir(&other_cwd)
@@ -928,7 +942,7 @@ mod tests {
         let proj_dir = temp_dir.join("ermproject");
         let dist_dir = temp_dir.join("dist");
         let other_cwd = temp_dir.join("other_cwd");
-        std::fs::create_dir_all(proj_dir.join("app/pages")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("app/pages/deal")).unwrap();
         std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
         std::fs::create_dir_all(&other_cwd).unwrap();
 
@@ -939,7 +953,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             proj_dir.join("app/pages/index.erm"),
-            "<script server>\nlet title = c.req.query.deal || \"DefaultDeal\";\nlet badges = [\"Flash\", \"Verified\"];\n</script>\n<header><h1>PPR Shell Banner</h1></header>\n<Loading fallback={<div class=\"skeleton\">Loading deals...</div>}>\n  <div class=\"deal-card\"><h3>Deal: {title}</h3><ul>@for b in badges {<li>{b}</li>}</ul></div>\n</Loading>\n",
+            "<script server>\nlet title = c.req.query.deal || \"DefaultDeal\";\nlet badges = [\"Flash\", \"Verified\"];\nlet region = c.req.query.region || \"US\";\n</script>\n<header><h1>PPR Shell Banner</h1></header>\n<Loading fallback={<div class=\"skeleton\">Loading deals...</div>}>\n  <div class=\"deal-card\"><h3>Deal: {title}</h3><ul>@for b in badges {<li>{b}</li>}</ul></div>\n</Loading>\n<Loading fallback={<span>Loading region...</span>}>\n  <p class=\"region\">Region: {region}</p>\n</Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/deal/[id].erm"),
+            "<script server>\nlet did = c.req.params.id;\n</script>\n<h2>Deal Page Frame</h2>\n<Loading fallback={<div class=\"skel-id\">Loading item...</div>}>\n  <p class=\"deal-id\">ID={did}</p>\n</Loading>\n",
         )
         .unwrap();
         std::fs::write(
@@ -972,19 +991,20 @@ mod tests {
             String::from_utf8_lossy(&build_out.stderr)
         );
 
-        let bin_path = dist_dir.join(if cfg!(windows) {
-            "ermproject.exe"
-        } else {
-            "ermproject"
-        });
-        assert!(bin_path.is_file(), "Generic stub binary missing in dist/");
-        assert!(dist_dir.join("app.eraot").is_file(), "app.eraot missing in dist/");
-        assert_dir_has_no_source_scripts(&dist_dir);
+        let bin_path = assert_generic_external_stub_layout(&dist_dir);
 
         let shell_disk = std::fs::read_to_string(dist_dir.join("app/pages/index.html")).unwrap();
         assert!(shell_disk.contains("PPR Shell Banner"));
         assert!(shell_disk.contains("data-erm-hole=\"0\""));
+        assert!(shell_disk.contains("data-erm-hole=\"1\""));
         assert!(shell_disk.contains("Loading deals..."));
+        assert!(shell_disk.contains("Loading region..."));
+
+        let deal_shell_disk =
+            std::fs::read_to_string(dist_dir.join("app/pages/deal/[id].html")).unwrap();
+        assert!(deal_shell_disk.contains("Deal Page Frame"));
+        assert!(deal_shell_disk.contains("data-erm-hole=\"0\""));
+        assert!(deal_shell_disk.contains("Loading item..."));
 
         let about_disk = std::fs::read_to_string(dist_dir.join("app/pages/about.html")).unwrap();
         assert!(about_disk.contains("Static Block Folded"));
@@ -999,7 +1019,11 @@ mod tests {
 
         let home = send_http_with_retry(
             port,
-            b"GET /?deal=<Turbo>&v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET /?deal=<Turbo>&region=EU&v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let deal_param = send_http_with_retry(
+            port,
+            b"GET /deal/pro99 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         );
         let about = send_http_with_retry(
             port,
@@ -1020,6 +1044,7 @@ mod tests {
 
         let stderr = String::from_utf8_lossy(&srv_out.stderr);
         let home = home.expect("GET / response");
+        let deal_param = deal_param.expect("GET /deal/pro99 response");
         let about = about.expect("GET /about response");
         let ping = ping.expect("GET /api/ping response");
         let leak_eraot = leak_eraot.expect("GET /app.eraot response");
@@ -1030,23 +1055,36 @@ mod tests {
                 && home_lower.contains("transfer-encoding: chunked")
                 && home.contains("PPR Shell Banner")
                 && home.contains("data-erm-hole=\"0\"")
+                && home.contains("data-erm-hole=\"1\"")
                 && home.contains("Loading deals...")
+                && home.contains("Loading region...")
                 && home.contains("<template data-erm-hole-content=\"0\">")
                 && home.contains("Deal: &lt;Turbo&gt;")
                 && home.contains("Flash</li>")
                 && home.contains("Verified</li>")
+                && home.contains("<template data-erm-hole-content=\"1\">")
+                && home.contains("Region: EU</p>")
                 && home.contains("</body></html>"),
             "GET / chunked PPR response:\n{}\nstderr: {}",
             home,
             stderr
         );
-        let shell_pos = home.find("data-erm-hole=\"0\"").unwrap();
-        let hole_pos = home.find("<template data-erm-hole-content=\"0\">").unwrap();
+        let shell_pos = home.find("data-erm-hole=\"1\"").unwrap();
+        let hole0_pos = home.find("<template data-erm-hole-content=\"0\">").unwrap();
+        let hole1_pos = home.find("<template data-erm-hole-content=\"1\">").unwrap();
         let close_pos = home.rfind("</body></html>").unwrap();
         assert!(
-            shell_pos < hole_pos && hole_pos < close_pos,
-            "Expected shell -> hole template -> closing tags order in:\n{}",
+            shell_pos < hole0_pos && hole0_pos < hole1_pos && hole1_pos < close_pos,
+            "Expected shell -> hole 0 -> hole 1 -> closing tags order in:\n{}",
             home
+        );
+        assert!(
+            deal_param.contains("200")
+                && deal_param.contains("Deal Page Frame")
+                && deal_param.contains("ID=pro99</p>"),
+            "GET /deal/pro99 response:\n{}\nstderr: {}",
+            deal_param,
+            stderr
         );
         assert!(
             about.contains("200")
