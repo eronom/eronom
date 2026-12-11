@@ -83,7 +83,7 @@ Visit `http://localhost:3000/health`. Edit `server.er` while the server is runni
 * **Zero Async Function Coloring**: Non-blocking I/O without the burden of marking entire call stacks as `async`/`await`.
 * **Scoped Reactivity & Server Rendering**: Full support for Server-Side Rendering (SSR), Static Site Generation (SSG), and Partial Prerendering (PPR) using `.erm` component files.
 * **Mark-and-Sweep GC with Map Pooling**: Custom Garbage Collector equipped with pre-allocated pooled HashMaps to eliminate heap churn and allocator fragmentation under high HTTP loads.
-* **Ahead-of-Time Native Binary Compilation**: Compile `.er` scripts straight into standalone native executables (`eronom build --aot`).
+* **Ahead-of-Time Native Binary Compilation**: Compile `.er` scripts straight into standalone native executables (`eronom build server.er -o dist/server`).
 
 ---
 
@@ -182,7 +182,7 @@ The `eronom` CLI provides an integrated suite for full-stack development:
 | **`eronom <script.er>`** | Execute a script directly | `eronom server.er` |
 | **`eronom init`** | Scaffold a new Eronom application | `eronom init my-app --git` |
 | **`eronom dev`** | Start local dev server with WebSocket HMR | `eronom dev -p 3000` |
-| **`eronom build`** | Compile for SSR, SSG, or standalone native binary | `eronom build --aot -o dist/server` |
+| **`eronom build`** | Compile for SSR, SSG, or standalone native binary | `eronom build server.er -o dist/server` |
 | **`eronom start`** | Run production server | `eronom start -p 8080` |
 | **`eronom check`** | Statically type-check scripts (supports `--json`) | `eronom check server.er --json` |
 | **`eronom test`** | Run integrated test suites | `eronom test tests/` |

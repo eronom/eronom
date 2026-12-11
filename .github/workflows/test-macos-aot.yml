@@ -97,8 +97,8 @@ jobs:
           print(neg)
           EOF
 
-          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos -o ci-macos-out/mac_aot_arm64
-          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos-x86_64 -o ci-macos-out/mac_aot_x64
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er -t macos -o ci-macos-out/mac_aot_arm64
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er -t macos-x86_64 -o ci-macos-out/mac_aot_x64
 
           ls -lh ci-macos-out/
           ARM64_SIZE=$(wc -c < ci-macos-out/mac_aot_arm64)
@@ -195,8 +195,8 @@ jobs:
 
       - name: Build and run native macOS AOT binaries via host linker
         run: |
-          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -o ci-macos-out/mac_aot_host
-          ./target/debug/eronom build ci-macos-out/mac_aot_test.er --aot -t macos-x86_64 -o ci-macos-out/mac_aot_host_x64
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er -o ci-macos-out/mac_aot_host
+          ./target/debug/eronom build ci-macos-out/mac_aot_test.er -t macos-x86_64 -o ci-macos-out/mac_aot_host_x64
           ls -lh ci-macos-out/mac_aot_host ci-macos-out/mac_aot_host_x64
           otool -L ci-macos-out/mac_aot_host ci-macos-out/mac_aot_host_x64
           codesign --verify --verbose=4 ci-macos-out/mac_aot_host
@@ -242,7 +242,7 @@ jobs:
               print("timer:" + total)
           }, 10)
           EOF
-          ./target/debug/eronom build ci-macos-out/mac_gc_test.er --aot -o ci-macos-out/mac_gc_bin
+          ./target/debug/eronom build ci-macos-out/mac_gc_test.er -o ci-macos-out/mac_gc_bin
           OUT_GC=$(./ci-macos-out/mac_gc_bin)
           echo "=== GC-stub binary stdout ==="
           echo "$OUT_GC"
@@ -263,7 +263,7 @@ jobs:
               }
           })
           EOF
-          ./target/debug/eronom build ci-macos-out/mac_http_plain.er --aot -o ci-macos-out/mac_http_plain_bin
+          ./target/debug/eronom build ci-macos-out/mac_http_plain.er -o ci-macos-out/mac_http_plain_bin
           ./ci-macos-out/mac_http_plain_bin &
           SRV_PID=$!
           trap "kill $SRV_PID 2>/dev/null || true" EXIT
@@ -343,7 +343,7 @@ jobs:
             ARCH="${PAIR##*:}"
             for KIND in gc http_plain http_tls; do
               OUT="ci-cross-out/mac_${ARCH}_${KIND}"
-              ./target/debug/eronom build "ci-cross-out/cross_${KIND}.er" --aot -t "$TARGET" -o "$OUT"
+              ./target/debug/eronom build "ci-cross-out/cross_${KIND}.er" -t "$TARGET" -o "$OUT"
               file "$OUT" | grep -q "Mach-O"
               grep -qa "ERONOM_AOT_v1" "$OUT"
             done

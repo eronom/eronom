@@ -120,12 +120,11 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             ssg,
             ppr,
             sc,
-            aot,
-            in_process,
+            in_process: _,
             cranelift,
         } => {
-            if sc && (cranelift || aot) {
-                anyhow::bail!("Cannot use --sc together with --cranelift or --aot.");
+            if sc && cranelift {
+                anyhow::bail!("Cannot use --sc together with --cranelift.");
             }
 
             if dir.starts_with("target=") || dir.starts_with("target:") {
@@ -137,7 +136,6 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             let resolved_script = resolve_build_script_path(raw_path, &dir);
             let is_script = resolved_script.is_some();
             let wants_binary = sc
-                || aot
                 || cranelift
                 || output.is_some()
                 || target.is_some()
@@ -173,8 +171,8 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                 ensure_parent_dir(&out_path)?;
 
                 let use_sc = sc
-                    || (runner_stub.is_some() && !aot && !cranelift)
-                    || (no_clif && !aot && !cranelift);
+                    || (runner_stub.is_some() && !cranelift)
+                    || (no_clif && !cranelift);
                 if use_sc {
                     package_self_contained(
                         script_path,
@@ -182,19 +180,6 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         &out_path,
                         target.as_deref(),
                         runner_stub.as_deref(),
-                    )?;
-                } else if (aot && !(cranelift || in_process)) || (aot && no_clif) {
-                    println!(
-                        "Compiling {} into native standalone binary (AOT): {}",
-                        script_path.display(),
-                        out_path.display()
-                    );
-                    crate::jit::aot::build_aot_binary_with_target_and_options(
-                        script_path,
-                        &out_path,
-                        target.as_deref(),
-                        in_process,
-                        runner_stub.as_deref().map(Path::new),
                     )?;
                 } else {
                     if no_clif {
@@ -248,7 +233,7 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
 
                 ensure_parent_dir(&out_path)?;
 
-                if !sc && (cranelift || (aot && in_process)) && !no_clif {
+                if !sc && cranelift && !no_clif {
                     println!(
                         "Compiling {} into native standalone binary with Cranelift: {}",
                         script_to_compile.display(),
@@ -258,19 +243,6 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
                         &script_to_compile,
                         &out_path,
                         target.as_deref(),
-                    )?;
-                } else if !sc && aot {
-                    println!(
-                        "Compiling {} into native standalone binary (AOT): {}",
-                        script_to_compile.display(),
-                        out_path.display()
-                    );
-                    crate::jit::aot::build_aot_binary_with_target_and_options(
-                        &script_to_compile,
-                        &out_path,
-                        target.as_deref(),
-                        in_process,
-                        runner_stub.as_deref().map(Path::new),
                     )?;
                 } else {
                     package_self_contained(
@@ -405,15 +377,6 @@ mod tests {
             "--cranelift".into(),
         ]);
         assert!(res_clif.is_err());
-
-        let res_aot = run_cli(vec![
-            "eronom".into(),
-            "build".into(),
-            "app.er".into(),
-            "--sc".into(),
-            "--aot".into(),
-        ]);
-        assert!(res_aot.is_err());
     }
 
     #[test]

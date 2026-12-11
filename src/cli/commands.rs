@@ -110,7 +110,6 @@ pub enum Commands {
         ssg: bool,
         ppr: bool,
         sc: bool,
-        aot: bool,
         in_process: bool,
         cranelift: bool,
     },
@@ -177,7 +176,6 @@ pub const BUILD_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::
     "--ssr                       Build for Server-Side Rendering (SSR)",
     "--ssg                       Build for Static Site Generation (SSG)",
     "--ppr                       Build for Partial Prerendering (PPR)",
-    "--aot                       Compile ahead-of-time (AOT) to standalone native binary",
     "--in-process/--no-cc        Build standalone binary in-process without external cc",
     "--cranelift                 Use pure-Rust Cranelift backend (default for scripts)",
     "-h, --help                  Print help",
@@ -274,7 +272,6 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let ssg = parsed.flag("--ssg");
             let ppr = parsed.flag("--ppr");
             let sc = parsed.flag("--sc") || parsed.flag("--self-contained");
-            let aot = parsed.flag("--aot");
             let in_process = parsed.flag("--in-process") || parsed.flag("--no-cc");
             let cranelift = parsed.flag("--cranelift");
             Ok(Commands::Build {
@@ -286,7 +283,6 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
                 ssg,
                 ppr,
                 sc,
-                aot,
                 in_process,
                 cranelift,
             })
@@ -518,12 +514,11 @@ mod tests {
     fn test_parse_build_sc_and_default_cranelift_forms() {
         let cli_sc = Cli::try_parse_from(["eronom", "build", "app.er", "--sc", "-o", "app"]).unwrap();
         match cli_sc.command.unwrap() {
-            Commands::Build { dir, output, sc, cranelift, aot, .. } => {
+            Commands::Build { dir, output, sc, cranelift, .. } => {
                 assert_eq!(dir, "app.er");
                 assert_eq!(output.as_deref(), Some("app"));
                 assert!(sc);
                 assert!(!cranelift);
-                assert!(!aot);
             }
             other => panic!("Expected Build command, got {:?}", other),
         }
@@ -536,14 +531,15 @@ mod tests {
 
         let cli_default = Cli::try_parse_from(["eronom", "build", "app", "-o", "app"]).unwrap();
         match cli_default.command.unwrap() {
-            Commands::Build { dir, output, sc, cranelift, aot, .. } => {
+            Commands::Build { dir, output, sc, cranelift, .. } => {
                 assert_eq!(dir, "app");
                 assert_eq!(output.as_deref(), Some("app"));
                 assert!(!sc);
                 assert!(!cranelift);
-                assert!(!aot);
             }
             other => panic!("Expected Build command, got {:?}", other),
         }
+
+        assert!(parse_command("build", &[b"app.er", b"--aot"]).is_err());
     }
 }
