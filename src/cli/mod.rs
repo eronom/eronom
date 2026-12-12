@@ -1165,5 +1165,458 @@ mod tests {
             leak_eraot
         );
     }
+
+    fn find_debug_eronom_bin() -> Option<std::path::PathBuf> {
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bin = manifest_root.join("target").join("debug").join(if cfg!(windows) {
+            "eronom.exe"
+        } else {
+            "eronom"
+        });
+        if bin.is_file() {
+            Some(bin)
+        } else {
+            None
+        }
+    }
+
+    fn assert_jit_bundle_common_layout(dist_dir: &std::path::Path, expected_mode: &str) {
+        let meta = build::read_jit_build_metadata(dist_dir)
+            .unwrap_or_else(|| panic!("Missing {} in {}", build::JIT_BUILD_METADATA_FILE, dist_dir.display()));
+        assert_eq!(meta.runtime, "jit");
+        assert_eq!(meta.mode, expected_mode);
+        assert_eq!(meta.entry, "server.er");
+        assert!(dist_dir.join("server.er").is_file(), "dist/server.er missing");
+        assert!(dist_dir.join("manifest.json").is_file(), "dist/manifest.json missing");
+        assert!(!dist_dir.join("server.aot.er").exists(), "server.aot.er must not exist in --jit bundle");
+        assert!(!dist_dir.join("app.eraot").exists(), "app.eraot must not exist in --jit bundle");
+        assert!(!dist_dir.join("ermproject").exists() && !dist_dir.join("ermproject.exe").exists());
+        assert!(!dist_dir.join("server_bin").exists() && !dist_dir.join("server_bin.exe").exists());
+
+        fn walk_no_erm(dir: &std::path::Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_no_erm(&path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("erm") {
+                    panic!("Raw .erm template must not be shipped in --jit bundle: {}", path.display());
+                }
+            }
+        }
+        walk_no_erm(dist_dir);
+    }
+
+    fn extract_http_header_value(raw_http: &str, name: &str) -> Option<String> {
+        let head = raw_http.split("\r\n\r\n").next().unwrap_or(raw_http);
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case(name) {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn test_jit_build_and_start_ssg_e2e() {
+        let Some(eronom_bin) = find_debug_eronom_bin() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_jit_ssg_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        let isolated_bin_dir = temp_dir.join("installed_bin");
+        std::fs::create_dir_all(proj_dir.join("app/pages")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+        std::fs::create_dir_all(&isolated_bin_dir).unwrap();
+
+        // Intentionally omit eronom.toml to verify default metadata port + CLI port override
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<script>\nlet count = useState(0);\n</script>\n<h1>JIT SSG Home</h1>\n<button @click={count = count + 1}>{count}</button>\n",
+        )
+        .unwrap();
+        std::fs::write(proj_dir.join("styles.css"), "/* comment */ body { color: #123456; }").unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, jitSsg: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&eronom_bin)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--jit")
+            .arg("--ssg")
+            .arg("-o")
+            .arg(&dist_dir)
+            .output()
+            .expect("run eronom build --jit --ssg");
+        assert!(
+            build_out.status.success(),
+            "CLI JIT SSG build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        assert_jit_bundle_common_layout(&dist_dir, "ssg");
+
+        let manifest_str = std::fs::read_to_string(dist_dir.join("manifest.json")).unwrap();
+        let runtime_asset_path = manifest_str
+            .lines()
+            .find_map(|l| {
+                let (_, v) = l.split_once(':')?;
+                let val = v.trim().trim_end_matches(',').trim_matches('"');
+                if val.starts_with("/assets/runtime-") { Some(val.to_string()) } else { None }
+            })
+            .expect("manifest must contain hashed runtime asset");
+
+        // Copy only the eronom executable into /tmp/.../installed_bin with NO std/ directory nearby
+        let installed_eronom = isolated_bin_dir.join(eronom_bin.file_name().unwrap());
+        std::fs::copy(&eronom_bin, &installed_eronom).unwrap();
+
+        let mut srv = Command::new(&installed_eronom)
+            .arg("start")
+            .arg(&dist_dir)
+            .arg("-p")
+            .arg(port.to_string())
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn installed eronom start");
+
+        let home = send_http_with_retry(
+            port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ping = send_http_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let styles = send_http_with_retry(
+            port,
+            b"GET /styles.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let runtime_req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            runtime_asset_path
+        );
+        let runtime_resp = send_http_with_retry(port, runtime_req.as_bytes());
+        let etag = runtime_resp
+            .as_deref()
+            .and_then(|r| extract_http_header_value(r, "ETag"))
+            .unwrap_or_default();
+        let conditional_req = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {}\r\nConnection: close\r\n\r\n",
+            runtime_asset_path, etag
+        );
+        let runtime_304 = send_http_with_retry(port, conditional_req.as_bytes());
+        let leak_meta = send_http_with_retry(
+            port,
+            b"GET /.eronom-build.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home = home.expect("GET / response");
+        let ping = ping.expect("GET /api/ping response");
+        let styles = styles.expect("GET /styles.css response");
+        let runtime_resp = runtime_resp.expect("GET hashed runtime.js response");
+        let runtime_304 = runtime_304.expect("GET hashed runtime.js conditional 304 response");
+        let leak_meta = leak_meta.expect("GET /.eronom-build.json response");
+
+        assert!(home.contains("200") && home.contains("JIT SSG Home"), "GET /: {}\nstderr: {}", home, stderr);
+        assert!(ping.contains("200") && ping.contains("\"jitSsg\":true"), "GET /api/ping: {}\nstderr: {}", ping, stderr);
+        assert!(styles.contains("200") && styles.contains("color:#123456"), "GET /styles.css: {}\nstderr: {}", styles, stderr);
+        assert!(
+            runtime_resp.contains("200")
+                && runtime_resp.to_ascii_lowercase().contains("max-age=31536000, immutable")
+                && !runtime_resp.contains("hmr.js"),
+            "GET {}: {}\nstderr: {}",
+            runtime_asset_path,
+            runtime_resp,
+            stderr
+        );
+        assert!(runtime_304.contains("304 Not Modified"), "Expected 304 for matching ETag: {}", runtime_304);
+        assert!(leak_meta.contains("404"), ".eronom-build.json must not be served: {}", leak_meta);
+    }
+
+    #[test]
+    fn test_jit_build_and_start_ssr_e2e() {
+        let Some(eronom_bin) = find_debug_eronom_bin() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_jit_ssr_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        std::fs::create_dir_all(proj_dir.join("app/pages/user")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        // Configured port 3999 must be overridden cleanly by positional CLI port arg on start
+        std::fs::write(proj_dir.join("eronom.toml"), "[server]\nport = 3999\n").unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<script server>\nlet show = c.req.query.show || \"0\";\nlet items = [\"Alpha\", \"Beta\"];\n</script>\n<section>@if show == \"1\" {<ul>@for it in items {<li>{it}</li>}</ul>} @else {<p>Hidden</p>}</section>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/user/[id].erm"),
+            "<script server>\nlet uid = c.req.params.id;\nlet note = c.req.query.note || \"\";\n</script>\n<h2>User: {uid}</h2>@if note != \"\" {<p class=\"note\">{note}</p>}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, jitSsr: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&eronom_bin)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--jit")
+            .arg("--ssr")
+            .arg("-o")
+            .arg(&dist_dir)
+            .output()
+            .expect("run eronom build --jit --ssr");
+        assert!(
+            build_out.status.success(),
+            "CLI JIT SSR build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        assert_jit_bundle_common_layout(&dist_dir, "ssr");
+        assert!(dist_dir.join("_erm_pages/_helpers.er").is_file());
+
+        let mut srv = Command::new(&eronom_bin)
+            .arg("start")
+            .arg(&dist_dir)
+            .arg(port.to_string())
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn eronom start");
+
+        let home_shown = send_http_with_retry(
+            port,
+            b"GET /?show=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let user_page = send_http_with_retry(
+            port,
+            b"GET /user/alice?note=%3Cbad%3E HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ping = send_http_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        // Warm past default jit_threshold (20) to verify JIT-compiled handlers stay healthy
+        for _ in 0..24 {
+            let warm = send_http_with_retry(
+                port,
+                b"GET /?show=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .expect("warm request");
+            assert!(warm.contains("200") && warm.contains("Hidden"), "Unexpected warm SSR response: {}", warm);
+        }
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home_shown = home_shown.expect("GET /?show=1 response");
+        let user_page = user_page.expect("GET /user/alice response");
+        let ping = ping.expect("GET /api/ping response");
+
+        assert!(
+            home_shown.contains("200") && home_shown.contains("Alpha</li>") && home_shown.contains("Beta</li>"),
+            "GET /?show=1: {}\nstderr: {}",
+            home_shown,
+            stderr
+        );
+        assert!(
+            user_page.contains("200")
+                && user_page.contains("User: alice</h2>")
+                && user_page.contains("&lt;bad&gt;</p>")
+                && !user_page.contains("<bad>"),
+            "GET /user/alice: {}\nstderr: {}",
+            user_page,
+            stderr
+        );
+        assert!(ping.contains("200") && ping.contains("\"jitSsr\":true"), "GET /api/ping: {}\nstderr: {}", ping, stderr);
+    }
+
+    #[test]
+    fn test_jit_build_and_start_ppr_streaming_e2e() {
+        let Some(eronom_bin) = find_debug_eronom_bin() else {
+            return;
+        };
+
+        let port = bind_ephemeral_test_port();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_cli_jit_ppr_{}", unique));
+        let proj_dir = temp_dir.join("ermproject");
+        let dist_dir = temp_dir.join("dist");
+        let other_cwd = temp_dir.join("other_cwd");
+        std::fs::create_dir_all(proj_dir.join("app/pages/deal")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("server/api")).unwrap();
+        std::fs::create_dir_all(&other_cwd).unwrap();
+
+        std::fs::write(
+            proj_dir.join("app/pages/index.erm"),
+            "<script server>\nlet title = c.req.query.deal || \"DefaultDeal\";\nlet badges = [\"Flash\", \"Verified\"];\nlet region = c.req.query.region || \"US\";\n</script>\n<header><h1>PPR Shell Banner</h1></header>\n<Loading fallback={<div class=\"skeleton\">Loading deals...</div>}>\n  <div class=\"deal-card\"><h3>Deal: {title}</h3><ul>@for b in badges {<li>{b}</li>}</ul></div>\n</Loading>\n<Loading fallback={<span>Loading region...</span>}>\n  <p class=\"region\">Region: {region}</p>\n</Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/deal/[id].erm"),
+            "<script server>\nlet did = c.req.params.id;\n</script>\n<h2>Deal Page Frame</h2>\n<Loading fallback={<div class=\"skel-id\">Loading item...</div>}>\n  <p class=\"deal-id\">ID={did}</p>\n</Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("app/pages/about.erm"),
+            "<h1>About PPR</h1>\n<Loading fallback={<span>ShouldNotRemain</span>}><p>Static Block Folded</p></Loading>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true, jitPpr: true }) })\n",
+        )
+        .unwrap();
+
+        let build_out = Command::new(&eronom_bin)
+            .arg("build")
+            .arg(&proj_dir)
+            .arg("--jit")
+            .arg("--ppr")
+            .arg("-o")
+            .arg(&dist_dir)
+            .output()
+            .expect("run eronom build --jit --ppr");
+        assert!(
+            build_out.status.success(),
+            "CLI JIT PPR build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stdout),
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        assert_jit_bundle_common_layout(&dist_dir, "ppr");
+
+        let mut srv = Command::new(&eronom_bin)
+            .arg("start")
+            .arg(&dist_dir)
+            .arg("-p")
+            .arg(port.to_string())
+            .current_dir(&other_cwd)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn eronom start");
+
+        let home = send_http_with_retry(
+            port,
+            b"GET /?deal=<Turbo>&region=EU&v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let deal_param = send_http_with_retry(
+            port,
+            b"GET /deal/pro99 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let about = send_http_with_retry(
+            port,
+            b"GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let ping = send_http_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+
+        for _ in 0..24 {
+            let warm = send_http_with_retry(
+                port,
+                b"GET /?deal=WarmDeal HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .expect("warm PPR request");
+            assert!(
+                warm.contains("200") && warm.contains("Deal: WarmDeal") && warm.contains("</body></html>"),
+                "Unexpected warm PPR response: {}",
+                warm
+            );
+        }
+
+        let _ = srv.kill();
+        let srv_out = srv.wait_with_output().expect("wait server");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let stderr = String::from_utf8_lossy(&srv_out.stderr);
+        let home = home.expect("GET / response");
+        let deal_param = deal_param.expect("GET /deal/pro99 response");
+        let about = about.expect("GET /about response");
+        let ping = ping.expect("GET /api/ping response");
+
+        let home_lower = home.to_ascii_lowercase();
+        assert!(
+            home.contains("200")
+                && home_lower.contains("transfer-encoding: chunked")
+                && home.contains("PPR Shell Banner")
+                && home.contains("data-erm-hole=\"0\"")
+                && home.contains("data-erm-hole=\"1\"")
+                && home.contains("<template data-erm-hole-content=\"0\">")
+                && home.contains("Deal: &lt;Turbo&gt;")
+                && home.contains("Flash</li>")
+                && home.contains("Verified</li>")
+                && home.contains("<template data-erm-hole-content=\"1\">")
+                && home.contains("Region: EU</p>")
+                && home.contains("</body></html>"),
+            "GET / chunked PPR response:\n{}\nstderr: {}",
+            home,
+            stderr
+        );
+        let shell_pos = home.find("data-erm-hole=\"1\"").unwrap();
+        let hole0_pos = home.find("<template data-erm-hole-content=\"0\">").unwrap();
+        let hole1_pos = home.find("<template data-erm-hole-content=\"1\">").unwrap();
+        let close_pos = home.rfind("</body></html>").unwrap();
+        assert!(
+            shell_pos < hole0_pos && hole0_pos < hole1_pos && hole1_pos < close_pos,
+            "Expected shell -> hole 0 -> hole 1 -> closing tags order in:\n{}",
+            home
+        );
+        assert!(
+            deal_param.contains("200") && deal_param.contains("Deal Page Frame") && deal_param.contains("ID=pro99</p>"),
+            "GET /deal/pro99 response:\n{}\nstderr: {}",
+            deal_param,
+            stderr
+        );
+        assert!(
+            about.contains("200") && about.contains("Static Block Folded") && !about.contains("ShouldNotRemain"),
+            "GET /about response: {}\nstderr: {}",
+            about,
+            stderr
+        );
+        assert!(ping.contains("200") && ping.contains("\"jitPpr\":true"), "GET /api/ping: {}\nstderr: {}", ping, stderr);
+    }
 }
 
