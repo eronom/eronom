@@ -124,6 +124,18 @@ unsafe extern "C" {
         ),
         user_data: *mut c_void,
     );
+
+    // Encoder-only C Brotli API (deps/brotli)
+    pub fn BrotliEncoderMaxCompressedSize(input_size: usize) -> usize;
+    pub fn BrotliEncoderCompress(
+        quality: i32,
+        lgwin: i32,
+        mode: i32,
+        input_size: usize,
+        input_buffer: *const u8,
+        encoded_size: *mut usize,
+        encoded_buffer: *mut u8,
+    ) -> i32;
 }
 
 #[cfg(feature = "tls")]

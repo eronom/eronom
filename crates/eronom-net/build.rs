@@ -1,7 +1,7 @@
 use std::env;
 use std::path::Path;
 
-fn collect_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>, include_asm: bool) {
+fn collect_sources_with_exts(dir: &Path, out: &mut Vec<std::path::PathBuf>, exts: &[&str]) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut sorted: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         sorted.sort();
@@ -11,8 +11,8 @@ fn collect_sources(dir: &Path, out: &mut Vec<std::path::PathBuf>, include_asm: b
                 if name == "des" || name == "rc4" || name == "md4" || name == "dsa" {
                     continue;
                 }
-                collect_sources(&p, out, include_asm);
-            } else if p.extension().is_some_and(|ext| ext == "cc" || (include_asm && ext == "S")) {
+                collect_sources_with_exts(&p, out, exts);
+            } else if p.extension().and_then(|e| e.to_str()).is_some_and(|ext| exts.contains(&ext)) {
                 out.push(p);
             }
         }
@@ -33,10 +33,11 @@ fn main() {
     let with_bssl = use_tls && bssl_dir.exists();
     if with_bssl {
         let mut bssl_sources = Vec::new();
-        collect_sources(&bssl_dir.join("crypto"), &mut bssl_sources, !is_windows);
-        collect_sources(&bssl_dir.join("ssl"), &mut bssl_sources, !is_windows);
-        collect_sources(&bssl_dir.join("gen"), &mut bssl_sources, !is_windows);
-        collect_sources(&bssl_dir.join("third_party"), &mut bssl_sources, !is_windows);
+        let exts: &[&str] = if is_windows { &["cc"] } else { &["cc", "S"] };
+        collect_sources_with_exts(&bssl_dir.join("crypto"), &mut bssl_sources, exts);
+        collect_sources_with_exts(&bssl_dir.join("ssl"), &mut bssl_sources, exts);
+        collect_sources_with_exts(&bssl_dir.join("gen"), &mut bssl_sources, exts);
+        collect_sources_with_exts(&bssl_dir.join("third_party"), &mut bssl_sources, exts);
 
         let mut bssl_build = cc::Build::new();
         bssl_build
@@ -268,8 +269,33 @@ fn main() {
     let native_dir = root_dir.join("target").join("er_native");
     let _ = std::fs::create_dir_all(&native_dir);
 
+    let brotli_dir = root_dir.join("deps").join("brotli");
+    if brotli_dir.exists() {
+        let mut brotli_sources = Vec::new();
+        collect_sources_with_exts(&brotli_dir.join("c").join("common"), &mut brotli_sources, &["c"]);
+        collect_sources_with_exts(&brotli_dir.join("c").join("enc"), &mut brotli_sources, &["c"]);
+
+        let mut brotli_build = cc::Build::new();
+        brotli_build
+            .include(brotli_dir.join("c").join("include"))
+            .define("NDEBUG", None)
+            .flag_if_supported("-fno-unwind-tables")
+            .flag_if_supported("-fno-asynchronous-unwind-tables")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections")
+            .flag_if_supported("-fvisibility=hidden")
+            .warnings(false)
+            .opt_level_str("z");
+
+        for src in &brotli_sources {
+            println!("cargo:rerun-if-changed={}", src.display());
+            brotli_build.file(src);
+        }
+        brotli_build.compile("brotli");
+    }
+
     // Copy compiled static libraries to target/er_native/
-    for name in &["er_http", "usockets", "uv", "boringssl"] {
+    for name in &["er_http", "usockets", "uv", "boringssl", "brotli"] {
         let candidates = [
             format!("{}.lib", name),
             format!("lib{}.a", name),
