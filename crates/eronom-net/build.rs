@@ -273,6 +273,7 @@ fn main() {
     if brotli_dir.exists() {
         let mut brotli_sources = Vec::new();
         collect_sources_with_exts(&brotli_dir.join("c").join("common"), &mut brotli_sources, &["c"]);
+        collect_sources_with_exts(&brotli_dir.join("c").join("dec"), &mut brotli_sources, &["c"]);
         collect_sources_with_exts(&brotli_dir.join("c").join("enc"), &mut brotli_sources, &["c"]);
 
         let mut brotli_build = cc::Build::new();

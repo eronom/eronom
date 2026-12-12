@@ -125,7 +125,9 @@ unsafe extern "C" {
         user_data: *mut c_void,
     );
 
-    // Encoder-only C Brotli API (deps/brotli)
+    // C Brotli 1.2.1 encoder + decoder API (deps/brotli)
+    pub fn BrotliEncoderVersion() -> u32;
+    pub fn BrotliDecoderVersion() -> u32;
     pub fn BrotliEncoderMaxCompressedSize(input_size: usize) -> usize;
     pub fn BrotliEncoderCompress(
         quality: i32,
@@ -135,6 +137,20 @@ unsafe extern "C" {
         input_buffer: *const u8,
         encoded_size: *mut usize,
         encoded_buffer: *mut u8,
+    ) -> i32;
+    pub fn BrotliDecoderCreateInstance(
+        alloc_func: *const c_void,
+        free_func: *const c_void,
+        opaque: *mut c_void,
+    ) -> *mut c_void;
+    pub fn BrotliDecoderDestroyInstance(state: *mut c_void);
+    pub fn BrotliDecoderDecompressStream(
+        state: *mut c_void,
+        available_in: *mut usize,
+        next_in: *mut *const u8,
+        available_out: *mut usize,
+        next_out: *mut *mut u8,
+        total_out: *mut usize,
     ) -> i32;
 }
 

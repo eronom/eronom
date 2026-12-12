@@ -1761,6 +1761,11 @@ app.get("/ping", (c) => {
         assert_eq!(extract_http_header_value(&ssr_br_head, "content-encoding").as_deref(), Some("br"));
         assert_eq!(extract_http_header_value(&ssr_br_head, "vary").as_deref(), Some("Accept-Encoding"));
         assert!(!ssr_br_body.is_empty());
+        let ssr_decoded = String::from_utf8(
+            eronom_net::brotli::decompress(ssr_br_body, 1024 * 1024).expect("decode SSR br"),
+        )
+        .unwrap();
+        assert!(ssr_decoded.contains("Hello BrotliTest"), "{}", ssr_decoded);
 
         let (ssr_gz_head, ssr_gz_body) = split_http_head_and_body(ssr_gz_raw.as_ref().expect("SSR gz"));
         assert_eq!(extract_http_header_value(&ssr_gz_head, "content-encoding").as_deref(), Some("gzip"));
@@ -1769,12 +1774,19 @@ app.get("/ping", (c) => {
         let (api_br_head, api_br_body) = split_http_head_and_body(api_br_raw.as_ref().expect("API br"));
         assert_eq!(extract_http_header_value(&api_br_head, "content-encoding").as_deref(), Some("br"));
         assert!(!api_br_body.is_empty());
+        let api_decoded = String::from_utf8(
+            eronom_net::brotli::decompress(api_br_body, 1024 * 1024).expect("decode API br"),
+        )
+        .unwrap();
+        assert!(api_decoded.contains("Repeated API payload"), "{}", api_decoded);
 
         let (about_br_head, about_br_body) = split_http_head_and_body(about_br_raw.as_ref().expect("static br"));
         assert_eq!(extract_http_header_value(&about_br_head, "content-encoding").as_deref(), Some("br"));
         assert_eq!(about_br_body, expected_sidecar.as_slice());
         assert!(about_br_body.len() < expected_plain.len());
         assert!(about_etag.unwrap().ends_with("-br\""));
+        let about_decoded = eronom_net::brotli::decompress(about_br_body, 1024 * 1024).expect("decode static br");
+        assert_eq!(about_decoded, expected_plain);
 
         let (about_304_head, _) = split_http_head_and_body(about_304_raw.as_ref().expect("static 304"));
         assert!(about_304_head.starts_with("HTTP/1.1 304"));

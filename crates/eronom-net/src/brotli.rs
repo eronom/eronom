@@ -1,5 +1,6 @@
-//! Safe wrapper around the encoder-only C Brotli static library in `deps/brotli/`.
+//! Safe wrappers around the C Brotli `1.2.1` static library in `deps/brotli/`.
 
+use std::ffi::c_void;
 use crate::ffi;
 
 /// Fast dynamic Brotli compression quality tailored for single-threaded HTTP latency.
@@ -13,6 +14,23 @@ pub const BROTLI_DEFAULT_WINDOW: i32 = 22;
 
 const BROTLI_MODE_GENERIC: i32 = 0;
 const MIN_COMPRESS_INPUT_BYTES: usize = 256;
+const BROTLI_DECODER_RESULT_SUCCESS: i32 = 1;
+const BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT: i32 = 3;
+
+struct DecoderGuard(*mut c_void);
+
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::BrotliDecoderDestroyInstance(self.0) };
+        }
+    }
+}
+
+/// Returns `(encoder_version, decoder_version)` encoded as `(major << 24) | (minor << 12) | patch`.
+pub fn library_versions() -> (u32, u32) {
+    unsafe { (ffi::BrotliEncoderVersion(), ffi::BrotliDecoderVersion()) }
+}
 
 /// Compresses `body` using C Brotli at the requested `quality` (`0..=11`), returning `None`
 /// if `body` is smaller than 256 bytes, compression fails, or compressed output is not smaller.
@@ -49,9 +67,59 @@ pub fn compress_if_smaller(body: &[u8], quality: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decompresses a complete Brotli payload while enforcing a strict `max_output` byte ceiling.
+pub fn decompress(encoded: &[u8], max_output: usize) -> Option<Vec<u8>> {
+    let state = unsafe {
+        ffi::BrotliDecoderCreateInstance(std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+    };
+    if state.is_null() {
+        return None;
+    }
+    let guard = DecoderGuard(state);
+
+    let mut out = Vec::new();
+    let mut available_in = encoded.len();
+    let mut next_in = encoded.as_ptr();
+    let mut chunk = [0u8; 16384];
+
+    loop {
+        let mut available_out = chunk.len();
+        let mut next_out = chunk.as_mut_ptr();
+        let res = unsafe {
+            ffi::BrotliDecoderDecompressStream(
+                guard.0,
+                &mut available_in,
+                &mut next_in,
+                &mut available_out,
+                &mut next_out,
+                std::ptr::null_mut(),
+            )
+        };
+
+        let produced = chunk.len() - available_out;
+        if out.len().saturating_add(produced) > max_output {
+            return None;
+        }
+        out.extend_from_slice(&chunk[..produced]);
+
+        if res == BROTLI_DECODER_RESULT_SUCCESS {
+            return Some(out);
+        }
+        if res != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT {
+            return None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_brotli_reports_patched_1_2_1_version() {
+        let expected = (1u32 << 24) | (2u32 << 12) | 1u32;
+        assert_eq!(library_versions(), (expected, expected));
+    }
 
     #[test]
     fn test_brotli_compress_skips_tiny_and_incompressible_inputs() {
@@ -70,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn test_brotli_compress_produces_smaller_payload_for_text_fast_and_max() {
+    fn test_brotli_compress_produces_smaller_payload_and_roundtrips() {
         let mut sample = String::new();
         for i in 0..40 {
             sample.push_str(&format!(
@@ -85,5 +153,18 @@ mod tests {
 
         assert!(fast.len() < sample.len() / 2);
         assert!(max.len() <= fast.len());
+
+        let decoded_fast = decompress(&fast, sample.len() + 64).expect("decode fast");
+        let decoded_max = decompress(&max, sample.len() + 64).expect("decode max");
+        assert_eq!(decoded_fast, sample.as_bytes());
+        assert_eq!(decoded_max, sample.as_bytes());
+        assert!(decompress(&max, 128).is_none(), "max_output bound must reject oversized output");
+    }
+
+    #[test]
+    fn test_brotli_decoder_rejects_malformed_block_switch_safely() {
+        // Malformed streams (truncated & crafted invalid block switch) must fail cleanly.
+        assert!(decompress(&[0x1b, 0xff, 0x00], 1024).is_none());
+        assert!(decompress(&[0xa1, 0x08, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00], 1024).is_none());
     }
 }
