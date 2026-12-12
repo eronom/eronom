@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use super::blocks::{parse_for_block_at, parse_if_block_at, try_parse_for_header, try_parse_if_header, validate_template_directives};
 use super::page::{
     apply_prod_manifest_and_env, build_client_script_assets, discover_layout_and_loading_paths,
-    format_style_assets, wrap_html_document_shell,
+    format_style_assets_with_usage, wrap_html_document_shell,
 };
 use super::template_js::ScriptStyleRanges;
 use super::transform::{preprocess_erm_template, strip_template_comments};
@@ -1175,7 +1175,6 @@ fn prepare_erm_for_er_lowering(
         }
     }
 
-    let style_assets = format_style_assets(&mut result.styles, base_dir, is_prod);
     let uses_client_runtime = has_client_reactivity_usage(&result.scripts, &result.state_vars);
     let script_assets = if uses_client_runtime {
         build_client_script_assets(
@@ -1192,6 +1191,17 @@ fn prepare_erm_for_er_lowering(
     let clean_html = apply_prod_manifest_and_env(
         result.html.replace("__erm_anchor_id_prefix__", ""),
         is_prod,
+    );
+    let mut usage_haystack = format!("{}\n{}", clean_html, script_assets);
+    for stmt in &server_stmts {
+        usage_haystack.push('\n');
+        usage_haystack.push_str(stmt);
+    }
+    let style_assets = format_style_assets_with_usage(
+        &mut result.styles,
+        base_dir,
+        is_prod,
+        Some(&usage_haystack),
     );
     let full_template = wrap_html_document_shell(clean_html, &style_assets, &script_assets, is_prod);
 

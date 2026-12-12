@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use crate::eval::{self, ErmEval};
 use super::utils::*;
@@ -282,8 +282,6 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
 
     res_html = evaluate_braces_in_html(&res_html, &mut ev, &result.state_vars);
 
-    let mut styles = result.styles;
-    let style_assets = format_style_assets(&mut styles, base_dir, is_prod);
     let script_assets = build_client_script_assets(
         &result.scripts,
         &result.state_vars,
@@ -291,12 +289,240 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         params,
         is_prod,
     );
-
     let output = apply_prod_manifest_and_env(res_html.replace("__erm_anchor_id_prefix__", ""), is_prod);
+    let mut styles = result.styles;
+    let usage_haystack = format!("{}\n{}", output, script_assets);
+    let style_assets = format_style_assets_with_usage(&mut styles, base_dir, is_prod, Some(&usage_haystack));
     Ok(wrap_html_document_shell(output, &style_assets, &script_assets, is_prod))
 }
 
-pub(crate) fn format_style_assets(styles: &mut Vec<String>, base_dir: &str, is_prod: bool) -> String {
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn collect_eds_tokens(haystack: &str) -> (HashSet<String>, Vec<String>) {
+    let mut exact = HashSet::new();
+    let mut prefixes = Vec::new();
+    let bytes = haystack.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = haystack[idx..].find("eds-") {
+        let start = idx + rel;
+        let prev_ok = start == 0 || !is_css_ident_byte(bytes[start - 1]);
+        if !prev_ok {
+            idx = start + 4;
+            continue;
+        }
+        let mut end = start + 4;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        let token = &haystack[start..end];
+        let next_b = bytes.get(end).copied();
+        if token.ends_with('-')
+            && matches!(next_b, Some(b'{') | Some(b'$') | Some(b'\'') | Some(b'"') | Some(b'`'))
+        {
+            if !prefixes.iter().any(|p| p == token) {
+                prefixes.push(token.to_string());
+            }
+        } else if token.len() > 4 {
+            exact.insert(token.to_string());
+        }
+        idx = end;
+    }
+
+    (exact, prefixes)
+}
+
+fn collect_eds_var_refs(haystack: &str) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    let bytes = haystack.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = haystack[idx..].find("--eds-") {
+        let start = idx + rel;
+        let prev_ok = start == 0 || !is_css_ident_byte(bytes[start - 1]);
+        if !prev_ok {
+            idx = start + 6;
+            continue;
+        }
+        let mut end = start + 6;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start + 6 {
+            vars.insert(haystack[start..end].to_string());
+        }
+        idx = end;
+    }
+
+    vars
+}
+
+fn split_css_blocks(css: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < len {
+            let b = bytes[i];
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+            } else if b == b'"' && !in_single {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                if i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' && depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let block = css[start..i].trim();
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+
+    blocks
+}
+
+fn extract_selector_eds_classes(selector: &str) -> Vec<&str> {
+    let mut classes = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = selector[idx..].find(".eds-") {
+        let start = idx + rel + 1;
+        let mut end = start + 4;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start + 4 {
+            classes.push(&selector[start..end]);
+        }
+        idx = end;
+    }
+
+    classes
+}
+
+pub(crate) fn prune_unused_eds_css(eds_css: &str, non_eds_context: &str) -> String {
+    let (exact_classes, dynamic_prefixes) = collect_eds_tokens(non_eds_context);
+    let blocks = split_css_blocks(eds_css);
+
+    let mut root_blocks = Vec::new();
+    let mut kept_rules = Vec::new();
+
+    for block in blocks {
+        let Some(brace_pos) = block.find('{') else {
+            continue;
+        };
+        let selector = block[..brace_pos].trim();
+        if selector.starts_with(":root") {
+            root_blocks.push(block);
+            continue;
+        }
+
+        let sel_classes = extract_selector_eds_classes(selector);
+        let keep = if sel_classes.is_empty() {
+            true
+        } else {
+            sel_classes.iter().any(|cls| {
+                exact_classes.contains(*cls)
+                    || dynamic_prefixes.iter().any(|prefix| cls.starts_with(prefix.as_str()))
+            })
+        };
+        if keep {
+            kept_rules.push(block);
+        }
+    }
+
+    let mut var_scan = String::with_capacity(non_eds_context.len() + kept_rules.len() * 48);
+    var_scan.push_str(non_eds_context);
+    for rule in &kept_rules {
+        var_scan.push('\n');
+        var_scan.push_str(rule);
+    }
+    let used_vars = collect_eds_var_refs(&var_scan);
+
+    let mut out = String::new();
+    for root_block in root_blocks {
+        if let (Some(open), Some(close)) = (root_block.find('{'), root_block.rfind('}')) {
+            let body = &root_block[open + 1..close];
+            let mut kept_decls = Vec::new();
+            for raw_decl in body.split(';') {
+                let decl = raw_decl.trim();
+                if decl.is_empty() {
+                    continue;
+                }
+                if decl.starts_with("--eds-") {
+                    if let Some(colon) = decl.find(':') {
+                        let var_name = decl[..colon].trim();
+                        if used_vars.contains(var_name) {
+                            kept_decls.push(decl);
+                        }
+                    }
+                } else {
+                    kept_decls.push(decl);
+                }
+            }
+            if !kept_decls.is_empty() {
+                out.push_str(":root { ");
+                out.push_str(&kept_decls.join("; "));
+                out.push_str("; }\n");
+            }
+        }
+    }
+
+    for rule in kept_rules {
+        out.push_str(rule);
+        out.push('\n');
+    }
+
+    out
+}
+
+pub(crate) fn format_style_assets_with_usage(
+    styles: &mut Vec<String>,
+    base_dir: &str,
+    is_prod: bool,
+    usage_haystack: Option<&str>,
+) -> String {
     // Inject Eronom Design System styles if enabled
     if crate::compiler::css::is_eds_enabled(std::path::Path::new(base_dir)) {
         let eds_css = crate::compiler::eds::generate_root_css(Some(std::path::Path::new(base_dir)));
@@ -305,12 +531,36 @@ pub(crate) fn format_style_assets(styles: &mut Vec<String>, base_dir: &str, is_p
         }
     }
 
+    let non_eds_context = if is_prod {
+        usage_haystack.map(|haystack| {
+            let mut combined = String::from(haystack);
+            for s in styles.iter() {
+                if !s.contains("Eronom Design System (EDS)") {
+                    combined.push('\n');
+                    combined.push_str(s);
+                }
+            }
+            combined
+        })
+    } else {
+        None
+    };
+
     let mut style_assets = String::new();
     if !styles.is_empty() {
         style_assets.push_str("\n<style id=\"__erm_scoped_styles\">\n");
         for s in styles.iter() {
             if is_prod {
-                style_assets.push_str(&crate::compiler::minify_css(s));
+                let effective = if s.contains("Eronom Design System (EDS)") {
+                    if let Some(ref ctx) = non_eds_context {
+                        std::borrow::Cow::Owned(prune_unused_eds_css(s, ctx))
+                    } else {
+                        std::borrow::Cow::Borrowed(s.as_str())
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(s.as_str())
+                };
+                style_assets.push_str(&crate::compiler::minify_css(&effective));
             } else {
                 style_assets.push_str(s);
             }

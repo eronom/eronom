@@ -2090,6 +2090,44 @@ fn test_compile_erm_to_ppr_page_splits_dynamic_holes_and_folds_static() {
     assert!(out_str.contains("h.replaceWith(t.content)"), "{}", out_str);
 }
 
+#[test]
+fn test_prune_unused_eds_css_and_prod_output_treeshakes_css() {
+    let raw_eds = r#"/* === Eronom Design System (EDS): LLM-Safe Tokens & Utility Style Props === */
+:root {
+  color-scheme: light dark;
+  --eds-bg-card: light-dark(#fff, #111);
+  --eds-bg-danger: light-dark(#e00, #f44);
+  --eds-space-md: 0.75rem;
+  --eds-space-3xl: 3rem;
+}
+.eds-card { background-color: var(--eds-bg-card); padding: var(--eds-space-md); }
+.eds-btn-danger { background-color: var(--eds-bg-danger); }
+.eds-badge { display: inline-flex; }
+.eds-badge-success { color: green; }
+.eds-p-3xl { padding: var(--eds-space-3xl); }
+[hidden] { display: none !important; }
+"#;
+    let ctx = r#"<div class="eds-card" data-kind="eds-badge-${status}"></div>"#;
+    let pruned = super::page::prune_unused_eds_css(raw_eds, ctx);
+
+    assert!(pruned.contains(".eds-card {"));
+    assert!(pruned.contains(".eds-badge-success {"));
+    assert!(pruned.contains("[hidden] {"));
+    assert!(pruned.contains("--eds-bg-card:"));
+    assert!(pruned.contains("--eds-space-md:"));
+    assert!(!pruned.contains(".eds-btn-danger"), "Unused rule should be pruned:\n{}", pruned);
+    assert!(!pruned.contains(".eds-p-3xl"), "Unused rule should be pruned:\n{}", pruned);
+    assert!(!pruned.contains("--eds-bg-danger"), "Unused root variable should be pruned:\n{}", pruned);
+    assert!(!pruned.contains("--eds-space-3xl"), "Unused root variable should be pruned:\n{}", pruned);
+
+    let erm_page = r#"<Box p="md" bg="card"><Text>Hello Tree Shake</Text></Box>"#;
+    let params = std::collections::HashMap::new();
+    let prod_html = process_erm_component(".", erm_page, true, &params).unwrap();
+    assert!(prod_html.contains(".eds-p-md{"));
+    assert!(prod_html.contains(".eds-bg-card{"));
+    assert!(!prod_html.contains(".eds-p-3xl{"), "Unused EDS utility should not ship in prod:\n{}", prod_html);
+}
+
 
 
 
