@@ -7,6 +7,8 @@ pub enum ContentEncoding {
     Br,
     /// Gzip (`Content-Encoding: gzip`)
     Gzip,
+    /// Deflate (`Content-Encoding: deflate`)
+    Deflate,
     /// Uncompressed raw representation
     Identity,
 }
@@ -17,6 +19,7 @@ impl ContentEncoding {
         match self {
             Self::Br => Some("br"),
             Self::Gzip => Some("gzip"),
+            Self::Deflate => Some("deflate"),
             Self::Identity => None,
         }
     }
@@ -26,7 +29,7 @@ impl ContentEncoding {
         match self {
             Self::Br => Some("br"),
             Self::Gzip => Some("gz"),
-            Self::Identity => None,
+            Self::Deflate | Self::Identity => None,
         }
     }
 
@@ -35,6 +38,7 @@ impl ContentEncoding {
         match self {
             Self::Br => "-br",
             Self::Gzip => "-gz",
+            Self::Deflate => "-df",
             Self::Identity => "",
         }
     }
@@ -59,7 +63,7 @@ fn parse_coding_item(item: &str) -> (&str, f32) {
     (coding, q)
 }
 
-/// Negotiates the preferred encoding (`br` -> `gzip` -> `identity`) honoring HTTP `q` weights.
+/// Negotiates the preferred encoding (`br` -> `gzip` -> `deflate` -> `identity`) honoring HTTP `q` weights.
 pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncoding {
     let Some(header) = accept_encoding else {
         return ContentEncoding::Identity;
@@ -67,6 +71,7 @@ pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncod
 
     let mut br_q: Option<f32> = None;
     let mut gzip_q: Option<f32> = None;
+    let mut deflate_q: Option<f32> = None;
     let mut star_q: Option<f32> = None;
 
     for part in header.split(',') {
@@ -75,6 +80,8 @@ pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncod
             br_q = Some(br_q.map_or(q, |prev| prev.max(q)));
         } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
             gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("deflate") {
+            deflate_q = Some(deflate_q.map_or(q, |prev| prev.max(q)));
         } else if coding == "*" {
             star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
         }
@@ -82,30 +89,40 @@ pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncod
 
     let eff_br = br_q.or(star_q).unwrap_or(0.0);
     let eff_gzip = gzip_q.or(star_q).unwrap_or(0.0);
+    let eff_deflate = deflate_q.or(star_q).unwrap_or(0.0);
 
-    if eff_br <= 0.0 && eff_gzip <= 0.0 {
+    if eff_br <= 0.0 && eff_gzip <= 0.0 && eff_deflate <= 0.0 {
         ContentEncoding::Identity
-    } else if eff_br >= eff_gzip {
+    } else if eff_br >= eff_gzip && eff_br >= eff_deflate {
         ContentEncoding::Br
-    } else {
+    } else if eff_gzip >= eff_deflate {
         ContentEncoding::Gzip
+    } else {
+        ContentEncoding::Deflate
     }
 }
 
-/// Returns `true` when `Accept-Encoding` explicitly accepts `gzip`/`x-gzip` with positive `q`.
-pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+fn accepts_any_coding(accept_encoding: Option<&str>, names: &[&str]) -> bool {
     let Some(header) = accept_encoding else {
         return false;
     };
     for part in header.split(',') {
         let (coding, q) = parse_coding_item(part);
-        if (coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip"))
-            && q > 0.0
-        {
+        if q > 0.0 && names.iter().any(|cand| coding.eq_ignore_ascii_case(cand)) {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` when `Accept-Encoding` explicitly accepts `gzip`/`x-gzip` with positive `q`.
+pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    accepts_any_coding(accept_encoding, &["gzip", "x-gzip"])
+}
+
+/// Returns `true` when `Accept-Encoding` explicitly accepts `deflate` with positive `q`.
+pub fn accepts_deflate(accept_encoding: Option<&str>) -> bool {
+    accepts_any_coding(accept_encoding, &["deflate"])
 }
 
 /// Returns `true` for textual, script, stylesheet, structured, SVG, and WASM MIME types.
@@ -176,6 +193,28 @@ mod tests {
             negotiate_content_encoding(Some("br;q=0, gzip;q=0")),
             ContentEncoding::Identity
         );
+        assert_eq!(
+            negotiate_content_encoding(Some("deflate")),
+            ContentEncoding::Deflate
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("br;q=0.2, gzip;q=0.4, deflate;q=0.9")),
+            ContentEncoding::Deflate
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("br;q=0, gzip;q=0, deflate;q=0.7")),
+            ContentEncoding::Deflate
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("br;q=0, gzip;q=0, *;q=0.5")),
+            ContentEncoding::Deflate
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("br;q=0, gzip;q=0, deflate;q=0")),
+            ContentEncoding::Identity
+        );
+        assert!(accepts_deflate(Some("gzip, deflate")));
+        assert!(!accepts_deflate(Some("deflate;q=0, gzip")));
         assert_eq!(negotiate_content_encoding(None), ContentEncoding::Identity);
     }
 
@@ -188,6 +227,10 @@ mod tests {
         assert_eq!(
             make_encoded_etag("\"123-456\"", ContentEncoding::Gzip),
             "\"123-456-gz\""
+        );
+        assert_eq!(
+            make_encoded_etag("\"123-456\"", ContentEncoding::Deflate),
+            "\"123-456-df\""
         );
         assert_eq!(
             make_encoded_etag("\"123-456\"", ContentEncoding::Identity),
