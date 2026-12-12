@@ -11,6 +11,7 @@ pub mod er_http;
 pub mod router;
 pub mod std_fs;
 pub mod std_path;
+pub mod std_compress;
 pub mod std_crypto;
 pub mod std_json;
 pub mod std_system;
@@ -26,6 +27,7 @@ pub mod vm {
     pub use crate::router;
     pub use crate::std_fs;
     pub use crate::std_path;
+    pub use crate::std_compress;
     pub use crate::std_crypto;
     pub use crate::std_json;
     pub use crate::std_system;

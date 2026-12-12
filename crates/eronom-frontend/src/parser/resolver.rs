@@ -24,6 +24,7 @@ fn embedded_std_module(import_path: &str) -> Option<(&'static str, &'static str)
     let name = stripped.strip_suffix(".er").unwrap_or(stripped);
     match name {
         "clock" => Some(("std/clock.er", include_str!("../../../../std/clock.er"))),
+        "compress" => Some(("std/compress.er", include_str!("../../../../std/compress.er"))),
         "crypto" => Some(("std/crypto.er", include_str!("../../../../std/crypto.er"))),
         "env" => Some(("std/env.er", include_str!("../../../../std/env.er"))),
         "fs" => Some(("std/fs.er", include_str!("../../../../std/fs.er"))),
@@ -300,5 +301,17 @@ mod tests {
         )
         .expect("embedded std/process should resolve transitive imports cleanly");
         assert!(!proc_stmts.is_empty());
+
+        let (comp_key, comp_src) = embedded_std_module("std/compress").unwrap();
+        let comp_stmts = resolve_embedded_std_recursive(
+            comp_key,
+            comp_src,
+            &mut visited,
+            &mut visited_embedded,
+            &mut visited_exports,
+        )
+        .expect("embedded std/compress should parse cleanly");
+        assert!(!comp_stmts.is_empty());
+        assert!(visited_exports.get(Path::new(comp_key)).map_or(false, |e| e.contains("gzip")));
     }
 }

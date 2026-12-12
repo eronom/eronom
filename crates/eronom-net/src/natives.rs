@@ -1,9 +1,8 @@
-//! Shared BoringSSL HTTP client and cryptographic stdlib primitives for VM and AOT runtimes.
+//! Shared BoringSSL HTTP client, cryptographic, and compression stdlib primitives for VM and AOT runtimes.
 
+use eronom_core::gc::{GcData, gc_alloc_string, gc_allocate, get_pooled_vec};
 #[cfg(feature = "tls")]
-use eronom_core::gc::{
-    GcData, gc_alloc_string, gc_allocate, get_or_create_string, get_pooled_map, get_pooled_vec,
-};
+use eronom_core::gc::{get_or_create_string, get_pooled_map};
 #[cfg(feature = "tls")]
 use eronom_core::value::MapKey;
 use eronom_core::value::Value;
@@ -11,16 +10,8 @@ use eronom_core::value::Value;
 #[cfg(feature = "tls")]
 use crate::ffi;
 
-#[cfg(feature = "tls")]
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
-    }
-    s
-}
+const DEFAULT_MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 
-#[cfg(feature = "tls")]
 fn extract_bytes(val: &Value) -> Vec<u8> {
     if let Some(s) = val.as_str() {
         s.as_bytes().to_vec()
@@ -39,6 +30,187 @@ fn extract_bytes(val: &Value) -> Vec<u8> {
     } else {
         val.to_string().into_bytes()
     }
+}
+
+fn bytes_to_value_array(bytes: &[u8]) -> Value {
+    let mut arr = get_pooled_vec(bytes.len());
+    for &b in bytes {
+        arr.push(Value::number(b as f64));
+    }
+    let ptr = gc_allocate(GcData::Array(arr));
+    Value::array(ptr)
+}
+
+fn parse_level_arg(args: &[Value], default_level: i32, max_level: i32) -> i32 {
+    if let Some(v) = args.get(1).filter(|v| v.is_number()) {
+        (v.as_number() as i32).clamp(0, max_level)
+    } else {
+        default_level
+    }
+}
+
+fn parse_max_bytes_arg(args: &[Value]) -> usize {
+    if let Some(v) = args.get(1).filter(|v| v.is_number()) {
+        let n = v.as_number();
+        if n.is_finite() && n >= 0.0 {
+            return n as usize;
+        }
+    }
+    DEFAULT_MAX_DECOMPRESS_BYTES
+}
+
+fn compress_bytes_value(
+    args: &[Value],
+    default_level: i32,
+    max_level: i32,
+    compress_fn: fn(&[u8], i32) -> Option<Vec<u8>>,
+) -> Value {
+    let Some(first) = args.first() else {
+        return Value::null();
+    };
+    let input = extract_bytes(first);
+    let level = parse_level_arg(args, default_level, max_level);
+    match compress_fn(&input, level) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+fn decompress_bytes_value(
+    args: &[Value],
+    decompress_fn: fn(&[u8], usize) -> Option<Vec<u8>>,
+) -> Value {
+    let Some(first) = args.first() else {
+        return Value::null();
+    };
+    let input = extract_bytes(first);
+    let max_bytes = parse_max_bytes_arg(args);
+    match decompress_fn(&input, max_bytes) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+fn decompress_text_value(
+    args: &[Value],
+    decompress_fn: fn(&[u8], usize) -> Option<Vec<u8>>,
+) -> Value {
+    let Some(first) = args.first() else {
+        return Value::null();
+    };
+    let input = extract_bytes(first);
+    let max_bytes = parse_max_bytes_arg(args);
+    match decompress_fn(&input, max_bytes) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            let ptr = gc_alloc_string(&text);
+            Value::string(ptr)
+        }
+        None => Value::null(),
+    }
+}
+
+pub fn native_compress_gzip(args: Vec<Value>) -> Value {
+    compress_bytes_value(
+        &args,
+        crate::deflate::DEFLATE_FAST_LEVEL,
+        crate::deflate::DEFLATE_MAX_LEVEL,
+        crate::deflate::gzip_compress,
+    )
+}
+
+pub fn native_decompress_gzip(args: Vec<Value>) -> Value {
+    decompress_bytes_value(&args, crate::deflate::gzip_decompress)
+}
+
+pub fn native_decompress_gzip_text(args: Vec<Value>) -> Value {
+    decompress_text_value(&args, crate::deflate::gzip_decompress)
+}
+
+pub fn native_compress_deflate(args: Vec<Value>) -> Value {
+    compress_bytes_value(
+        &args,
+        crate::deflate::DEFLATE_FAST_LEVEL,
+        crate::deflate::DEFLATE_MAX_LEVEL,
+        crate::deflate::deflate_compress,
+    )
+}
+
+pub fn native_decompress_deflate(args: Vec<Value>) -> Value {
+    decompress_bytes_value(&args, crate::deflate::deflate_decompress)
+}
+
+pub fn native_decompress_deflate_text(args: Vec<Value>) -> Value {
+    decompress_text_value(&args, crate::deflate::deflate_decompress)
+}
+
+pub fn native_compress_zlib(args: Vec<Value>) -> Value {
+    compress_bytes_value(
+        &args,
+        crate::deflate::DEFLATE_FAST_LEVEL,
+        crate::deflate::DEFLATE_MAX_LEVEL,
+        crate::deflate::zlib_compress,
+    )
+}
+
+pub fn native_decompress_zlib(args: Vec<Value>) -> Value {
+    decompress_bytes_value(&args, crate::deflate::zlib_decompress)
+}
+
+pub fn native_decompress_zlib_text(args: Vec<Value>) -> Value {
+    decompress_text_value(&args, crate::deflate::zlib_decompress)
+}
+
+pub fn native_compress_brotli(args: Vec<Value>) -> Value {
+    compress_bytes_value(
+        &args,
+        crate::brotli::BROTLI_FAST_QUALITY,
+        crate::brotli::BROTLI_MAX_QUALITY,
+        crate::brotli::compress,
+    )
+}
+
+pub fn native_decompress_brotli(args: Vec<Value>) -> Value {
+    decompress_bytes_value(&args, crate::brotli::decompress)
+}
+
+pub fn native_decompress_brotli_text(args: Vec<Value>) -> Value {
+    decompress_text_value(&args, crate::brotli::decompress)
+}
+
+pub fn native_checksum_crc32(args: Vec<Value>) -> Value {
+    let Some(first) = args.first() else {
+        return Value::number(0.0);
+    };
+    let data = extract_bytes(first);
+    let seed = args
+        .get(1)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number() as u32)
+        .unwrap_or(0);
+    Value::number(crate::deflate::crc32(seed, &data) as f64)
+}
+
+pub fn native_checksum_adler32(args: Vec<Value>) -> Value {
+    let Some(first) = args.first() else {
+        return Value::number(1.0);
+    };
+    let data = extract_bytes(first);
+    let seed = args
+        .get(1)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number() as u32)
+        .unwrap_or(1);
+    Value::number(crate::deflate::adler32(seed, &data) as f64)
+}
+
+#[cfg(feature = "tls")]
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
 }
 
 /// Performs a synchronous outbound HTTP/HTTPS request via native BoringSSL `er_fetch`.
@@ -278,13 +450,7 @@ pub fn native_crypto_random_bytes(args: Vec<Value>) -> Value {
         }
     }
 
-    let mut arr = get_pooled_vec(len);
-    for b in buf {
-        arr.push(Value::number(b as f64));
-    }
-
-    let ptr = gc_allocate(GcData::Array(arr));
-    Value::array(ptr)
+    bytes_to_value_array(&buf)
 }
 
 #[cfg(feature = "tls")]
@@ -333,6 +499,27 @@ pub fn native_crypto_random_int(args: Vec<Value>) -> Value {
     Value::number(val as f64)
 }
 
+fn resolve_compress_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
+    let f: fn(Vec<Value>) -> Value = match name {
+        "Eronom_nativeGzipCompress" => native_compress_gzip,
+        "Eronom_nativeGzipDecompress" => native_decompress_gzip,
+        "Eronom_nativeGzipDecompressText" => native_decompress_gzip_text,
+        "Eronom_nativeDeflateCompress" => native_compress_deflate,
+        "Eronom_nativeDeflateDecompress" => native_decompress_deflate,
+        "Eronom_nativeDeflateDecompressText" => native_decompress_deflate_text,
+        "Eronom_nativeZlibCompress" => native_compress_zlib,
+        "Eronom_nativeZlibDecompress" => native_decompress_zlib,
+        "Eronom_nativeZlibDecompressText" => native_decompress_zlib_text,
+        "Eronom_nativeBrotliCompress" => native_compress_brotli,
+        "Eronom_nativeBrotliDecompress" => native_decompress_brotli,
+        "Eronom_nativeBrotliDecompressText" => native_decompress_brotli_text,
+        "Eronom_nativeCrc32" => native_checksum_crc32,
+        "Eronom_nativeAdler32" => native_checksum_adler32,
+        _ => return None,
+    };
+    Some(f)
+}
+
 #[cfg(feature = "tls")]
 fn resolve_net_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
     let f: fn(Vec<Value>) -> Value = match name {
@@ -351,7 +538,7 @@ fn resolve_net_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
     Some(f)
 }
 
-/// Returns `true` if `name` is provided by `eronom-net` (`fetch` / `std/crypto`).
+/// Returns `true` if `name` is provided by `eronom-net` TLS/crypto (`fetch` / `std/crypto`).
 pub fn is_net_stdlib_global(name: &str) -> bool {
     matches!(
         name,
@@ -368,15 +555,23 @@ pub fn is_net_stdlib_global(name: &str) -> bool {
     )
 }
 
-/// Resolves a networking/crypto stdlib global `Value` for AOT HTTP stubs.
-#[cfg(feature = "tls")]
-pub fn resolve_net_stdlib_global(name: &str) -> Option<(Value, bool)> {
-    resolve_net_fn(name).map(|f| (Value::native_function(f), false))
+/// Returns `true` if `name` is provided by `std/compress` (`eronom-net` without TLS required).
+pub fn is_compress_stdlib_global(name: &str) -> bool {
+    resolve_compress_fn(name).is_some()
 }
 
+/// Resolves a networking, crypto, or compression stdlib global `Value` for AOT HTTP stubs.
+#[cfg(feature = "tls")]
+pub fn resolve_net_stdlib_global(name: &str) -> Option<(Value, bool)> {
+    resolve_net_fn(name)
+        .or_else(|| resolve_compress_fn(name))
+        .map(|f| (Value::native_function(f), false))
+}
+
+/// Resolves compression stdlib globals for plain-HTTP AOT stubs (`--features http-plain`).
 #[cfg(not(feature = "tls"))]
-pub fn resolve_net_stdlib_global(_name: &str) -> Option<(Value, bool)> {
-    None
+pub fn resolve_net_stdlib_global(name: &str) -> Option<(Value, bool)> {
+    resolve_compress_fn(name).map(|f| (Value::native_function(f), false))
 }
 
 #[cfg(test)]
@@ -401,6 +596,55 @@ mod common_tests {
         }
         assert!(!is_net_stdlib_global("serve"));
         assert!(!is_net_stdlib_global("print"));
+        assert!(!is_net_stdlib_global("Eronom_nativeGzipCompress"));
+    }
+
+    #[test]
+    fn test_compress_stdlib_natives_roundtrip_and_resolve() {
+        for name in [
+            "Eronom_nativeGzipCompress",
+            "Eronom_nativeGzipDecompress",
+            "Eronom_nativeGzipDecompressText",
+            "Eronom_nativeDeflateCompress",
+            "Eronom_nativeDeflateDecompress",
+            "Eronom_nativeDeflateDecompressText",
+            "Eronom_nativeZlibCompress",
+            "Eronom_nativeZlibDecompress",
+            "Eronom_nativeZlibDecompressText",
+            "Eronom_nativeBrotliCompress",
+            "Eronom_nativeBrotliDecompress",
+            "Eronom_nativeBrotliDecompressText",
+            "Eronom_nativeCrc32",
+            "Eronom_nativeAdler32",
+        ] {
+            assert!(is_compress_stdlib_global(name), "expected compress global: {name}");
+            assert!(
+                resolve_compress_fn(name).is_some(),
+                "expected resolved compress global: {name}"
+            );
+        }
+
+        let input = Value::string(gc_alloc_string("hello eronom std/compress!"));
+        let gz = native_compress_gzip(vec![input]);
+        let gz_text = native_decompress_gzip_text(vec![gz]);
+        assert_eq!(gz_text.as_str(), Some("hello eronom std/compress!"));
+
+        let df = native_compress_deflate(vec![input, Value::number(9.0)]);
+        let df_text = native_decompress_deflate_text(vec![df]);
+        assert_eq!(df_text.as_str(), Some("hello eronom std/compress!"));
+
+        let zl = native_compress_zlib(vec![input]);
+        let zl_text = native_decompress_zlib_text(vec![zl]);
+        assert_eq!(zl_text.as_str(), Some("hello eronom std/compress!"));
+
+        let br = native_compress_brotli(vec![input, Value::number(4.0)]);
+        let br_text = native_decompress_brotli_text(vec![br]);
+        assert_eq!(br_text.as_str(), Some("hello eronom std/compress!"));
+
+        let crc_input = Value::string(gc_alloc_string("123456789"));
+        assert_eq!(native_checksum_crc32(vec![crc_input]).as_number() as u32, 0xCBF4_3926);
+        let adler_input = Value::string(gc_alloc_string("Wikipedia"));
+        assert_eq!(native_checksum_adler32(vec![adler_input]).as_number() as u32, 0x11E6_0398);
     }
 }
 
@@ -449,4 +693,3 @@ mod tests {
         assert!(c == '8' || c == '9' || c == 'a' || c == 'b');
     }
 }
-

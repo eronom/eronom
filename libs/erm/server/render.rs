@@ -285,6 +285,7 @@ pub fn execute_api_route(
     crate::vm::er_http::register_eronom_file_api(&mut vm).unwrap();
     crate::vm::std_fs::register_fs_natives(&mut vm);
     crate::vm::std_path::register_path_natives(&mut vm);
+    crate::vm::std_compress::register_compress_natives(&mut vm);
     crate::vm::std_crypto::register_crypto_natives(&mut vm);
     crate::vm::std_json::register_json_natives(&mut vm);
     crate::vm::std_system::register_system_natives(&mut vm);

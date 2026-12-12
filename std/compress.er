@@ -1,0 +1,37 @@
+// Standard Compression and Checksum library for Eronom
+
+export const gzip = Eronom_nativeGzipCompress
+export const gunzip = Eronom_nativeGzipDecompress
+export const gunzipText = Eronom_nativeGzipDecompressText
+
+export const deflate = Eronom_nativeDeflateCompress
+export const inflate = Eronom_nativeDeflateDecompress
+export const inflateText = Eronom_nativeDeflateDecompressText
+
+export const zlibCompress = Eronom_nativeZlibCompress
+export const zlibDecompress = Eronom_nativeZlibDecompress
+export const zlibDecompressText = Eronom_nativeZlibDecompressText
+
+export const brotliCompress = Eronom_nativeBrotliCompress
+export const brotliDecompress = Eronom_nativeBrotliDecompress
+export const brotliDecompressText = Eronom_nativeBrotliDecompressText
+
+export const crc32 = Eronom_nativeCrc32
+export const adler32 = Eronom_nativeAdler32
+
+export const compress = {
+  gzip: gzip,
+  gunzip: gunzip,
+  gunzipText: gunzipText,
+  deflate: deflate,
+  inflate: inflate,
+  inflateText: inflateText,
+  zlibCompress: zlibCompress,
+  zlibDecompress: zlibDecompress,
+  zlibDecompressText: zlibDecompressText,
+  brotliCompress: brotliCompress,
+  brotliDecompress: brotliDecompress,
+  brotliDecompressText: brotliDecompressText,
+  crc32: crc32,
+  adler32: adler32
+}

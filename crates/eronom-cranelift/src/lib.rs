@@ -3714,16 +3714,26 @@ enum StubTier {
     HttpTls,
 }
 
-fn select_stub_tier(is_server: bool, needs_tls_or_crypto: bool, eir_needs_gc: bool) -> StubTier {
+fn select_stub_tier_with_net(
+    is_server: bool,
+    needs_tls_or_crypto: bool,
+    needs_net_plain: bool,
+    eir_needs_gc: bool,
+) -> StubTier {
     if needs_tls_or_crypto {
         StubTier::HttpTls
-    } else if is_server {
+    } else if is_server || needs_net_plain {
         StubTier::HttpPlain
     } else if eir_needs_gc {
         StubTier::Core
     } else {
         StubTier::None
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_stub_tier(is_server: bool, needs_tls_or_crypto: bool, eir_needs_gc: bool) -> StubTier {
+    select_stub_tier_with_net(is_server, needs_tls_or_crypto, false, eir_needs_gc)
 }
 
 fn write_executable_with_windows_mirror(
@@ -4087,8 +4097,18 @@ fn prepare_aot_compilation(
                 matches!(i, EirInst::GetGlobal { name, .. } if eronom::vm::net::natives::is_net_stdlib_global(name))
             })
         });
+    let needs_compress = eir_module.functions.iter().any(|f| {
+        f.instructions.iter().any(|i| {
+            matches!(i, EirInst::GetGlobal { name, .. } if eronom::vm::net::natives::is_compress_stdlib_global(name))
+        })
+    });
 
-    let mut stub_tier = select_stub_tier(is_server, needs_tls_or_crypto, eir_requires_gc_stub(&eir_module));
+    let mut stub_tier = select_stub_tier_with_net(
+        is_server,
+        needs_tls_or_crypto,
+        needs_compress,
+        eir_requires_gc_stub(&eir_module),
+    );
     if force_stub && stub_tier == StubTier::None {
         stub_tier = StubTier::Core;
     }
@@ -6408,6 +6428,8 @@ app.listen({port})
         assert_eq!(select_stub_tier(false, false, true), StubTier::Core);
         assert_eq!(select_stub_tier(true, false, true), StubTier::HttpPlain);
         assert_eq!(select_stub_tier(true, false, false), StubTier::HttpPlain);
+        assert_eq!(select_stub_tier_with_net(false, false, true, false), StubTier::HttpPlain);
+        assert_eq!(select_stub_tier_with_net(false, true, true, false), StubTier::HttpTls);
         assert_eq!(select_stub_tier(true, true, true), StubTier::HttpTls);
         assert_eq!(select_stub_tier(false, true, false), StubTier::HttpTls);
     }

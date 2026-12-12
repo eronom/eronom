@@ -329,6 +329,49 @@ impl TypeEnv {
             ]),
         );
 
+        let any_ty = TypeNode::Primitive(PrimitiveType::Any);
+        let num_ty = TypeNode::Primitive(PrimitiveType::Number);
+        let byte_array_ty = TypeNode::Array(Box::new(num_ty.clone()));
+        let compress_fn_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), num_ty.clone()],
+            return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty))),
+        };
+        for name in [
+            "Eronom_nativeGzipCompress",
+            "Eronom_nativeGzipDecompress",
+            "Eronom_nativeDeflateCompress",
+            "Eronom_nativeDeflateDecompress",
+            "Eronom_nativeZlibCompress",
+            "Eronom_nativeZlibDecompress",
+            "Eronom_nativeBrotliCompress",
+            "Eronom_nativeBrotliDecompress",
+        ] {
+            env.define_var(name.to_string(), compress_fn_ty.clone());
+        }
+
+        let decompress_text_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), num_ty.clone()],
+            return_type: Box::new(TypeNode::Nullable(Box::new(TypeNode::Primitive(
+                PrimitiveType::String,
+            )))),
+        };
+        for name in [
+            "Eronom_nativeGzipDecompressText",
+            "Eronom_nativeDeflateDecompressText",
+            "Eronom_nativeZlibDecompressText",
+            "Eronom_nativeBrotliDecompressText",
+        ] {
+            env.define_var(name.to_string(), decompress_text_ty.clone());
+        }
+
+        let checksum_fn_ty = TypeNode::Function {
+            params: vec![any_ty, num_ty.clone()],
+            return_type: Box::new(num_ty),
+        };
+        for name in ["Eronom_nativeCrc32", "Eronom_nativeAdler32"] {
+            env.define_var(name.to_string(), checksum_fn_ty.clone());
+        }
+
         env
     }
 

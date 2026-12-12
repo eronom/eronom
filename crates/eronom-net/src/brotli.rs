@@ -32,38 +32,55 @@ pub fn library_versions() -> (u32, u32) {
     unsafe { (ffi::BrotliEncoderVersion(), ffi::BrotliDecoderVersion()) }
 }
 
-/// Compresses `body` using C Brotli at the requested `quality` (`0..=11`), returning `None`
-/// if `body` is smaller than 256 bytes, compression fails, or compressed output is not smaller.
-pub fn compress_if_smaller(body: &[u8], quality: i32) -> Option<Vec<u8>> {
-    if body.len() < MIN_COMPRESS_INPUT_BYTES {
-        return None;
-    }
-
+fn compress_inner(input: &[u8], quality: i32) -> Option<Vec<u8>> {
     let clamped_quality = quality.clamp(0, BROTLI_MAX_QUALITY);
-    let max_out = unsafe { ffi::BrotliEncoderMaxCompressedSize(body.len()) };
+    let max_out = unsafe { ffi::BrotliEncoderMaxCompressedSize(input.len()) };
     if max_out == 0 {
         return None;
     }
 
     let mut out = vec![0u8; max_out];
     let mut encoded_size = max_out;
+    let in_ptr = if input.is_empty() {
+        std::ptr::NonNull::<u8>::dangling().as_ptr()
+    } else {
+        input.as_ptr()
+    };
     let ok = unsafe {
         ffi::BrotliEncoderCompress(
             clamped_quality,
             BROTLI_DEFAULT_WINDOW,
             BROTLI_MODE_GENERIC,
-            body.len(),
-            body.as_ptr(),
+            input.len(),
+            in_ptr,
             &mut encoded_size,
             out.as_mut_ptr(),
         )
     };
 
-    if ok == 0 || encoded_size == 0 || encoded_size >= body.len() {
+    if ok == 0 || encoded_size == 0 {
         return None;
     }
 
     out.truncate(encoded_size);
+    Some(out)
+}
+
+/// Compresses `input` using C Brotli at the requested `quality` (`0..=11`) regardless of size.
+pub fn compress(input: &[u8], quality: i32) -> Option<Vec<u8>> {
+    compress_inner(input, quality)
+}
+
+/// Compresses `body` using C Brotli at the requested `quality` (`0..=11`), returning `None`
+/// if `body` is smaller than 256 bytes, compression fails, or compressed output is not smaller.
+pub fn compress_if_smaller(body: &[u8], quality: i32) -> Option<Vec<u8>> {
+    if body.len() < MIN_COMPRESS_INPUT_BYTES {
+        return None;
+    }
+    let out = compress_inner(body, quality)?;
+    if out.len() >= body.len() {
+        return None;
+    }
     Some(out)
 }
 

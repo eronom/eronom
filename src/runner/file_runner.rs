@@ -84,6 +84,7 @@ pub fn run_file(path: &str) -> anyhow::Result<()> {
     backend::er_http::register_eronom_file_api(&mut vm).unwrap();
     backend::std_fs::register_fs_natives(&mut vm);
     backend::std_path::register_path_natives(&mut vm);
+    backend::std_compress::register_compress_natives(&mut vm);
     backend::std_crypto::register_crypto_natives(&mut vm);
     backend::std_json::register_json_natives(&mut vm);
     backend::std_system::register_system_natives(&mut vm);
