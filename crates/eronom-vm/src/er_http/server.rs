@@ -454,22 +454,26 @@ pub extern "C" fn er_http_on_fallback(
                     }
                     Err(err) => {
                         eprintln!("[HTTP] Error in serve fetch: {}", err);
-                        if let Some(err_cb) = state.error {
-                            let err_str = get_or_create_string(&err);
-                            if let Ok(err_ret) = vm.call_function_reentrant(err_cb, vec![Value::string(err_str), server_obj]) {
-                                let finished = ACTIVE_RESPONSE_STATE.with(|s| s.borrow().finished);
-                                if !finished {
-                                    super::context::handle_fetch_return_value(res, err_ret);
+                        let stream_started = ACTIVE_RESPONSE_STATE.with(|s| s.borrow().stream_started);
+                        if !stream_started {
+                            if let Some(err_cb) = state.error {
+                                let err_str = get_or_create_string(&err);
+                                if let Ok(err_ret) = vm.call_function_reentrant(err_cb, vec![Value::string(err_str), server_obj]) {
+                                    let finished = ACTIVE_RESPONSE_STATE.with(|s| s.borrow().finished);
+                                    if !finished {
+                                        super::context::handle_fetch_return_value(res, err_ret);
+                                    }
                                 }
+                            } else {
+                                let mut json_msg = String::new();
+                                crate::vm::escape_json_string(&mut json_msg, &err);
+                                let body = format!("{{\"error\":\"Internal Server Error\",\"message\":{}}}", json_msg);
+                                super::context::flush_response(res, Some(body.as_bytes()), Some("application/json"), 500);
                             }
-                        } else {
-                            let mut json_msg = String::new();
-                            crate::vm::escape_json_string(&mut json_msg, &err);
-                            let body = format!("{{\"error\":\"Internal Server Error\",\"message\":{}}}", json_msg);
-                            super::context::flush_response(res, Some(body.as_bytes()), Some("application/json"), 500);
                         }
                     }
                 }
+                super::context::finalize_vm_stream_if_needed(res);
 
                 if let Err(e) = vm.run_event_loop() {
                     eprintln!("[HTTP] Event loop error: {}", e);
@@ -537,6 +541,7 @@ pub extern "C" fn er_http_on_fallback(
                         }
                     }
                 }
+                super::context::finalize_vm_stream_if_needed(res);
 
                 if let Err(e) = vm.run_event_loop() {
                     eprintln!("[HTTP] Event loop error: {}", e);

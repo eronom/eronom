@@ -28,6 +28,8 @@ pub struct ResponseState {
     pub headers: Vec<(String, String)>,
     pub cookies: Vec<String>,
     pub finished: bool,
+    pub stream_started: bool,
+    pub stream_ended: bool,
 }
 
 impl Default for ResponseState {
@@ -43,6 +45,8 @@ impl ResponseState {
             headers: Vec::new(),
             cookies: Vec::new(),
             finished: false,
+            stream_started: false,
+            stream_ended: false,
         }
     }
 
@@ -51,6 +55,8 @@ impl ResponseState {
         self.headers.clear();
         self.cookies.clear();
         self.finished = false;
+        self.stream_started = false;
+        self.stream_ended = false;
     }
 }
 

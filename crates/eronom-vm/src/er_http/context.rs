@@ -15,6 +15,60 @@ pub fn set_render_hooks(render_fn: RenderFn, render_string_fn: RenderFn) {
     RENDER_STRING_HOOK.store(render_string_fn as *mut (), std::sync::atomic::Ordering::SeqCst);
 }
 
+unsafe fn write_response_status_and_headers(
+    res_ptr: *mut c_void,
+    status_code: u16,
+    default_content_type: Option<&str>,
+    headers: &[(String, String)],
+    cookies: &[String],
+    skip_content_length: bool,
+) {
+    let status_line = status_code_to_status_line(status_code);
+    unsafe {
+        er_http_response_write_status(res_ptr, status_line.as_ptr() as *const c_char, status_line.len());
+
+        let has_content_type = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        if !has_content_type {
+            if let Some(ct) = default_content_type {
+                let k = "Content-Type";
+                er_http_response_write_header(
+                    res_ptr,
+                    k.as_ptr() as *const c_char,
+                    k.len(),
+                    ct.as_ptr() as *const c_char,
+                    ct.len(),
+                );
+            }
+        }
+
+        for (k, v) in headers {
+            if skip_content_length && k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            er_http_response_write_header(
+                res_ptr,
+                k.as_ptr() as *const c_char,
+                k.len(),
+                v.as_ptr() as *const c_char,
+                v.len(),
+            );
+        }
+
+        let set_cookie = "Set-Cookie";
+        for cookie_str in cookies {
+            er_http_response_write_header(
+                res_ptr,
+                set_cookie.as_ptr() as *const c_char,
+                set_cookie.len(),
+                cookie_str.as_ptr() as *const c_char,
+                cookie_str.len(),
+            );
+        }
+    }
+}
+
 pub fn flush_response(
     res_ptr: *mut c_void,
     body: Option<&[u8]>,
@@ -27,7 +81,7 @@ pub fn flush_response(
 
     let (status_code, headers, cookies, already_finished) = ACTIVE_RESPONSE_STATE.with(|state| {
         let mut s = state.borrow_mut();
-        if s.finished {
+        if s.finished || s.stream_started {
             return (0, Vec::new(), Vec::new(), true);
         }
         s.finished = true;
@@ -44,37 +98,14 @@ pub fn flush_response(
     }
 
     unsafe {
-        // 1. Status
-        let status_line = status_code_to_status_line(status_code);
-        er_http_response_write_status(res_ptr, status_line.as_ptr() as *const c_char, status_line.len());
-
-        // 2. Content-Type
-        let mut has_content_type = false;
-        for (k, _) in &headers {
-            if k.eq_ignore_ascii_case("content-type") {
-                has_content_type = true;
-                break;
-            }
-        }
-        if !has_content_type {
-            if let Some(ct) = default_content_type {
-                let k = "Content-Type";
-                er_http_response_write_header(res_ptr, k.as_ptr() as *const c_char, k.len(), ct.as_ptr() as *const c_char, ct.len());
-            }
-        }
-
-        // 3. Headers
-        for (k, v) in &headers {
-            er_http_response_write_header(res_ptr, k.as_ptr() as *const c_char, k.len(), v.as_ptr() as *const c_char, v.len());
-        }
-
-        // 4. Cookies
-        let set_cookie = "Set-Cookie";
-        for cookie_str in &cookies {
-            er_http_response_write_header(res_ptr, set_cookie.as_ptr() as *const c_char, set_cookie.len(), cookie_str.as_ptr() as *const c_char, cookie_str.len());
-        }
-
-        // 5. Body
+        write_response_status_and_headers(
+            res_ptr,
+            status_code,
+            default_content_type,
+            &headers,
+            &cookies,
+            false,
+        );
         let body_bytes = body.unwrap_or(b"");
         er_http_response_end(res_ptr, body_bytes.as_ptr() as *const c_char, body_bytes.len());
     }
@@ -559,6 +590,184 @@ pub fn native_res_end(args: Vec<Value>) -> Value {
     Value::null()
 }
 
+fn value_as_bytes(val: Value) -> Vec<u8> {
+    if val.is_null() {
+        Vec::new()
+    } else if let Some(s) = val.as_str() {
+        s.as_bytes().to_vec()
+    } else {
+        val.to_string().into_bytes()
+    }
+}
+
+pub(crate) fn slice_shell_closing_tags(bytes: &[u8]) -> (&[u8], &[u8]) {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    const HTML_CLOSE: &[u8] = b"</html>";
+    const BODY_CLOSE: &[u8] = b"</body>";
+    if end >= HTML_CLOSE.len() && bytes[end - HTML_CLOSE.len()..end].eq_ignore_ascii_case(HTML_CLOSE) {
+        let mut before_html = end - HTML_CLOSE.len();
+        while before_html > 0 && bytes[before_html - 1].is_ascii_whitespace() {
+            before_html -= 1;
+        }
+        if before_html >= BODY_CLOSE.len()
+            && bytes[before_html - BODY_CLOSE.len()..before_html].eq_ignore_ascii_case(BODY_CLOSE)
+        {
+            let split = before_html - BODY_CLOSE.len();
+            return (&bytes[..split], &bytes[split..]);
+        }
+    }
+    (bytes, b"")
+}
+
+fn ensure_vm_stream_started(status_opt: Option<u16>, content_type_opt: Option<&str>) -> Option<*mut c_void> {
+    let res_ptr = ACTIVE_HTTP_RESPONSE.with(|resp| resp.get());
+    if res_ptr.is_null() {
+        return None;
+    }
+    let (already_started, already_ended, status_code, headers, cookies) = ACTIVE_RESPONSE_STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        if s.stream_ended || (s.finished && !s.stream_started) {
+            return (s.stream_started, true, 200, Vec::new(), Vec::new());
+        }
+        if s.stream_started {
+            return (true, false, 200, Vec::new(), Vec::new());
+        }
+        if let Some(st) = status_opt {
+            s.status = Some(st);
+        }
+        if let Some(ct) = content_type_opt {
+            if !ct.is_empty() && !s.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                s.headers.push(("Content-Type".to_string(), ct.to_string()));
+            }
+        }
+        s.stream_started = true;
+        s.finished = true;
+        (
+            false,
+            false,
+            s.status.unwrap_or(200),
+            s.headers.clone(),
+            s.cookies.clone(),
+        )
+    });
+    if already_ended {
+        return None;
+    }
+    if already_started {
+        return Some(res_ptr);
+    }
+    let default_ct = content_type_opt
+        .filter(|s| !s.is_empty())
+        .or(Some("text/html; charset=utf-8"));
+    unsafe {
+        write_response_status_and_headers(
+            res_ptr,
+            status_code,
+            default_ct,
+            &headers,
+            &cookies,
+            true,
+        );
+    }
+    Some(res_ptr)
+}
+
+pub fn native_context_stream_start(args: Vec<Value>) -> Value {
+    let mut status_opt = None;
+    let mut ct_storage: Option<String> = None;
+    if let Some(&first) = args.first() {
+        if first.is_number() {
+            let n = first.as_number();
+            if n > 0.0 && n <= u16::MAX as f64 {
+                status_opt = Some(n as u16);
+            }
+            if let Some(ct) = args.get(1).and_then(|v| v.as_str()) {
+                ct_storage = Some(ct.to_string());
+            }
+        } else if let Some(ct) = first.as_str() {
+            ct_storage = Some(ct.to_string());
+        }
+    }
+    let ok = ensure_vm_stream_started(status_opt, ct_storage.as_deref()).is_some();
+    Value::boolean(ok)
+}
+
+pub fn native_context_stream_write(args: Vec<Value>) -> Value {
+    let Some(res_ptr) = ensure_vm_stream_started(None, None) else {
+        return Value::boolean(false);
+    };
+    let Some(&chunk_val) = args.first() else {
+        return Value::boolean(true);
+    };
+    let bytes = value_as_bytes(chunk_val);
+    if bytes.is_empty() {
+        return Value::boolean(true);
+    }
+    let ok = unsafe { er_http_response_write(res_ptr, bytes.as_ptr() as *const c_char, bytes.len()) };
+    Value::boolean(ok)
+}
+
+pub fn native_context_stream_shell(args: Vec<Value>) -> Value {
+    let Some(path_str) = args.first().and_then(|v| v.as_str()) else {
+        let empty = get_or_create_string("");
+        return Value::string(empty);
+    };
+    let Some(resolved) = super::static_files::resolve_safe_static_path(path_str) else {
+        let empty = get_or_create_string("");
+        return Value::string(empty);
+    };
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        let empty = get_or_create_string("");
+        return Value::string(empty);
+    };
+    let (prefix, tail) = slice_shell_closing_tags(&bytes);
+    if let Some(res_ptr) = ensure_vm_stream_started(None, Some("text/html; charset=utf-8")) {
+        if !prefix.is_empty() {
+            let _ = unsafe { er_http_response_write(res_ptr, prefix.as_ptr() as *const c_char, prefix.len()) };
+        }
+    }
+    let tail_str = std::str::from_utf8(tail).unwrap_or("</body></html>");
+    Value::string(get_or_create_string(tail_str))
+}
+
+pub fn native_context_stream_end(args: Vec<Value>) -> Value {
+    let Some(res_ptr) = ensure_vm_stream_started(None, None) else {
+        return Value::boolean(false);
+    };
+    let bytes = args.first().copied().map(value_as_bytes).unwrap_or_default();
+    let ok = unsafe { er_http_response_end(res_ptr, bytes.as_ptr() as *const c_char, bytes.len()) };
+    ACTIVE_RESPONSE_STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        s.stream_ended = true;
+        s.finished = true;
+    });
+    Value::boolean(ok)
+}
+
+pub fn finalize_vm_stream_if_needed(res_ptr: *mut c_void) {
+    if res_ptr.is_null() {
+        return;
+    }
+    let should_end = ACTIVE_RESPONSE_STATE.with(|state| {
+        let mut s = state.borrow_mut();
+        if s.stream_started && !s.stream_ended {
+            s.stream_ended = true;
+            s.finished = true;
+            true
+        } else {
+            false
+        }
+    });
+    if should_end {
+        unsafe {
+            er_http_response_end(res_ptr, b"".as_ptr() as *const c_char, 0);
+        }
+    }
+}
+
 pub fn handle_fetch_return_value(res_ptr: *mut c_void, val: Value) {
     if res_ptr.is_null() {
         return;
@@ -669,6 +878,33 @@ pub fn handle_fetch_return_value(res_ptr: *mut c_void, val: Value) {
         flush_response(res_ptr, Some(s.as_bytes()), Some("text/plain"), 200);
     } else {
         flush_response(res_ptr, Some(b""), Some("text/plain"), 200);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_slice_shell_closing_tags_splits_tail_and_preserves_prefix() {
+        let html = b"<!DOCTYPE html><html><body><h1>Shell</h1><div data-erm-hole=\"0\"></div></body></html>\n";
+        let (prefix, tail) = slice_shell_closing_tags(html);
+        assert_eq!(
+            std::str::from_utf8(prefix).unwrap(),
+            "<!DOCTYPE html><html><body><h1>Shell</h1><div data-erm-hole=\"0\"></div>"
+        );
+        assert_eq!(std::str::from_utf8(tail).unwrap(), "</body></html>\n");
+    }
+
+    #[test]
+    fn test_stream_methods_safely_no_op_without_active_response() {
+        ACTIVE_HTTP_RESPONSE.with(|r| r.set(std::ptr::null_mut()));
+        ACTIVE_RESPONSE_STATE.with(|s| s.borrow_mut().reset());
+        assert!(!native_context_stream_start(vec![Value::number(200.0)]).as_boolean());
+        assert!(!native_context_stream_write(vec![Value::string(get_or_create_string("chunk"))]).as_boolean());
+        let shell_tail = native_context_stream_shell(vec![Value::string(get_or_create_string("missing.html"))]);
+        assert_eq!(shell_tail.as_str(), Some(""));
+        assert!(!native_context_stream_end(vec![]).as_boolean());
     }
 }
 

@@ -217,7 +217,7 @@ pub fn build_request_context(
     let req_obj = Value::object(crate::vm::gc::gc_allocate(GcData::Object(req_map)));
 
     // Response object (c.res)
-    let mut res_map = crate::vm::gc::get_pooled_map(12);
+    let mut res_map = crate::vm::gc::get_pooled_map(19);
     let status_key = get_or_create_string("status");
     let set_status_key = get_or_create_string("setStatus");
     let header_key = get_or_create_string("header");
@@ -233,6 +233,10 @@ pub fn build_request_context(
     let render_string_key = get_or_create_string("renderString");
     let end_key = get_or_create_string("end");
     let redirect_key = get_or_create_string("redirect");
+    let stream_start_key = get_or_create_string("streamStart");
+    let stream_write_key = get_or_create_string("streamWrite");
+    let stream_shell_key = get_or_create_string("streamShell");
+    let stream_end_key = get_or_create_string("streamEnd");
 
     res_map.insert(crate::vm::value::MapKey(Value::string(status_key)), Value::native_function(native_context_status));
     res_map.insert(crate::vm::value::MapKey(Value::string(set_status_key)), Value::native_function(native_context_status));
@@ -249,11 +253,15 @@ pub fn build_request_context(
     res_map.insert(crate::vm::value::MapKey(Value::string(render_string_key)), Value::native_function(native_context_render_string));
     res_map.insert(crate::vm::value::MapKey(Value::string(end_key)), Value::native_function(native_res_end));
     res_map.insert(crate::vm::value::MapKey(Value::string(redirect_key)), Value::native_function(native_context_redirect));
+    res_map.insert(crate::vm::value::MapKey(Value::string(stream_start_key)), Value::native_function(native_context_stream_start));
+    res_map.insert(crate::vm::value::MapKey(Value::string(stream_write_key)), Value::native_function(native_context_stream_write));
+    res_map.insert(crate::vm::value::MapKey(Value::string(stream_shell_key)), Value::native_function(native_context_stream_shell));
+    res_map.insert(crate::vm::value::MapKey(Value::string(stream_end_key)), Value::native_function(native_context_stream_end));
 
     let res_obj = Value::object(crate::vm::gc::gc_allocate(GcData::Object(res_map)));
 
     // Context object (c)
-    let mut map = crate::vm::gc::get_pooled_map(28);
+    let mut map = crate::vm::gc::get_pooled_map(32);
     let json_name = get_or_create_string("json");
     let html_name = get_or_create_string("html");
     let render_name_c = get_or_create_string("render");
@@ -287,6 +295,10 @@ pub fn build_request_context(
     map.insert(crate::vm::value::MapKey(Value::string(redirect_name_c)), Value::native_function(native_context_redirect));
     map.insert(crate::vm::value::MapKey(Value::string(serve_static_name_c)), Value::native_function(native_context_serve_static));
     map.insert(crate::vm::value::MapKey(Value::string(file_name_c)), Value::native_function(native_context_serve_static));
+    map.insert(crate::vm::value::MapKey(Value::string(stream_start_key)), Value::native_function(native_context_stream_start));
+    map.insert(crate::vm::value::MapKey(Value::string(stream_write_key)), Value::native_function(native_context_stream_write));
+    map.insert(crate::vm::value::MapKey(Value::string(stream_shell_key)), Value::native_function(native_context_stream_shell));
+    map.insert(crate::vm::value::MapKey(Value::string(stream_end_key)), Value::native_function(native_context_stream_end));
     map.insert(crate::vm::value::MapKey(Value::string(req_key_name)), req_obj);
     map.insert(crate::vm::value::MapKey(Value::string(res_key_name)), res_obj);
 
