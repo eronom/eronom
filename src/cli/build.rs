@@ -1191,9 +1191,10 @@ fn emit_compressed_sidecars(path: &Path) -> anyhow::Result<()> {
         fs::write(Path::new(&br_os), br_bytes)?;
     }
 
-    if let Some(gz_bytes) =
-        crate::vm::er_http::utils::gzip_compress_with_level_if_smaller(&bytes, true)
-    {
+    if let Some(gz_bytes) = eronom_net::deflate::gzip_compress_if_smaller(
+        &bytes,
+        eronom_net::deflate::DEFLATE_MAX_LEVEL,
+    ) {
         let mut gz_os = path.as_os_str().to_os_string();
         gz_os.push(".gz");
         fs::write(Path::new(&gz_os), gz_bytes)?;
@@ -1307,6 +1308,13 @@ mod tests {
         let runtime_gz = build_dir.join(format!("{}.gz", runtime_hashed.trim_start_matches('/')));
         assert!(runtime_br.exists(), "Expected Brotli sidecar for runtime asset");
         assert!(runtime_gz.exists(), "Expected gzip sidecar for runtime asset");
+        let runtime_gz_bytes = fs::read(&runtime_gz).unwrap();
+        let runtime_gz_decoded = eronom_net::deflate::gzip_decompress(
+            &runtime_gz_bytes,
+            runtime_data.len() + 64,
+        )
+        .expect("gzip sidecar must roundtrip cleanly");
+        assert_eq!(runtime_gz_decoded, runtime_data.as_bytes());
         assert!(fs::metadata(&runtime_br).unwrap().len() < fs::metadata(&runtime_gz).unwrap().len());
         assert!(!manifest.keys().any(|k| k.ends_with(".br") || k.ends_with(".gz")));
 

@@ -8,8 +8,7 @@ use super::ffi::*;
 use super::types::*;
 use super::utils::{
     ContentEncoding, calculate_etag, format_http_date, get_mime_type_for_extension,
-    gzip_compress_if_smaller, is_compressible_mime, make_encoded_etag,
-    negotiate_content_encoding, percent_decode,
+    is_compressible_mime, make_encoded_etag, negotiate_content_encoding, percent_decode,
 };
 
 fn read_fresh_sidecar(file_path: &Path, source_mtime: SystemTime, ext: &str) -> Option<Vec<u8>> {
@@ -155,6 +154,7 @@ pub fn serve_static_file(
     };
     let br_etag = make_encoded_etag(&etag, ContentEncoding::Br);
     let gzip_etag = make_encoded_etag(&etag, ContentEncoding::Gzip);
+    let deflate_etag = make_encoded_etag(&etag, ContentEncoding::Deflate);
     let active_request_etag = make_encoded_etag(&etag, negotiated);
 
     let send_304 = |res_ptr: *mut c_void, etag_str: &str| {
@@ -183,6 +183,8 @@ pub fn serve_static_file(
             Some(br_etag.as_str())
         } else if if_none_match.contains(&gzip_etag) {
             Some(gzip_etag.as_str())
+        } else if if_none_match.contains(&deflate_etag) {
+            Some(deflate_etag.as_str())
         } else if if_none_match.contains(&etag) {
             Some(etag.as_str())
         } else {
@@ -264,19 +266,9 @@ pub fn serve_static_file(
     let response_payload: Option<(Vec<u8>, ContentEncoding)> = if let Some(sidecar) = sidecar_payload {
         Some((sidecar, negotiated))
     } else if let Ok(content) = fs::read(file_path) {
-        match negotiated {
-            ContentEncoding::Br => match eronom_net::brotli::compress_if_smaller(
-                &content,
-                eronom_net::brotli::BROTLI_FAST_QUALITY,
-            ) {
-                Some(br) => Some((br, ContentEncoding::Br)),
-                None => Some((content, ContentEncoding::Identity)),
-            },
-            ContentEncoding::Gzip => match gzip_compress_if_smaller(&content) {
-                Some(gz) => Some((gz, ContentEncoding::Gzip)),
-                None => Some((content, ContentEncoding::Identity)),
-            },
-            ContentEncoding::Identity => Some((content, ContentEncoding::Identity)),
+        match negotiated.compress_fast(&content) {
+            Some(compressed) => Some((compressed, negotiated)),
+            None => Some((content, ContentEncoding::Identity)),
         }
     } else {
         None

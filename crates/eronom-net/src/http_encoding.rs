@@ -42,6 +42,23 @@ impl ContentEncoding {
             Self::Identity => "",
         }
     }
+
+    /// Compresses `body` using fast runtime quality/level settings for this encoding,
+    /// returning `None` for `Identity` or when compressed output is not strictly smaller.
+    pub fn compress_fast(self, body: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Br => crate::brotli::compress_if_smaller(body, crate::brotli::BROTLI_FAST_QUALITY),
+            Self::Gzip => crate::deflate::gzip_compress_if_smaller(
+                body,
+                crate::deflate::DEFLATE_FAST_LEVEL,
+            ),
+            Self::Deflate => crate::deflate::zlib_compress_if_smaller(
+                body,
+                crate::deflate::DEFLATE_FAST_LEVEL,
+            ),
+            Self::Identity => None,
+        }
+    }
 }
 
 fn parse_coding_item(item: &str) -> (&str, f32) {

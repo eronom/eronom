@@ -312,33 +312,25 @@ pub fn fallback_render(args: Vec<Value>) -> Value {
 }
 
 pub use eronom_net::http_encoding::{
-    ContentEncoding, accepts_gzip, is_compressible_mime, make_encoded_etag,
+    ContentEncoding, accepts_deflate, accepts_gzip, is_compressible_mime, make_encoded_etag,
     negotiate_content_encoding,
 };
 
 pub fn gzip_compress_with_level_if_smaller(body: &[u8], best: bool) -> Option<Vec<u8>> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-
-    if body.len() < 256 {
-        return None;
-    }
-    let level = if best { Compression::best() } else { Compression::default() };
-    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), level);
-    if encoder.write_all(body).is_err() {
-        return None;
-    }
-    let compressed = encoder.finish().ok()?;
-    if compressed.len() < body.len() {
-        Some(compressed)
+    let level = if best {
+        eronom_net::deflate::DEFLATE_MAX_LEVEL
     } else {
-        None
-    }
+        eronom_net::deflate::DEFLATE_FAST_LEVEL
+    };
+    eronom_net::deflate::gzip_compress_if_smaller(body, level)
 }
 
 pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
     gzip_compress_with_level_if_smaller(body, false)
+}
+
+pub fn deflate_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    eronom_net::deflate::zlib_compress_if_smaller(body, eronom_net::deflate::DEFLATE_FAST_LEVEL)
 }
 
 pub fn make_compressed_etag(etag: &str) -> String {
@@ -357,6 +349,7 @@ mod gzip_tests {
         assert!(!accepts_gzip(Some("gzip;q=0.000, br")));
         assert!(!accepts_gzip(Some("br, deflate")));
         assert!(!accepts_gzip(None));
+        assert!(accepts_deflate(Some("br, deflate")));
     }
 
     #[test]
@@ -370,10 +363,22 @@ mod gzip_tests {
 
         let small = b"hello world";
         assert!(gzip_compress_if_smaller(small).is_none());
+        assert!(deflate_compress_if_smaller(small).is_none());
 
         let large = "hello world! ".repeat(80);
         let compressed = gzip_compress_if_smaller(large.as_bytes()).expect("should gzip compressible body");
         assert!(compressed.len() < large.len());
+        assert_eq!(
+            eronom_net::deflate::gzip_decompress(&compressed, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
+
+        let deflated = deflate_compress_if_smaller(large.as_bytes()).expect("should deflate compressible body");
+        assert!(deflated.len() < large.len());
+        assert_eq!(
+            eronom_net::deflate::zlib_decompress(&deflated, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
     }
 }
 

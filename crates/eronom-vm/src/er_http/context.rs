@@ -4,8 +4,8 @@ use crate::vm::gc::{get_or_create_string, GcData};
 use super::ffi::*;
 use super::types::*;
 use super::utils::{
-    ContentEncoding, format_cookie, gzip_compress_if_smaller, is_compressible_mime,
-    negotiate_content_encoding, status_code_to_status_line,
+    ContentEncoding, format_cookie, is_compressible_mime, negotiate_content_encoding,
+    status_code_to_status_line,
 };
 use super::static_files::serve_static_file;
 
@@ -128,19 +128,9 @@ pub fn flush_response(
         ContentEncoding::Identity
     };
 
-    let (compressed_body, applied_encoding) = match negotiated {
-        ContentEncoding::Br => match eronom_net::brotli::compress_if_smaller(
-            raw_body,
-            eronom_net::brotli::BROTLI_FAST_QUALITY,
-        ) {
-            Some(br) => (Some(br), ContentEncoding::Br),
-            None => (None, ContentEncoding::Identity),
-        },
-        ContentEncoding::Gzip => match gzip_compress_if_smaller(raw_body) {
-            Some(gz) => (Some(gz), ContentEncoding::Gzip),
-            None => (None, ContentEncoding::Identity),
-        },
-        ContentEncoding::Identity => (None, ContentEncoding::Identity),
+    let (compressed_body, applied_encoding) = match negotiated.compress_fast(raw_body) {
+        Some(compressed) => (Some(compressed), negotiated),
+        None => (None, ContentEncoding::Identity),
     };
 
     if compressible {

@@ -1728,6 +1728,11 @@ app.get("/ping", (c) => {
             port,
             b"GET /?q=GzipFallback HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
         );
+        // 2b. Dynamic SSR HTML with Accept-Encoding: deflate -> compresses with zlib/deflate
+        let ssr_df_raw = send_http_raw_with_retry(
+            port,
+            b"GET /?q=DeflateFallback HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: deflate\r\nConnection: close\r\n\r\n",
+        );
         // 3. Dynamic JSON API -> prefers br
         let api_br_raw = send_http_raw_with_retry(
             port,
@@ -1751,6 +1756,7 @@ app.get("/ping", (c) => {
         });
 
         let expected_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.br")).unwrap();
+        let expected_gz_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.gz")).unwrap();
         let expected_plain = std::fs::read(dist_dir.join("app/pages/about.html")).unwrap();
 
         let _ = srv.kill();
@@ -1770,6 +1776,24 @@ app.get("/ping", (c) => {
         let (ssr_gz_head, ssr_gz_body) = split_http_head_and_body(ssr_gz_raw.as_ref().expect("SSR gz"));
         assert_eq!(extract_http_header_value(&ssr_gz_head, "content-encoding").as_deref(), Some("gzip"));
         assert!(!ssr_gz_body.is_empty());
+        let ssr_gz_decoded = String::from_utf8(
+            eronom_net::deflate::gzip_decompress(ssr_gz_body, 1024 * 1024).expect("decode SSR gz"),
+        )
+        .unwrap();
+        assert!(ssr_gz_decoded.contains("Hello GzipFallback"), "{}", ssr_gz_decoded);
+
+        let (ssr_df_head, ssr_df_body) = split_http_head_and_body(ssr_df_raw.as_ref().expect("SSR deflate"));
+        assert_eq!(extract_http_header_value(&ssr_df_head, "content-encoding").as_deref(), Some("deflate"));
+        assert!(!ssr_df_body.is_empty());
+        let ssr_df_decoded = String::from_utf8(
+            eronom_net::deflate::zlib_decompress(ssr_df_body, 1024 * 1024).expect("decode SSR deflate"),
+        )
+        .unwrap();
+        assert!(ssr_df_decoded.contains("Hello DeflateFallback"), "{}", ssr_df_decoded);
+
+        let about_gz_decoded = eronom_net::deflate::gzip_decompress(&expected_gz_sidecar, 1024 * 1024)
+            .expect("decode static gz sidecar");
+        assert_eq!(about_gz_decoded, expected_plain);
 
         let (api_br_head, api_br_body) = split_http_head_and_body(api_br_raw.as_ref().expect("API br"));
         assert_eq!(extract_http_header_value(&api_br_head, "content-encoding").as_deref(), Some("br"));
