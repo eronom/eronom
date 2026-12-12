@@ -3,7 +3,10 @@ use crate::vm::value::Value;
 use crate::vm::gc::{get_or_create_string, GcData};
 use super::ffi::*;
 use super::types::*;
-use super::utils::{format_cookie, status_code_to_status_line};
+use super::utils::{
+    accepts_gzip, format_cookie, gzip_compress_if_smaller, is_compressible_mime,
+    status_code_to_status_line,
+};
 use super::static_files::serve_static_file;
 
 pub type RenderFn = fn(Vec<Value>) -> Value;
@@ -79,7 +82,7 @@ pub fn flush_response(
         return false;
     }
 
-    let (status_code, headers, cookies, already_finished) = ACTIVE_RESPONSE_STATE.with(|state| {
+    let (status_code, mut headers, cookies, already_finished) = ACTIVE_RESPONSE_STATE.with(|state| {
         let mut s = state.borrow_mut();
         if s.finished || s.stream_started {
             return (0, Vec::new(), Vec::new(), true);
@@ -97,6 +100,52 @@ pub fn flush_response(
         return false;
     }
 
+    let raw_body = body.unwrap_or(b"");
+    let effective_ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .or(default_content_type)
+        .unwrap_or("");
+    let has_encoding_or_range = headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("content-encoding") || k.eq_ignore_ascii_case("content-range")
+    });
+    let no_transform = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cache-control") && v.to_ascii_lowercase().contains("no-transform")
+    });
+    let status_allows_body = !matches!(status_code, 100..=199 | 204 | 304);
+    let compressible = status_allows_body
+        && !has_encoding_or_range
+        && !no_transform
+        && is_compressible_mime(effective_ct);
+
+    let client_wants_gzip = compressible
+        && !ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"))
+        && ACTIVE_REQUEST_HEADERS
+            .with(|h| accepts_gzip(h.borrow().get("accept-encoding").map(String::as_str)));
+
+    let compressed_body = if client_wants_gzip {
+        gzip_compress_if_smaller(raw_body)
+    } else {
+        None
+    };
+
+    if compressible {
+        let has_vary_ae = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("vary")
+                && (v.trim() == "*" || v.to_ascii_lowercase().contains("accept-encoding"))
+        });
+        if !has_vary_ae {
+            headers.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+        }
+    }
+
+    let is_gzipped = compressed_body.is_some();
+    if is_gzipped {
+        headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+    }
+    let body_bytes: &[u8] = compressed_body.as_deref().unwrap_or(raw_body);
+
     unsafe {
         write_response_status_and_headers(
             res_ptr,
@@ -104,9 +153,8 @@ pub fn flush_response(
             default_content_type,
             &headers,
             &cookies,
-            false,
+            is_gzipped,
         );
-        let body_bytes = body.unwrap_or(b"");
         er_http_response_end(res_ptr, body_bytes.as_ptr() as *const c_char, body_bytes.len());
     }
 

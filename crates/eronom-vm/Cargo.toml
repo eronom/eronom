@@ -10,6 +10,7 @@ eronom-frontend = { path = "../eronom-frontend" }
 eronom-net = { path = "../eronom-net" }
 eronom-toml = { path = "../eronom-toml" }
 anyhow = "1.0.102"
+flate2 = "1.1.9"
 fnv = "1.0.7"
 target-lexicon = "0.13.5"
 cranelift-codegen = { path = "../../deps/cranelift/codegen", features = ["host-arch", "std"] }

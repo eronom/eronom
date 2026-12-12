@@ -6,7 +6,10 @@ use std::time::SystemTime;
 use crate::vm::value::Value;
 use super::ffi::*;
 use super::types::*;
-use super::utils::{calculate_etag, format_http_date, get_mime_type_for_extension, percent_decode};
+use super::utils::{
+    accepts_gzip, calculate_etag, format_http_date, get_mime_type_for_extension,
+    gzip_compress_if_smaller, is_compressible_mime, make_compressed_etag, percent_decode,
+};
 
 pub(crate) fn resolve_candidate_in_base(base: &Path, rel: &Path) -> Option<PathBuf> {
     let candidate = base.join(rel);
@@ -123,6 +126,11 @@ pub fn serve_static_file(
 
     let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mime = get_mime_type_for_extension(ext);
+    let compressible = is_compressible_mime(mime);
+    let client_wants_gzip = compressible
+        && !ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"))
+        && accepts_gzip(req_headers.get("accept-encoding").map(String::as_str));
+    let gzip_etag = make_compressed_etag(&etag);
 
     let send_304 = |res_ptr: *mut c_void, etag_str: &str| {
         unsafe {
@@ -132,14 +140,29 @@ pub fn serve_static_file(
             if let Ok(etag_val) = CString::new(etag_str) {
                 er_http_response_write_header(res_ptr, etag_key.as_ptr(), etag_key.to_bytes().len(), etag_val.as_ptr(), etag_val.as_bytes().len());
             }
+            if compressible {
+                let vary_k = c"Vary";
+                let vary_v = c"Accept-Encoding";
+                er_http_response_write_header(res_ptr, vary_k.as_ptr(), vary_k.to_bytes().len(), vary_v.as_ptr(), vary_v.to_bytes().len());
+            }
             er_http_response_end(res_ptr, b"".as_ptr() as *const c_char, 0);
         }
     };
 
     // 1. Conditional GET: If-None-Match
     if let Some(if_none_match) = req_headers.get("if-none-match") {
-        if if_none_match.contains(&etag) || if_none_match.trim() == "*" {
-            send_304(res_ptr, &etag);
+        let trimmed = if_none_match.trim();
+        let matched_etag = if trimmed == "*" {
+            Some(if client_wants_gzip { gzip_etag.as_str() } else { etag.as_str() })
+        } else if if_none_match.contains(&gzip_etag) {
+            Some(gzip_etag.as_str())
+        } else if if_none_match.contains(&etag) {
+            Some(etag.as_str())
+        } else {
+            None
+        };
+        if let Some(tag) = matched_etag {
+            send_304(res_ptr, tag);
             return true;
         }
     }
@@ -147,7 +170,8 @@ pub fn serve_static_file(
     // 2. Conditional GET: If-Modified-Since
     if let Some(if_mod_since) = req_headers.get("if-modified-since") {
         if if_mod_since.trim() == last_modified.as_str() {
-            send_304(res_ptr, &etag);
+            let tag = if client_wants_gzip { &gzip_etag } else { &etag };
+            send_304(res_ptr, tag);
             return true;
         }
     }
@@ -208,6 +232,15 @@ pub fn serve_static_file(
 
     // 4. Full file response
     if let Ok(content) = fs::read(file_path) {
+        let compressed = if client_wants_gzip {
+            gzip_compress_if_smaller(&content)
+        } else {
+            None
+        };
+        let (body_slice, is_gzipped, active_etag): (&[u8], bool, &str) = match compressed.as_ref() {
+            Some(gz) => (gz.as_slice(), true, &gzip_etag),
+            None => (content.as_slice(), false, &etag),
+        };
         unsafe {
             let status = c"200 OK";
             er_http_response_write_status(res_ptr, status.as_ptr(), status.to_bytes().len());
@@ -217,12 +250,24 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, ct_k.as_ptr(), ct_k.to_bytes().len(), ct_v.as_ptr(), ct_v.as_bytes().len());
             }
 
+            if compressible {
+                let vary_k = c"Vary";
+                let vary_v = c"Accept-Encoding";
+                er_http_response_write_header(res_ptr, vary_k.as_ptr(), vary_k.to_bytes().len(), vary_v.as_ptr(), vary_v.to_bytes().len());
+            }
+
+            if is_gzipped {
+                let ce_k = c"Content-Encoding";
+                let ce_v = c"gzip";
+                er_http_response_write_header(res_ptr, ce_k.as_ptr(), ce_k.to_bytes().len(), ce_v.as_ptr(), ce_v.to_bytes().len());
+            }
+
             let ar_k = c"Accept-Ranges";
             let ar_v = c"bytes";
             er_http_response_write_header(res_ptr, ar_k.as_ptr(), ar_k.to_bytes().len(), ar_v.as_ptr(), ar_v.to_bytes().len());
 
             let etag_k = c"ETag";
-            if let Ok(etag_v) = CString::new(etag.as_str()) {
+            if let Ok(etag_v) = CString::new(active_etag) {
                 er_http_response_write_header(res_ptr, etag_k.as_ptr(), etag_k.to_bytes().len(), etag_v.as_ptr(), etag_v.as_bytes().len());
             }
 
@@ -231,10 +276,6 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, lm_k.as_ptr(), lm_k.to_bytes().len(), lm_v.as_ptr(), lm_v.as_bytes().len());
             }
 
-            let cl_k = c"Content-Length";
-            if let Ok(cl_v) = CString::new(content.len().to_string()) {
-                er_http_response_write_header(res_ptr, cl_k.as_ptr(), cl_k.to_bytes().len(), cl_v.as_ptr(), cl_v.as_bytes().len());
-            }
 
             let is_immutable_asset = ACTIVE_REQUEST_PATH.with(|p| p.borrow().starts_with("/assets/"));
             if is_immutable_asset {
@@ -243,7 +284,7 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, cc_k.as_ptr(), cc_k.to_bytes().len(), cc_v.as_ptr(), cc_v.to_bytes().len());
             }
 
-            er_http_response_end(res_ptr, content.as_ptr() as *const c_char, content.len());
+            er_http_response_end(res_ptr, body_slice.as_ptr() as *const c_char, body_slice.len());
         }
         return true;
     }

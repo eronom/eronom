@@ -786,6 +786,7 @@ dependencies = [
  "eronom-frontend",
  "eronom-net",
  "eronom-toml",
+ "flate2",
  "fnv",
  "target-lexicon 0.13.5",
 ]

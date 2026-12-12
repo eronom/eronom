@@ -311,6 +311,118 @@ pub fn fallback_render(args: Vec<Value>) -> Value {
     }
 }
 
+pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    let Some(header) = accept_encoding else {
+        return false;
+    };
+    for part in header.split(',') {
+        let mut segments = part.split(';');
+        let coding = segments.next().unwrap_or("").trim();
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            let mut disabled = false;
+            for param in segments {
+                let param = param.trim();
+                if let Some(q_val) = param
+                    .strip_prefix("q=")
+                    .or_else(|| param.strip_prefix("Q="))
+                {
+                    if q_val.trim().parse::<f32>().ok().is_some_and(|q| q <= 0.0) {
+                        disabled = true;
+                    }
+                }
+            }
+            if !disabled {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_compressible_mime(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media_type.starts_with("text/")
+        || matches!(
+            media_type.as_str(),
+            "application/javascript"
+                | "application/x-javascript"
+                | "application/json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/rss+xml"
+                | "application/atom+xml"
+                | "application/wasm"
+                | "image/svg+xml"
+        )
+        || media_type.ends_with("+json")
+        || media_type.ends_with("+xml")
+}
+
+pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    if body.len() < 256 {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), Compression::default());
+    if encoder.write_all(body).is_err() {
+        return None;
+    }
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() < body.len() {
+        Some(compressed)
+    } else {
+        None
+    }
+}
+
+pub fn make_compressed_etag(etag: &str) -> String {
+    if let Some(stripped) = etag.strip_suffix('"') {
+        format!("{}-gz\"", stripped)
+    } else {
+        format!("{}-gz", etag)
+    }
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::*;
+
+    #[test]
+    fn test_accepts_gzip_parses_header_and_q_values() {
+        assert!(accepts_gzip(Some("gzip, deflate, br")));
+        assert!(accepts_gzip(Some("br;q=1.0, gzip;q=0.8")));
+        assert!(!accepts_gzip(Some("gzip;q=0")));
+        assert!(!accepts_gzip(Some("gzip;q=0.000, br")));
+        assert!(!accepts_gzip(Some("br, deflate")));
+        assert!(!accepts_gzip(None));
+    }
+
+    #[test]
+    fn test_is_compressible_mime_and_compression() {
+        assert!(is_compressible_mime("text/html; charset=utf-8"));
+        assert!(is_compressible_mime("application/javascript"));
+        assert!(is_compressible_mime("application/json"));
+        assert!(is_compressible_mime("image/svg+xml"));
+        assert!(!is_compressible_mime("image/png"));
+        assert!(!is_compressible_mime("font/woff2"));
+
+        let small = b"hello world";
+        assert!(gzip_compress_if_smaller(small).is_none());
+
+        let large = "hello world! ".repeat(80);
+        let compressed = gzip_compress_if_smaller(large.as_bytes()).expect("should gzip compressible body");
+        assert!(compressed.len() < large.len());
+    }
+}
+
 pub fn fallback_render_string(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
