@@ -475,6 +475,8 @@ pub fn resolve_port(
         }
     } else if let Some(config_port) = get_port_from_config_file(dir) {
         Ok(config_port)
+    } else if let Some(jit_meta) = super::build::read_jit_build_metadata(Path::new(dir)) {
+        Ok(jit_meta.port)
     } else if is_build_or_init {
         Ok(0)
     } else {

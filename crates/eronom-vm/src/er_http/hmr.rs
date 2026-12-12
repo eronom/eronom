@@ -124,6 +124,9 @@ pub fn get_max_mtime_for_reload(path: &str) -> Option<SystemTime> {
 }
 
 pub fn check_and_reload_script_if_needed(vm: &mut VM) {
+    if PRODUCTION_MODE.with(|p| p.get()) {
+        return;
+    }
     let now = SystemTime::now();
     let should_check = LAST_CHECK_TIME.with(|last_check| {
         if let Some(last) = last_check.get() {

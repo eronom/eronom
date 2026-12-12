@@ -375,12 +375,34 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             port,
         } => {
             let (mut dir, port_val) = commands::parse_dir_and_port(dir_or_port, port_pos, port, "build")?;
-            if Path::new(&dir).join("build").exists() {
+            let build_meta_direct = build::read_jit_build_metadata(Path::new(&dir));
+            if build_meta_direct.is_none() && Path::new(&dir).join("build").exists() {
                 dir = Path::new(&dir).join("build").to_string_lossy().to_string();
             } else if dir == "build" && !Path::new("build").exists() && Path::new("app/build").exists() {
                 dir = "app/build".to_string();
             }
             let resolved_port = commands::resolve_port(&dir, port_val, false)?;
+            if let Some(meta) = build_meta_direct.or_else(|| build::read_jit_build_metadata(Path::new(&dir))) {
+                if meta.runtime == "jit" {
+                    let entry_path = Path::new(&dir).join(&meta.entry);
+                    if !entry_path.exists() {
+                        anyhow::bail!(
+                            "JIT build entrypoint '{}' not found in '{}'. Rebuild with 'eronom build --jit'.",
+                            meta.entry,
+                            dir
+                        );
+                    }
+                    println!(
+                        "Production server (JIT, {}) starting from {} on port {}...",
+                        meta.mode,
+                        entry_path.display(),
+                        resolved_port
+                    );
+                    crate::vm::er_http::set_production_mode(true);
+                    crate::vm::er_http::set_override_listen_port(Some(resolved_port as i32));
+                    return crate::runner::run_file(&entry_path.to_string_lossy());
+                }
+            }
             crate::server::start_server(&dir, true, resolved_port)?;
         }
         Commands::Dev {

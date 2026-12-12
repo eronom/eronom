@@ -103,6 +103,8 @@ thread_local! {
     pub(crate) static LAST_MTIME: Cell<Option<SystemTime>> = const { Cell::new(None) };
     pub(crate) static LAST_CHECK_TIME: Cell<Option<SystemTime>> = const { Cell::new(None) };
     pub static LISTEN_PORT: Cell<Option<i32>> = const { Cell::new(None) };
+    pub static OVERRIDE_LISTEN_PORT: Cell<Option<i32>> = const { Cell::new(None) };
+    pub static PRODUCTION_MODE: Cell<bool> = const { Cell::new(false) };
     pub static LISTEN_CALLBACK: RefCell<Option<Value>> = const { RefCell::new(None) };
     pub static SERVER_RUNNING: Cell<bool> = const { Cell::new(false) };
 

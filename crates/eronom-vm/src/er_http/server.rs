@@ -112,6 +112,14 @@ impl Drop for ErServer {
     }
 }
 
+pub fn set_override_listen_port(port: Option<i32>) {
+    OVERRIDE_LISTEN_PORT.with(|p| p.set(port));
+}
+
+pub fn set_production_mode(is_prod: bool) {
+    PRODUCTION_MODE.with(|p| p.set(is_prod));
+}
+
 // ─── Server Startup ──────────────────────────────────────────────────────────
 
 pub fn start_http_server_if_needed(vm: &mut VM) {
@@ -140,7 +148,11 @@ pub fn start_http_server_if_needed(vm: &mut VM) {
         return;
     }
     
-    let requested_port = LISTEN_PORT.with(|p| p.get()).unwrap_or_else(|| get_port_from_config(vm));
+    let requested_port = OVERRIDE_LISTEN_PORT
+        .with(|p| p.get())
+        .filter(|&p| p > 0)
+        .or_else(|| LISTEN_PORT.with(|p| p.get()))
+        .unwrap_or_else(|| get_port_from_config(vm));
     let port = if requested_port > 0 {
         super::utils::find_available_port(requested_port as u16) as i32
     } else {
@@ -716,6 +728,12 @@ pub fn native_serve(args: Vec<Value>) -> Value {
                 message,
                 close,
             });
+        }
+    }
+
+    if let Some(override_port) = OVERRIDE_LISTEN_PORT.with(|p| p.get()) {
+        if override_port > 0 {
+            port = override_port;
         }
     }
 

@@ -8,6 +8,8 @@ use super::http_detect::{find_listen_port, has_http_import};
 pub struct GcGuard;
 impl Drop for GcGuard {
     fn drop(&mut self) {
+        backend::er_http::set_override_listen_port(None);
+        backend::er_http::set_production_mode(false);
         backend::gc_free_all();
         jit::reset_jit_state();
     }

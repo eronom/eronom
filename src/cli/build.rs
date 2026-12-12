@@ -734,6 +734,7 @@ pub fn rewrite_api_route_paths(content: &str, prefix: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn replace_hmr_import(src: &str, replacement: &str) -> String {
     compiler::replace_hmr_import(src, replacement)
 }
