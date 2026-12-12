@@ -311,59 +311,12 @@ pub fn fallback_render(args: Vec<Value>) -> Value {
     }
 }
 
-pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
-    let Some(header) = accept_encoding else {
-        return false;
-    };
-    for part in header.split(',') {
-        let mut segments = part.split(';');
-        let coding = segments.next().unwrap_or("").trim();
-        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            let mut disabled = false;
-            for param in segments {
-                let param = param.trim();
-                if let Some(q_val) = param
-                    .strip_prefix("q=")
-                    .or_else(|| param.strip_prefix("Q="))
-                {
-                    if q_val.trim().parse::<f32>().ok().is_some_and(|q| q <= 0.0) {
-                        disabled = true;
-                    }
-                }
-            }
-            if !disabled {
-                return true;
-            }
-        }
-    }
-    false
-}
+pub use eronom_net::http_encoding::{
+    ContentEncoding, accepts_gzip, is_compressible_mime, make_encoded_etag,
+    negotiate_content_encoding,
+};
 
-pub fn is_compressible_mime(content_type: &str) -> bool {
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    media_type.starts_with("text/")
-        || matches!(
-            media_type.as_str(),
-            "application/javascript"
-                | "application/x-javascript"
-                | "application/json"
-                | "application/xml"
-                | "application/xhtml+xml"
-                | "application/rss+xml"
-                | "application/atom+xml"
-                | "application/wasm"
-                | "image/svg+xml"
-        )
-        || media_type.ends_with("+json")
-        || media_type.ends_with("+xml")
-}
-
-pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+pub fn gzip_compress_with_level_if_smaller(body: &[u8], best: bool) -> Option<Vec<u8>> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -371,7 +324,8 @@ pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
     if body.len() < 256 {
         return None;
     }
-    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), Compression::default());
+    let level = if best { Compression::best() } else { Compression::default() };
+    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len() / 2), level);
     if encoder.write_all(body).is_err() {
         return None;
     }
@@ -383,12 +337,12 @@ pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    gzip_compress_with_level_if_smaller(body, false)
+}
+
 pub fn make_compressed_etag(etag: &str) -> String {
-    if let Some(stripped) = etag.strip_suffix('"') {
-        format!("{}-gz\"", stripped)
-    } else {
-        format!("{}-gz", etag)
-    }
+    make_encoded_etag(etag, ContentEncoding::Gzip)
 }
 
 #[cfg(test)]
