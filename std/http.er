@@ -188,9 +188,6 @@ export const router = () => {
   let staticMounts = __aotSharedStaticMounts
   if (typeof Eronom_nativeRoute == "function") {
     nativeR = Eronom_nativeRoute()
-    routes = []
-    middlewares = []
-    staticMounts = []
   }
   let wsConfig = null
   let serverInstance = null
@@ -347,10 +344,13 @@ export const router = () => {
 
       // 3. Check static mounts
       for (sm in staticMounts) {
-        if (reqPath.startsWith(sm.prefix)) {
+        if (reqPath == sm.prefix || reqPath.startsWith(sm.prefix + "/")) {
           let rel = reqPath.slice(sm.prefix.length)
           if (rel.startsWith("/")) {
             rel = rel.slice(1)
+          }
+          if (rel == "") {
+            rel = "index.html"
           }
           let filePath = sm.dir + "/" + rel
           return c.file(filePath)

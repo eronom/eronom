@@ -1,12 +1,60 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 use crate::vm::value::Value;
 use super::ffi::*;
 use super::types::*;
 use super::utils::{calculate_etag, format_http_date, get_mime_type_for_extension, percent_decode};
+
+pub(crate) fn resolve_candidate_in_base(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let candidate = base.join(rel);
+    if !candidate.exists() {
+        return None;
+    }
+    if let (Ok(canon_base), Ok(canon_cand)) = (base.canonicalize(), candidate.canonicalize()) {
+        if !canon_cand.starts_with(&canon_base) {
+            return None;
+        }
+        return Some(canon_cand);
+    }
+    None
+}
+
+/// Resolves a relative static/asset path safely within the running script directory or CWD.
+pub fn resolve_safe_static_path(raw_path: &str) -> Option<PathBuf> {
+    let normalized = raw_path.replace('\\', "/");
+    let clean = normalized.trim_start_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let rel = Path::new(clean);
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if let Some(script_path) = super::hmr::get_target_script_path() {
+        if let Some(script_dir) = Path::new(&script_path).parent() {
+            let base = if script_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                script_dir
+            };
+            if let Some(found) = resolve_candidate_in_base(base, rel) {
+                return Some(found);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(found) = resolve_candidate_in_base(&cwd, rel) {
+            return Some(found);
+        }
+    }
+    None
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RangeHeader {
@@ -188,6 +236,13 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, cl_k.as_ptr(), cl_k.to_bytes().len(), cl_v.as_ptr(), cl_v.as_bytes().len());
             }
 
+            let is_immutable_asset = ACTIVE_REQUEST_PATH.with(|p| p.borrow().starts_with("/assets/"));
+            if is_immutable_asset {
+                let cc_k = c"Cache-Control";
+                let cc_v = c"public, max-age=31536000, immutable";
+                er_http_response_write_header(res_ptr, cc_k.as_ptr(), cc_k.to_bytes().len(), cc_v.as_ptr(), cc_v.to_bytes().len());
+            }
+
             er_http_response_end(res_ptr, content.as_ptr() as *const c_char, content.len());
         }
         return true;
@@ -197,6 +252,10 @@ pub fn serve_static_file(
 }
 
 pub fn native_static_route_handler(_args: Vec<Value>) -> Value {
+    let already_finished = ACTIVE_RESPONSE_STATE.with(|s| s.borrow().finished);
+    if already_finished {
+        return Value::null();
+    }
     let res_ptr = ACTIVE_HTTP_RESPONSE.with(|resp| resp.get());
     if res_ptr.is_null() {
         return Value::null();
@@ -220,20 +279,22 @@ pub fn native_static_route_handler(_args: Vec<Value>) -> Value {
                 }
                 
                 let base = Path::new(root);
-                let mut target_path = if decoded_rel.is_empty() {
+                let mut rel_target = if decoded_rel.is_empty() {
                     base.join("index.html")
                 } else {
                     base.join(&decoded_rel)
                 };
 
-                if target_path.is_dir() {
-                    target_path = target_path.join("index.html");
-                }
-
-                if target_path.exists() && target_path.is_file() {
-                    if serve_static_file(res_ptr, &target_path, &active_headers) {
-                        served = true;
-                        break;
+                if let Some(resolved) = resolve_safe_static_path(&rel_target.to_string_lossy()) {
+                    rel_target = resolved;
+                    if rel_target.is_dir() {
+                        rel_target = rel_target.join("index.html");
+                    }
+                    if rel_target.exists() && rel_target.is_file() {
+                        if serve_static_file(res_ptr, &rel_target, &active_headers) {
+                            served = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -248,6 +309,34 @@ pub fn native_static_route_handler(_args: Vec<Value>) -> Value {
             er_http_response_end(res_ptr, not_found.as_ptr() as *const c_char, not_found.len());
         }
     }
+    ACTIVE_RESPONSE_STATE.with(|s| {
+        s.borrow_mut().finished = true;
+    });
 
     Value::null()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_resolve_safe_static_path_uses_script_dir_and_blocks_traversal() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("eronom_static_resolve_{}", unique));
+        fs::create_dir_all(dir.join("app/pages")).unwrap();
+        let entry = dir.join("server.er");
+        let index = dir.join("app/pages/index.html");
+        fs::write(&entry, "// entry").unwrap();
+        fs::write(&index, "<h1>Hi</h1>").unwrap();
+
+        super::super::hmr::set_target_script_path(&entry.to_string_lossy());
+        let resolved = resolve_safe_static_path("app/pages/index.html").expect("should resolve inside script dir");
+        assert_eq!(resolved, index.canonicalize().unwrap());
+        assert!(resolve_safe_static_path("../secret.txt").is_none());
+        assert!(resolve_safe_static_path("app/../../etc/passwd").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

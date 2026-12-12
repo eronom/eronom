@@ -72,17 +72,20 @@ pub fn build_request_context(
     let mut headers_obj_map = crate::vm::gc::get_pooled_map(8);
     let mut content_type = String::new();
     let mut cookie_header = String::new();
+    let mut header_pairs: Vec<(String, String)> = Vec::new();
 
     if !req_ptr.is_null() {
         struct HdrCollector {
             map: ObjectMap,
             content_type: String,
             cookie_header: String,
+            pairs: Vec<(String, String)>,
         }
         let mut collector = HdrCollector {
             map: headers_obj_map,
             content_type: String::new(),
             cookie_header: String::new(),
+            pairs: Vec::new(),
         };
 
         extern "C" fn on_hdr_callback(
@@ -102,6 +105,7 @@ pub fn build_request_context(
                 } else if k_lower == "cookie" {
                     col.cookie_header = v_str.to_string();
                 }
+                col.pairs.push((k_lower.clone(), v_str.to_string()));
                 let k_ptr = get_or_create_string(&k_lower);
                 let v_ptr = get_or_create_string(v_str);
                 col.map.insert(crate::vm::value::MapKey(Value::string(k_ptr)), Value::string(v_ptr));
@@ -119,7 +123,16 @@ pub fn build_request_context(
         headers_obj_map = collector.map;
         content_type = collector.content_type;
         cookie_header = collector.cookie_header;
+        header_pairs = collector.pairs;
     }
+
+    super::types::ACTIVE_REQUEST_HEADERS.with(|h| {
+        let mut map = h.borrow_mut();
+        map.clear();
+        for (k, v) in header_pairs {
+            map.insert(k, v);
+        }
+    });
 
     let headers_obj = Value::object(crate::vm::gc::gc_allocate(GcData::Object(headers_obj_map)));
 

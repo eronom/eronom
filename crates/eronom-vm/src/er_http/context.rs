@@ -1,5 +1,4 @@
 use std::ffi::{c_char, c_void, CString};
-use std::path::Path;
 use crate::vm::value::Value;
 use crate::vm::gc::{get_or_create_string, GcData};
 use super::ffi::*;
@@ -509,6 +508,10 @@ pub fn native_context_serve_static(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();
     }
+    let already_finished = ACTIVE_RESPONSE_STATE.with(|s| s.borrow().finished);
+    if already_finished {
+        return Value::null();
+    }
     let res_ptr = ACTIVE_HTTP_RESPONSE.with(|resp| resp.get());
     if res_ptr.is_null() {
         return Value::null();
@@ -518,8 +521,13 @@ pub fn native_context_serve_static(args: Vec<Value>) -> Value {
         None => return Value::null(),
     };
     let headers = ACTIVE_REQUEST_HEADERS.with(|h| h.borrow().clone());
-    let file_path = Path::new(&path_str);
-    if !serve_static_file(res_ptr, file_path, &headers) {
+    let resolved_opt = super::static_files::resolve_safe_static_path(&path_str);
+    let served = if let Some(ref resolved) = resolved_opt {
+        serve_static_file(res_ptr, resolved, &headers)
+    } else {
+        false
+    };
+    if !served {
         unsafe {
             let status = CString::new("404 Not Found").unwrap();
             er_http_response_write_status(res_ptr, status.as_ptr(), status.as_bytes().len());
@@ -527,6 +535,9 @@ pub fn native_context_serve_static(args: Vec<Value>) -> Value {
             er_http_response_end(res_ptr, not_found.as_ptr() as *const c_char, not_found.len());
         }
     }
+    ACTIVE_RESPONSE_STATE.with(|s| {
+        s.borrow_mut().finished = true;
+    });
     Value::null()
 }
 
