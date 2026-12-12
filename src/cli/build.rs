@@ -597,6 +597,8 @@ fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<St
             || rel_str.starts_with("_erm_pages/")
             || rel_str.ends_with(".er")
             || rel_str.ends_with(".erm")
+            || rel_str.ends_with(".br")
+            || rel_str.ends_with(".gz")
         {
             continue;
         }
@@ -1162,9 +1164,81 @@ pub fn build_project_with_options(
         }
     }
 
+    precompress_build_tree(&build_dir)?;
+
     println!("✓ Successfully built project to \"{}\"", build_dir.display());
 
     Ok(build_dir)
+}
+
+fn emit_compressed_sidecars(path: &Path) -> anyhow::Result<()> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mime = crate::vm::er_http::utils::get_mime_type_for_extension(ext);
+    if !eronom_net::http_encoding::is_compressible_mime(mime) {
+        return Ok(());
+    }
+
+    let bytes = fs::read(path)?;
+    if bytes.len() < 256 {
+        return Ok(());
+    }
+
+    if let Some(br_bytes) =
+        eronom_net::brotli::compress_if_smaller(&bytes, eronom_net::brotli::BROTLI_MAX_QUALITY)
+    {
+        let mut br_os = path.as_os_str().to_os_string();
+        br_os.push(".br");
+        fs::write(Path::new(&br_os), br_bytes)?;
+    }
+
+    if let Some(gz_bytes) =
+        crate::vm::er_http::utils::gzip_compress_with_level_if_smaller(&bytes, true)
+    {
+        let mut gz_os = path.as_os_str().to_os_string();
+        gz_os.push(".gz");
+        fs::write(Path::new(&gz_os), gz_bytes)?;
+    }
+
+    Ok(())
+}
+
+fn precompress_build_dir_recursive(build_root: &Path, curr: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(curr)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path.strip_prefix(build_root)?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+        if path.is_dir() {
+            if rel_str == "_erm_pages" || rel_str == "server" {
+                continue;
+            }
+            precompress_build_dir_recursive(build_root, &path)?;
+            continue;
+        }
+
+        if rel_str == "manifest.json"
+            || rel_str == JIT_BUILD_METADATA_FILE
+            || rel_str == "app.eraot"
+            || rel_str == "eronom.toml"
+            || rel_str == "server.er"
+            || rel_str == "server.aot.er"
+            || rel_str.ends_with(".er")
+            || rel_str.ends_with(".erm")
+            || rel_str.ends_with(".br")
+            || rel_str.ends_with(".gz")
+        {
+            continue;
+        }
+
+        emit_compressed_sidecars(&path)?;
+    }
+    Ok(())
+}
+
+/// Generates high-ratio `.br` and `.gz` sidecar files alongside built static assets and HTML pages.
+pub fn precompress_build_tree(build_dir: &Path) -> anyhow::Result<()> {
+    precompress_build_dir_recursive(build_dir, build_dir)
 }
 
 #[cfg(test)]
@@ -1229,6 +1303,16 @@ mod tests {
                 && runtime_data.contains("accept"),
             "Production runtime.js must provide no-op HMR stubs"
         );
+        let runtime_br = build_dir.join(format!("{}.br", runtime_hashed.trim_start_matches('/')));
+        let runtime_gz = build_dir.join(format!("{}.gz", runtime_hashed.trim_start_matches('/')));
+        assert!(runtime_br.exists(), "Expected Brotli sidecar for runtime asset");
+        assert!(runtime_gz.exists(), "Expected gzip sidecar for runtime asset");
+        assert!(fs::metadata(&runtime_br).unwrap().len() < fs::metadata(&runtime_gz).unwrap().len());
+        assert!(!manifest.keys().any(|k| k.ends_with(".br") || k.ends_with(".gz")));
+
+        let mut static_routes = Vec::new();
+        collect_public_static_routes(&build_dir, &build_dir, &mut static_routes).unwrap();
+        assert!(!static_routes.iter().any(|r| r.ends_with(".br") || r.ends_with(".gz")));
 
         let styles_file = build_dir.join(styles_hashed.trim_start_matches('/'));
         assert!(styles_file.exists());
