@@ -22,6 +22,8 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509.h>
+#include <libdeflate.h>
+#include <brotli/decode.h>
 
 namespace {
 
@@ -115,6 +117,172 @@ static std::string decode_chunked_body(const char* data, size_t len) {
         while (p < end && (*p == '\r' || *p == '\n')) p++;
     }
     return result;
+}
+
+static constexpr size_t ER_FETCH_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+static std::string extract_content_encoding(const std::string& headers_lower) {
+    size_t pos = 0;
+    while (pos < headers_lower.size()) {
+        size_t line_end = headers_lower.find('\n', pos);
+        if (line_end == std::string::npos) line_end = headers_lower.size();
+        size_t clean_end = line_end;
+        if (clean_end > pos && headers_lower[clean_end - 1] == '\r') {
+            clean_end--;
+        }
+        static const char kPrefix[] = "content-encoding:";
+        static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+        if (clean_end - pos >= kPrefixLen &&
+            headers_lower.compare(pos, kPrefixLen, kPrefix) == 0) {
+            size_t val_start = pos + kPrefixLen;
+            while (val_start < clean_end && (headers_lower[val_start] == ' ' || headers_lower[val_start] == '\t')) {
+                val_start++;
+            }
+            size_t val_end = clean_end;
+            while (val_end > val_start && (headers_lower[val_end - 1] == ' ' || headers_lower[val_end - 1] == '\t')) {
+                val_end--;
+            }
+            return headers_lower.substr(val_start, val_end - val_start);
+        }
+        pos = line_end + 1;
+    }
+    return std::string();
+}
+
+enum class DeflateWrapKind {
+    Gzip,
+    Zlib,
+    RawDeflate,
+};
+
+static bool libdeflate_decompress_bounded(
+    struct libdeflate_decompressor* decomp,
+    const uint8_t* in_data,
+    size_t in_len,
+    DeflateWrapKind kind,
+    size_t initial_cap,
+    size_t max_bytes,
+    std::string& out_data,
+    size_t* out_consumed
+) {
+    size_t cap = std::min(max_bytes, std::max<size_t>(initial_cap, 64));
+    std::vector<uint8_t> buf(cap);
+    while (true) {
+        size_t actual_in = in_len;
+        size_t actual_out = 0;
+        enum libdeflate_result res = LIBDEFLATE_BAD_DATA;
+        if (kind == DeflateWrapKind::Gzip) {
+            res = libdeflate_gzip_decompress_ex(
+                decomp, in_data, in_len, buf.data(), buf.size(), &actual_in, &actual_out);
+        } else if (kind == DeflateWrapKind::Zlib) {
+            res = libdeflate_zlib_decompress(
+                decomp, in_data, in_len, buf.data(), buf.size(), &actual_out);
+        } else {
+            res = libdeflate_deflate_decompress(
+                decomp, in_data, in_len, buf.data(), buf.size(), &actual_out);
+        }
+        if (res == LIBDEFLATE_SUCCESS) {
+            out_data.append(reinterpret_cast<const char*>(buf.data()), actual_out);
+            if (out_consumed) *out_consumed = actual_in;
+            return true;
+        }
+        if (res == LIBDEFLATE_INSUFFICIENT_SPACE && cap < max_bytes) {
+            size_t next_cap = (cap > max_bytes / 2) ? max_bytes : (cap * 2);
+            if (next_cap <= cap) return false;
+            cap = next_cap;
+            buf.resize(cap);
+            continue;
+        }
+        return false;
+    }
+}
+
+static bool decompress_gzip_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    struct libdeflate_decompressor* decomp = libdeflate_alloc_decompressor();
+    if (!decomp) return false;
+
+    out.clear();
+    size_t offset = 0;
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
+    bool ok = true;
+    while (offset < input.size()) {
+        size_t rem = input.size() - offset;
+        size_t budget = ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size();
+        size_t hint = std::min(budget, std::max<size_t>(64, rem * 4));
+        if (rem >= 18) {
+            uint32_t isize = static_cast<uint32_t>(raw[offset + rem - 4])
+                | (static_cast<uint32_t>(raw[offset + rem - 3]) << 8)
+                | (static_cast<uint32_t>(raw[offset + rem - 2]) << 16)
+                | (static_cast<uint32_t>(raw[offset + rem - 1]) << 24);
+            if (isize > 0) {
+                hint = std::min<size_t>(budget, isize);
+            }
+        }
+        size_t consumed = 0;
+        if (!libdeflate_decompress_bounded(
+                decomp, raw + offset, rem, DeflateWrapKind::Gzip, hint, budget, out, &consumed) ||
+            consumed == 0) {
+            ok = false;
+            break;
+        }
+        offset += consumed;
+    }
+    libdeflate_free_decompressor(decomp);
+    return ok;
+}
+
+static bool decompress_deflate_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    struct libdeflate_decompressor* decomp = libdeflate_alloc_decompressor();
+    if (!decomp) return false;
+
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
+    size_t hint = std::min(ER_FETCH_MAX_DECOMPRESSED_BYTES, std::max<size_t>(64, input.size() * 4));
+    out.clear();
+    bool ok = libdeflate_decompress_bounded(
+        decomp, raw, input.size(), DeflateWrapKind::Zlib, hint, ER_FETCH_MAX_DECOMPRESSED_BYTES, out, nullptr);
+    if (!ok) {
+        out.clear();
+        ok = libdeflate_decompress_bounded(
+            decomp, raw, input.size(), DeflateWrapKind::RawDeflate, hint, ER_FETCH_MAX_DECOMPRESSED_BYTES, out, nullptr);
+    }
+    libdeflate_free_decompressor(decomp);
+    return ok;
+}
+
+static bool decompress_brotli_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    BrotliDecoderState* state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!state) return false;
+
+    out.clear();
+    size_t avail_in = input.size();
+    const uint8_t* next_in = reinterpret_cast<const uint8_t*>(input.data());
+    uint8_t chunk[16384];
+    bool ok = false;
+    while (true) {
+        size_t avail_out = sizeof(chunk);
+        uint8_t* next_out = chunk;
+        BrotliDecoderResult res = BrotliDecoderDecompressStream(
+            state, &avail_in, &next_in, &avail_out, &next_out, nullptr);
+        size_t produced = sizeof(chunk) - avail_out;
+        if (out.size() + produced > ER_FETCH_MAX_DECOMPRESSED_BYTES) {
+            ok = false;
+            break;
+        }
+        out.append(reinterpret_cast<const char*>(chunk), produced);
+        if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+            ok = true;
+            break;
+        }
+        if (res != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+            ok = false;
+            break;
+        }
+    }
+    BrotliDecoderDestroyInstance(state);
+    return ok;
 }
 
 } // namespace
@@ -233,6 +401,7 @@ int er_fetch(
                         + "Host: " + host + "\r\n"
                         + "User-Agent: Eronom/0.9.4\r\n"
                         + "Accept: */*\r\n"
+                        + "Accept-Encoding: gzip, deflate, br\r\n"
                         + "Connection: close\r\n\r\n";
 
         if (is_ssl) {
@@ -312,6 +481,30 @@ int er_fetch(
             final_body = decode_chunked_body(body_start, body_len);
         } else {
             final_body.assign(body_start, body_len);
+        }
+
+        std::string content_encoding = extract_content_encoding(headers_lower);
+        if (!content_encoding.empty() && content_encoding != "identity" && content_encoding != "none") {
+            std::string decoded_body;
+            bool ok = false;
+            if (content_encoding == "gzip" || content_encoding == "x-gzip") {
+                ok = decompress_gzip_body(final_body, decoded_body);
+            } else if (content_encoding == "deflate") {
+                ok = decompress_deflate_body(final_body, decoded_body);
+            } else if (content_encoding == "br") {
+                ok = decompress_brotli_body(final_body, decoded_body);
+            } else {
+                ok = true;
+            }
+            if (!ok) {
+                std::string err = "Failed to decode " + content_encoding + " response body";
+                *out_err = strdup(err.c_str());
+                return -1;
+            }
+            if (content_encoding == "gzip" || content_encoding == "x-gzip"
+                || content_encoding == "deflate" || content_encoding == "br") {
+                final_body.swap(decoded_body);
+            }
         }
 
         char* ret_buf = (char*)malloc(final_body.size() + 1);

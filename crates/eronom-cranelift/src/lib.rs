@@ -4180,6 +4180,8 @@ pub fn build_cranelift_binary(
                     let libusockets = find_static_lib("usockets").unwrap_or_else(|| std::path::PathBuf::from("usockets.lib"));
                     let libuv = find_static_lib("uv").unwrap_or_else(|| std::path::PathBuf::from("uv.lib"));
                     let libboringssl = find_static_lib("boringssl");
+                    let libbrotli = find_static_lib("brotli");
+                    let libdeflate = find_static_lib("deflate");
                     let linker_bin = find_msvc_linker();
                     let mut cmd = Command::new(&linker_bin);
                     cmd.arg(&format!("/OUT:{}", output_path.display()))
@@ -4192,6 +4194,16 @@ pub fn build_cranelift_binary(
                         cmd.arg(boringssl);
                     } else {
                         cmd.arg("boringssl.lib");
+                    }
+                    if let Some(ref brotli) = libbrotli {
+                        cmd.arg(brotli);
+                    } else {
+                        cmd.arg("brotli.lib");
+                    }
+                    if let Some(ref deflate) = libdeflate {
+                        cmd.arg(deflate);
+                    } else {
+                        cmd.arg("deflate.lib");
                     }
 
                     cmd.arg("ws2_32.lib")
@@ -4221,6 +4233,12 @@ pub fn build_cranelift_binary(
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
                     if let Some(parent) = libboringssl.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
+                        cmd.arg(format!("/LIBPATH:{}", parent.display()));
+                    }
+                    if let Some(parent) = libbrotli.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
+                        cmd.arg(format!("/LIBPATH:{}", parent.display()));
+                    }
+                    if let Some(parent) = libdeflate.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
 
@@ -4265,6 +4283,12 @@ pub fn build_cranelift_binary(
                 } else {
                     cmd.arg("-lssl").arg("-lcrypto");
                 }
+                if let Some(libbrotli) = find_static_lib("brotli") {
+                    cmd.arg(&libbrotli);
+                }
+                if let Some(libdeflate) = find_static_lib("deflate") {
+                    cmd.arg(&libdeflate);
+                }
                 cmd.arg("-lc++")
                     .arg("-lpthread")
                     .arg("-o")
@@ -4288,6 +4312,12 @@ pub fn build_cranelift_binary(
                     cmd.arg(&libboringssl);
                 } else {
                     cmd.arg("-lssl").arg("-lcrypto");
+                }
+                if let Some(libbrotli) = find_static_lib("brotli") {
+                    cmd.arg(&libbrotli);
+                }
+                if let Some(libdeflate) = find_static_lib("deflate") {
+                    cmd.arg(&libdeflate);
                 }
                 cmd.arg("-lstdc++")
                     .arg("-lpthread")

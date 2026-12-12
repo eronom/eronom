@@ -238,6 +238,8 @@ fn main() {
         u_websockets_build
             .file(&er_fetch_cpp)
             .include(bssl_dir.join("include"))
+            .include(root_dir.join("deps").join("libdeflate"))
+            .include(root_dir.join("deps").join("brotli").join("c").join("include"))
             .define("LIBUS_USE_OPENSSL", None);
     } else {
         u_websockets_build.define("LIBUS_NO_SSL", None);
