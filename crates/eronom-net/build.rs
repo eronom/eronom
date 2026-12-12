@@ -295,8 +295,55 @@ fn main() {
         brotli_build.compile("brotli");
     }
 
+    let libdeflate_dir = root_dir.join("deps").join("libdeflate");
+    if libdeflate_dir.exists() {
+        let mut deflate_sources = Vec::new();
+        let mut deflate_headers = Vec::new();
+        collect_sources_with_exts(&libdeflate_dir.join("lib"), &mut deflate_sources, &["c"]);
+        collect_sources_with_exts(&libdeflate_dir.join("lib"), &mut deflate_headers, &["h"]);
+
+        println!(
+            "cargo:rerun-if-changed={}",
+            libdeflate_dir.join("libdeflate.h").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            libdeflate_dir.join("common_defs.h").display()
+        );
+        for hdr in &deflate_headers {
+            println!("cargo:rerun-if-changed={}", hdr.display());
+        }
+
+        let mut deflate_build = cc::Build::new();
+        deflate_build
+            .std("c11")
+            .include(&libdeflate_dir)
+            .include(libdeflate_dir.join("lib"))
+            .define("NDEBUG", None)
+            .flag_if_supported("-fno-unwind-tables")
+            .flag_if_supported("-fno-asynchronous-unwind-tables")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections")
+            .flag_if_supported("-fvisibility=hidden")
+            .warnings(false)
+            .opt_level(3);
+
+        if target_os == "macos" {
+            deflate_build.flag_if_supported("-mno-outline");
+        }
+        if is_windows {
+            deflate_build.define("_CRT_SECURE_NO_WARNINGS", None);
+        }
+
+        for src in &deflate_sources {
+            println!("cargo:rerun-if-changed={}", src.display());
+            deflate_build.file(src);
+        }
+        deflate_build.compile("deflate");
+    }
+
     // Copy compiled static libraries to target/er_native/
-    for name in &["er_http", "usockets", "uv", "boringssl", "brotli"] {
+    for name in &["er_http", "usockets", "uv", "boringssl", "brotli", "deflate"] {
         let candidates = [
             format!("{}.lib", name),
             format!("lib{}.a", name),

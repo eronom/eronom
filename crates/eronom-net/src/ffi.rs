@@ -2,6 +2,16 @@ use std::ffi::{c_char, c_void};
 
 pub type HeaderIterCallback = extern "C" fn(user_data: *mut c_void, key: *const c_char, key_len: usize, val: *const c_char, val_len: usize);
 
+/// Status codes returned by `libdeflate` decompression functions.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibdeflateResult {
+    Success = 0,
+    BadData = 1,
+    ShortOutput = 2,
+    InsufficientSpace = 3,
+}
+
 #[allow(dead_code)]
 unsafe extern "C" {
     // Legacy server lifecycle
@@ -152,6 +162,82 @@ unsafe extern "C" {
         next_out: *mut *mut u8,
         total_out: *mut usize,
     ) -> i32;
+
+    // C libdeflate 1.27 DEFLATE / zlib / gzip API (deps/libdeflate)
+    pub fn libdeflate_alloc_compressor(compression_level: i32) -> *mut c_void;
+    pub fn libdeflate_free_compressor(compressor: *mut c_void);
+    pub fn libdeflate_deflate_compress(
+        compressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+    ) -> usize;
+    pub fn libdeflate_deflate_compress_bound(
+        compressor: *mut c_void,
+        in_nbytes: usize,
+    ) -> usize;
+    pub fn libdeflate_zlib_compress(
+        compressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+    ) -> usize;
+    pub fn libdeflate_zlib_compress_bound(
+        compressor: *mut c_void,
+        in_nbytes: usize,
+    ) -> usize;
+    pub fn libdeflate_gzip_compress(
+        compressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+    ) -> usize;
+    pub fn libdeflate_gzip_compress_bound(
+        compressor: *mut c_void,
+        in_nbytes: usize,
+    ) -> usize;
+
+    pub fn libdeflate_alloc_decompressor() -> *mut c_void;
+    pub fn libdeflate_free_decompressor(decompressor: *mut c_void);
+    pub fn libdeflate_deflate_decompress(
+        decompressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+        actual_out_nbytes_ret: *mut usize,
+    ) -> LibdeflateResult;
+    pub fn libdeflate_zlib_decompress(
+        decompressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+        actual_out_nbytes_ret: *mut usize,
+    ) -> LibdeflateResult;
+    pub fn libdeflate_gzip_decompress(
+        decompressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+        actual_out_nbytes_ret: *mut usize,
+    ) -> LibdeflateResult;
+    pub fn libdeflate_gzip_decompress_ex(
+        decompressor: *mut c_void,
+        in_buf: *const c_void,
+        in_nbytes: usize,
+        out_buf: *mut c_void,
+        out_nbytes_avail: usize,
+        actual_in_nbytes_ret: *mut usize,
+        actual_out_nbytes_ret: *mut usize,
+    ) -> LibdeflateResult;
+
+    pub fn libdeflate_adler32(adler: u32, buffer: *const c_void, len: usize) -> u32;
+    pub fn libdeflate_crc32(crc: u32, buffer: *const c_void, len: usize) -> u32;
 }
 
 #[cfg(feature = "tls")]
