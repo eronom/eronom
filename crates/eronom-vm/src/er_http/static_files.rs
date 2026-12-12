@@ -7,9 +7,29 @@ use crate::vm::value::Value;
 use super::ffi::*;
 use super::types::*;
 use super::utils::{
-    accepts_gzip, calculate_etag, format_http_date, get_mime_type_for_extension,
-    gzip_compress_if_smaller, is_compressible_mime, make_compressed_etag, percent_decode,
+    ContentEncoding, calculate_etag, format_http_date, get_mime_type_for_extension,
+    gzip_compress_if_smaller, is_compressible_mime, make_encoded_etag,
+    negotiate_content_encoding, percent_decode,
 };
+
+fn read_fresh_sidecar(file_path: &Path, source_mtime: SystemTime, ext: &str) -> Option<Vec<u8>> {
+    let mut sidecar_os = file_path.as_os_str().to_os_string();
+    sidecar_os.push(".");
+    sidecar_os.push(ext);
+    let sidecar_path = Path::new(&sidecar_os);
+    let meta = fs::metadata(sidecar_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.modified().unwrap_or(SystemTime::UNIX_EPOCH) < source_mtime {
+        return None;
+    }
+    let bytes = fs::read(sidecar_path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(bytes)
+}
 
 pub(crate) fn resolve_candidate_in_base(base: &Path, rel: &Path) -> Option<PathBuf> {
     let candidate = base.join(rel);
@@ -127,10 +147,15 @@ pub fn serve_static_file(
     let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let mime = get_mime_type_for_extension(ext);
     let compressible = is_compressible_mime(mime);
-    let client_wants_gzip = compressible
-        && !ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"))
-        && accepts_gzip(req_headers.get("accept-encoding").map(String::as_str));
-    let gzip_etag = make_compressed_etag(&etag);
+    let is_head = ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"));
+    let negotiated = if compressible && !is_head {
+        negotiate_content_encoding(req_headers.get("accept-encoding").map(String::as_str))
+    } else {
+        ContentEncoding::Identity
+    };
+    let br_etag = make_encoded_etag(&etag, ContentEncoding::Br);
+    let gzip_etag = make_encoded_etag(&etag, ContentEncoding::Gzip);
+    let active_request_etag = make_encoded_etag(&etag, negotiated);
 
     let send_304 = |res_ptr: *mut c_void, etag_str: &str| {
         unsafe {
@@ -153,7 +178,9 @@ pub fn serve_static_file(
     if let Some(if_none_match) = req_headers.get("if-none-match") {
         let trimmed = if_none_match.trim();
         let matched_etag = if trimmed == "*" {
-            Some(if client_wants_gzip { gzip_etag.as_str() } else { etag.as_str() })
+            Some(active_request_etag.as_str())
+        } else if if_none_match.contains(&br_etag) {
+            Some(br_etag.as_str())
         } else if if_none_match.contains(&gzip_etag) {
             Some(gzip_etag.as_str())
         } else if if_none_match.contains(&etag) {
@@ -170,8 +197,7 @@ pub fn serve_static_file(
     // 2. Conditional GET: If-Modified-Since
     if let Some(if_mod_since) = req_headers.get("if-modified-since") {
         if if_mod_since.trim() == last_modified.as_str() {
-            let tag = if client_wants_gzip { &gzip_etag } else { &etag };
-            send_304(res_ptr, tag);
+            send_304(res_ptr, &active_request_etag);
             return true;
         }
     }
@@ -230,17 +256,34 @@ pub fn serve_static_file(
         }
     }
 
-    // 4. Full file response
-    if let Ok(content) = fs::read(file_path) {
-        let compressed = if client_wants_gzip {
-            gzip_compress_if_smaller(&content)
-        } else {
-            None
-        };
-        let (body_slice, is_gzipped, active_etag): (&[u8], bool, &str) = match compressed.as_ref() {
-            Some(gz) => (gz.as_slice(), true, &gzip_etag),
-            None => (content.as_slice(), false, &etag),
-        };
+    // 4. Full file response (prefer precompressed .br / .gz sidecar, then fast runtime compression)
+    let sidecar_payload = negotiated
+        .sidecar_ext()
+        .and_then(|side_ext| read_fresh_sidecar(file_path, mtime, side_ext));
+
+    let response_payload: Option<(Vec<u8>, ContentEncoding)> = if let Some(sidecar) = sidecar_payload {
+        Some((sidecar, negotiated))
+    } else if let Ok(content) = fs::read(file_path) {
+        match negotiated {
+            ContentEncoding::Br => match eronom_net::brotli::compress_if_smaller(
+                &content,
+                eronom_net::brotli::BROTLI_FAST_QUALITY,
+            ) {
+                Some(br) => Some((br, ContentEncoding::Br)),
+                None => Some((content, ContentEncoding::Identity)),
+            },
+            ContentEncoding::Gzip => match gzip_compress_if_smaller(&content) {
+                Some(gz) => Some((gz, ContentEncoding::Gzip)),
+                None => Some((content, ContentEncoding::Identity)),
+            },
+            ContentEncoding::Identity => Some((content, ContentEncoding::Identity)),
+        }
+    } else {
+        None
+    };
+
+    if let Some((body_vec, applied_encoding)) = response_payload {
+        let active_etag = make_encoded_etag(&etag, applied_encoding);
         unsafe {
             let status = c"200 OK";
             er_http_response_write_status(res_ptr, status.as_ptr(), status.to_bytes().len());
@@ -256,10 +299,11 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, vary_k.as_ptr(), vary_k.to_bytes().len(), vary_v.as_ptr(), vary_v.to_bytes().len());
             }
 
-            if is_gzipped {
+            if let Some(enc_val) = applied_encoding.header_value() {
                 let ce_k = c"Content-Encoding";
-                let ce_v = c"gzip";
-                er_http_response_write_header(res_ptr, ce_k.as_ptr(), ce_k.to_bytes().len(), ce_v.as_ptr(), ce_v.to_bytes().len());
+                if let Ok(ce_v) = CString::new(enc_val) {
+                    er_http_response_write_header(res_ptr, ce_k.as_ptr(), ce_k.to_bytes().len(), ce_v.as_ptr(), ce_v.as_bytes().len());
+                }
             }
 
             let ar_k = c"Accept-Ranges";
@@ -267,7 +311,7 @@ pub fn serve_static_file(
             er_http_response_write_header(res_ptr, ar_k.as_ptr(), ar_k.to_bytes().len(), ar_v.as_ptr(), ar_v.to_bytes().len());
 
             let etag_k = c"ETag";
-            if let Ok(etag_v) = CString::new(active_etag) {
+            if let Ok(etag_v) = CString::new(active_etag.as_str()) {
                 er_http_response_write_header(res_ptr, etag_k.as_ptr(), etag_k.to_bytes().len(), etag_v.as_ptr(), etag_v.as_bytes().len());
             }
 
@@ -276,7 +320,6 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, lm_k.as_ptr(), lm_k.to_bytes().len(), lm_v.as_ptr(), lm_v.as_bytes().len());
             }
 
-
             let is_immutable_asset = ACTIVE_REQUEST_PATH.with(|p| p.borrow().starts_with("/assets/"));
             if is_immutable_asset {
                 let cc_k = c"Cache-Control";
@@ -284,7 +327,7 @@ pub fn serve_static_file(
                 er_http_response_write_header(res_ptr, cc_k.as_ptr(), cc_k.to_bytes().len(), cc_v.as_ptr(), cc_v.to_bytes().len());
             }
 
-            er_http_response_end(res_ptr, body_slice.as_ptr() as *const c_char, body_slice.len());
+            er_http_response_end(res_ptr, body_vec.as_ptr() as *const c_char, body_vec.len());
         }
         return true;
     }

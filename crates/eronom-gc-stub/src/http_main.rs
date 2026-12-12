@@ -15,6 +15,8 @@ use eronom_core::gc::{GcData, get_or_create_string, get_pooled_map, gc_allocate}
 use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
+use eronom_net::brotli::{BROTLI_FAST_QUALITY, compress_if_smaller as brotli_compress_if_smaller};
+use eronom_net::http_encoding::{ContentEncoding, is_compressible_mime, negotiate_content_encoding};
 use eronom_net::natives::resolve_net_stdlib_global;
 use eronom_net::{
     er_clif_aot_begin_stream, er_clif_aot_end_stream, er_clif_aot_serve, er_clif_aot_write_chunk,
@@ -37,6 +39,7 @@ struct AotResponseState {
     headers: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     finished: bool,
+    precompressed: bool,
     stream_started: bool,
     stream_ended: bool,
     res_token: usize,
@@ -48,6 +51,7 @@ impl AotResponseState {
         self.headers.clear();
         self.body = None;
         self.finished = false;
+        self.precompressed = false;
         self.stream_started = false;
         self.stream_ended = false;
         self.res_token = 0;
@@ -348,6 +352,22 @@ fn resolve_safe_static_path(raw_path: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+fn read_fresh_aot_sidecar(resolved: &std::path::Path, ext: &str) -> Option<Vec<u8>> {
+    let src_mtime = std::fs::metadata(resolved)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut sidecar_os = resolved.as_os_str().to_os_string();
+    sidecar_os.push(".");
+    sidecar_os.push(ext);
+    let sidecar_path = std::path::Path::new(&sidecar_os);
+    let meta = std::fs::metadata(sidecar_path).ok()?;
+    if !meta.is_file() || meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH) < src_mtime {
+        return None;
+    }
+    let bytes = std::fs::read(sidecar_path).ok()?;
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
 fn native_context_serve_static(args: Vec<Value>) -> Value {
     let Some(path_str) = args.first().and_then(|v| v.as_str()) else {
         finish_aot_response(b"{\"error\":\"Not Found\"}".to_vec(), "application/json; charset=utf-8", Some(&Value::number(404.0)));
@@ -357,9 +377,35 @@ fn native_context_serve_static(args: Vec<Value>) -> Value {
         finish_aot_response(b"{\"error\":\"Not Found\"}".to_vec(), "application/json; charset=utf-8", Some(&Value::number(404.0)));
         return Value::null();
     };
+    let mime = mime_type_for_path(resolved.to_string_lossy().as_ref());
+    if is_compressible_mime(mime) {
+        let negotiated = ACTIVE_AOT_REQ.with(|req| {
+            let r = req.borrow();
+            let ae = r
+                .headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                .map(|(_, v)| v.as_str());
+            negotiate_content_encoding(ae)
+        });
+        if let Some(sidecar_ext) = negotiated.sidecar_ext() {
+            if let Some(sidecar_bytes) = read_fresh_aot_sidecar(&resolved, sidecar_ext) {
+                if let Some(enc_val) = negotiated.header_value() {
+                    ACTIVE_AOT_RESP.with(|r| {
+                        let mut resp = r.borrow_mut();
+                        resp.headers.push(("vary".to_string(), "Accept-Encoding".to_string()));
+                        resp.headers.push(("content-encoding".to_string(), enc_val.to_string()));
+                        resp.precompressed = true;
+                    });
+                    finish_aot_response(sidecar_bytes, mime, None);
+                    return Value::null();
+                }
+            }
+        }
+    }
     match std::fs::read(&resolved) {
         Ok(bytes) => {
-            let mime = mime_type_for_path(resolved.to_string_lossy().as_ref());
             finish_aot_response(bytes, mime, None);
         }
         Err(_) => {
@@ -833,7 +879,8 @@ extern "C" fn aot_http_request_handler(
 
     let mut status: i32 = 200;
     let mut header_pairs: Vec<(String, String)> = Vec::new();
-    let resp_body_bytes: Vec<u8>;
+    let mut resp_body_bytes: Vec<u8>;
+    let mut precompressed = false;
 
     let prefinished = ACTIVE_AOT_RESP.with(|r| {
         let resp = r.borrow();
@@ -842,16 +889,18 @@ extern "C" fn aot_http_request_handler(
                 resp.status.unwrap_or(200),
                 resp.headers.clone(),
                 resp.body.clone().unwrap_or_default(),
+                resp.precompressed,
             ))
         } else {
             None
         }
     });
 
-    if let Some((st, hdrs, bytes)) = prefinished {
+    if let Some((st, hdrs, bytes, was_precompressed)) = prefinished {
         status = st;
         header_pairs = hdrs;
         resp_body_bytes = bytes;
+        precompressed = was_precompressed;
     } else {
         ACTIVE_AOT_RESP.with(|r| {
             let resp = r.borrow();
@@ -905,6 +954,51 @@ extern "C" fn aot_http_request_handler(
                 header_pairs.push(("content-type".to_string(), "application/json; charset=utf-8".to_string()));
             }
             resp_body_bytes = eronom_core::json::json_stringify(Value(ret_val), None).into_bytes();
+        }
+    }
+
+    let effective_ct = header_pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let has_encoding_or_range = header_pairs.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("content-encoding") || k.eq_ignore_ascii_case("content-range")
+    });
+    let no_transform = header_pairs.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("cache-control") && v.to_ascii_lowercase().contains("no-transform")
+    });
+    let compressible = !precompressed
+        && !method.eq_ignore_ascii_case("HEAD")
+        && !matches!(status, 100..=199 | 204 | 304)
+        && !has_encoding_or_range
+        && !no_transform
+        && is_compressible_mime(effective_ct);
+
+    if compressible {
+        let has_vary_ae = header_pairs.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("vary")
+                && (v.trim() == "*" || v.to_ascii_lowercase().contains("accept-encoding"))
+        });
+        if !has_vary_ae {
+            header_pairs.push(("vary".to_string(), "Accept-Encoding".to_string()));
+        }
+        let negotiated = ACTIVE_AOT_REQ.with(|req| {
+            let r = req.borrow();
+            let ae = r
+                .headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                .map(|(_, v)| v.as_str());
+            negotiate_content_encoding(ae)
+        });
+        if negotiated == ContentEncoding::Br {
+            if let Some(br) = brotli_compress_if_smaller(&resp_body_bytes, BROTLI_FAST_QUALITY) {
+                header_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+                header_pairs.push(("content-encoding".to_string(), "br".to_string()));
+                resp_body_bytes = br;
+            }
         }
     }
 

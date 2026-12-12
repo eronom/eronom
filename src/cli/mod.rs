@@ -1618,5 +1618,166 @@ mod tests {
         );
         assert!(ping.contains("200") && ping.contains("\"jitPpr\":true"), "GET /api/ping: {}\nstderr: {}", ping, stderr);
     }
+
+    fn send_http_raw_with_retry(port: u16, req: &[u8]) -> Option<Vec<u8>> {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        for _ in 0..40 {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if stream.write_all(req).is_ok() {
+                    let mut buf = Vec::new();
+                    if stream.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                        return Some(buf);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn split_http_head_and_body(raw: &[u8]) -> (String, &[u8]) {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+            (head, &raw[pos + 4..])
+        } else {
+            (String::from_utf8_lossy(raw).to_string(), b"")
+        }
+    }
+
+    #[test]
+    fn test_jit_build_and_start_serves_brotli_sidecars_and_gzip_fallback() {
+        let Some(eronom_bin) = find_debug_eronom_bin() else {
+            return;
+        };
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_br_e2e_{}", unique));
+        std::fs::create_dir_all(temp_dir.join("app/pages")).unwrap();
+        std::fs::create_dir_all(temp_dir.join("server/api")).unwrap();
+
+        let index_erm = r#"
+<script server>
+let label = c.req.query.q || "default";
+</script>
+<section>
+  <h1>Hello {label}</h1>
+  <p>Repeated SSR block for Brotli dynamic compression verification across routes and content types.</p>
+  <p>Repeated SSR block for Brotli dynamic compression verification across routes and content types.</p>
+  <p>Repeated SSR block for Brotli dynamic compression verification across routes and content types.</p>
+</section>
+"#;
+        let static_erm = r#"
+<main>
+  <h1>Static Sidecar Page</h1>
+  <p>Static precompressed HTML content repeated to ensure payload crosses 256 bytes cleanly.</p>
+  <p>Static precompressed HTML content repeated to ensure payload crosses 256 bytes cleanly.</p>
+  <p>Static precompressed HTML content repeated to ensure payload crosses 256 bytes cleanly.</p>
+</main>
+"#;
+        let ping_api = r#"
+import { router } from "std/http"
+let app = router()
+app.get("/ping", (c) => {
+  return c.json({ ok: true, msg: "Repeated API payload for compression threshold verification across dynamic handlers and JSON routes. Repeated API payload for compression threshold verification across dynamic handlers and JSON routes. Repeated API payload for compression threshold verification across dynamic handlers and JSON routes." })
+})
+"#;
+        std::fs::write(temp_dir.join("app/pages/index.erm"), index_erm).unwrap();
+        std::fs::write(temp_dir.join("app/pages/about.erm"), static_erm).unwrap();
+        std::fs::write(temp_dir.join("server/api/routes.er"), ping_api).unwrap();
+
+        let dist_dir = temp_dir.join("dist");
+        build::build_project_with_options(
+            temp_dir.to_str().unwrap(),
+            commands::BuildMode::Ppr,
+            build::BuildRuntime::Jit,
+            Some(&dist_dir),
+        )
+        .expect("jit build should succeed");
+
+        assert!(dist_dir.join("app/pages/about.html").is_file());
+        assert!(dist_dir.join("app/pages/about.html.br").is_file());
+        assert!(dist_dir.join("app/pages/about.html.gz").is_file());
+
+        let port = bind_ephemeral_test_port();
+        let mut srv = std::process::Command::new(&eronom_bin)
+            .args([
+                "start",
+                dist_dir.to_str().unwrap(),
+                "-p",
+                &port.to_string(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn eronom start");
+
+        // 1. Dynamic SSR HTML with Accept-Encoding: gzip, deflate, br -> prefers br
+        let ssr_br_raw = send_http_raw_with_retry(
+            port,
+            b"GET /?q=BrotliTest HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
+        );
+        // 2. Dynamic SSR HTML with Accept-Encoding: gzip -> falls back to gzip
+        let ssr_gz_raw = send_http_raw_with_retry(
+            port,
+            b"GET /?q=GzipFallback HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        );
+        // 3. Dynamic JSON API -> prefers br
+        let api_br_raw = send_http_raw_with_retry(
+            port,
+            b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, br\r\nConnection: close\r\n\r\n",
+        );
+        // 4. Static HTML with br -> serves exact .br sidecar bytes + -br ETag
+        let about_br_raw = send_http_raw_with_retry(
+            port,
+            b"GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
+        );
+        // 5. Static HTML conditional GET with -br ETag -> 304 Not Modified
+        let about_etag = about_br_raw
+            .as_ref()
+            .and_then(|r| extract_http_header_value(&split_http_head_and_body(r).0, "etag"));
+        let about_304_raw = about_etag.as_ref().and_then(|tag| {
+            let req = format!(
+                "GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: br\r\nIf-None-Match: {}\r\nConnection: close\r\n\r\n",
+                tag
+            );
+            send_http_raw_with_retry(port, req.as_bytes())
+        });
+
+        let expected_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.br")).unwrap();
+        let expected_plain = std::fs::read(dist_dir.join("app/pages/about.html")).unwrap();
+
+        let _ = srv.kill();
+        let _ = srv.wait_with_output();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let (ssr_br_head, ssr_br_body) = split_http_head_and_body(ssr_br_raw.as_ref().expect("SSR br"));
+        assert_eq!(extract_http_header_value(&ssr_br_head, "content-encoding").as_deref(), Some("br"));
+        assert_eq!(extract_http_header_value(&ssr_br_head, "vary").as_deref(), Some("Accept-Encoding"));
+        assert!(!ssr_br_body.is_empty());
+
+        let (ssr_gz_head, ssr_gz_body) = split_http_head_and_body(ssr_gz_raw.as_ref().expect("SSR gz"));
+        assert_eq!(extract_http_header_value(&ssr_gz_head, "content-encoding").as_deref(), Some("gzip"));
+        assert!(!ssr_gz_body.is_empty());
+
+        let (api_br_head, api_br_body) = split_http_head_and_body(api_br_raw.as_ref().expect("API br"));
+        assert_eq!(extract_http_header_value(&api_br_head, "content-encoding").as_deref(), Some("br"));
+        assert!(!api_br_body.is_empty());
+
+        let (about_br_head, about_br_body) = split_http_head_and_body(about_br_raw.as_ref().expect("static br"));
+        assert_eq!(extract_http_header_value(&about_br_head, "content-encoding").as_deref(), Some("br"));
+        assert_eq!(about_br_body, expected_sidecar.as_slice());
+        assert!(about_br_body.len() < expected_plain.len());
+        assert!(about_etag.unwrap().ends_with("-br\""));
+
+        let (about_304_head, _) = split_http_head_and_body(about_304_raw.as_ref().expect("static 304"));
+        assert!(about_304_head.starts_with("HTTP/1.1 304"));
+    }
 }
 

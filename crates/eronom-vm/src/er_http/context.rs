@@ -4,8 +4,8 @@ use crate::vm::gc::{get_or_create_string, GcData};
 use super::ffi::*;
 use super::types::*;
 use super::utils::{
-    accepts_gzip, format_cookie, gzip_compress_if_smaller, is_compressible_mime,
-    status_code_to_status_line,
+    ContentEncoding, format_cookie, gzip_compress_if_smaller, is_compressible_mime,
+    negotiate_content_encoding, status_code_to_status_line,
 };
 use super::static_files::serve_static_file;
 
@@ -119,15 +119,28 @@ pub fn flush_response(
         && !no_transform
         && is_compressible_mime(effective_ct);
 
-    let client_wants_gzip = compressible
-        && !ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"))
-        && ACTIVE_REQUEST_HEADERS
-            .with(|h| accepts_gzip(h.borrow().get("accept-encoding").map(String::as_str)));
-
-    let compressed_body = if client_wants_gzip {
-        gzip_compress_if_smaller(raw_body)
+    let is_head = ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"));
+    let negotiated = if compressible && !is_head {
+        ACTIVE_REQUEST_HEADERS.with(|h| {
+            negotiate_content_encoding(h.borrow().get("accept-encoding").map(String::as_str))
+        })
     } else {
-        None
+        ContentEncoding::Identity
+    };
+
+    let (compressed_body, applied_encoding) = match negotiated {
+        ContentEncoding::Br => match eronom_net::brotli::compress_if_smaller(
+            raw_body,
+            eronom_net::brotli::BROTLI_FAST_QUALITY,
+        ) {
+            Some(br) => (Some(br), ContentEncoding::Br),
+            None => (None, ContentEncoding::Identity),
+        },
+        ContentEncoding::Gzip => match gzip_compress_if_smaller(raw_body) {
+            Some(gz) => (Some(gz), ContentEncoding::Gzip),
+            None => (None, ContentEncoding::Identity),
+        },
+        ContentEncoding::Identity => (None, ContentEncoding::Identity),
     };
 
     if compressible {
@@ -140,9 +153,9 @@ pub fn flush_response(
         }
     }
 
-    let is_gzipped = compressed_body.is_some();
-    if is_gzipped {
-        headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+    let is_compressed = compressed_body.is_some();
+    if let Some(enc_val) = applied_encoding.header_value() {
+        headers.push(("Content-Encoding".to_string(), enc_val.to_string()));
     }
     let body_bytes: &[u8] = compressed_body.as_deref().unwrap_or(raw_body);
 
@@ -153,7 +166,7 @@ pub fn flush_response(
             default_content_type,
             &headers,
             &cookies,
-            is_gzipped,
+            is_compressed,
         );
         er_http_response_end(res_ptr, body_bytes.as_ptr() as *const c_char, body_bytes.len());
     }
