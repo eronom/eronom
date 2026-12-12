@@ -923,3 +923,50 @@ fn test_allocators_containers_and_debug_alloc_parity() {
         gc_free_all();
     }
 }
+
+#[test]
+fn test_jit_multi_upvalue_get_set_and_close_upvalue() {
+    let source = r#"
+        const makeStore = (init, step) => {
+            let unused = "guard";
+            let label = "counter";
+            let count = init;
+            let bump = (delta) => {
+                count = count + delta + step;
+                return label + ":" + count + ":" + unused;
+            };
+            let getLabel = () => {
+                return label;
+            };
+            return {
+                bump: bump,
+                getLabel: getLabel
+            };
+        };
+        let store = makeStore(10, 2);
+        let r1 = store.bump(5);
+        let r2 = store.bump(3);
+        let lbl = store.getLabel();
+    "#;
+
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::jit::init_jit_hooks();
+
+    for (use_jit, threshold) in [(false, 20usize), (true, 0usize)] {
+        crate::jit::reset_jit_state();
+        gc_free_all();
+        let stmts = crate::frontend::Parser::new(crate::frontend::lex(source)).parse().unwrap();
+        let function = Compiler::new().compile(&stmts).unwrap();
+        let mut vm = VM::new();
+        vm.use_jit = use_jit;
+        vm.jit_threshold = threshold;
+        vm.run(function).unwrap();
+
+        assert_eq!(vm.get_global("r1").and_then(|v| v.as_str()), Some("counter:17:guard"));
+        assert_eq!(vm.get_global("r2").and_then(|v| v.as_str()), Some("counter:22:guard"));
+        assert_eq!(vm.get_global("lbl").and_then(|v| v.as_str()), Some("counter"));
+
+        crate::jit::reset_jit_state();
+        gc_free_all();
+    }
+}

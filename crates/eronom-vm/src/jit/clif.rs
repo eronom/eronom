@@ -143,6 +143,9 @@ impl CraneliftJitEngine {
                 b.switch_to_block(ok_blk);
             };
 
+            let spills_upvalues = func.chunk.code.iter().any(|inst| {
+                matches!(inst.op, OpCode::Closure | OpCode::CloseUpvalue)
+            });
             let mut reg_vars = Vec::with_capacity(num_regs);
             for _ in 0..num_regs {
                 reg_vars.push(builder.declare_var(types::I64));
@@ -688,13 +691,13 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_define_struct", &[vm_val, name_val, fields_val, methods_val]);
                     }
                     OpCode::GetUpvalue => {
-                        let idx_val = builder.ins().iconst(types::I64, rb as i64);
+                        let idx_val = builder.ins().iconst(types::I64, operand as i64);
                         let res = call_helper(&mut builder, "er_jit_get_upvalue", &[vm_val, idx_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::SetUpvalue => {
-                        let idx_val = builder.ins().iconst(types::I64, ra as i64);
-                        let val = builder.use_var(reg_vars[rb]);
+                        let idx_val = builder.ins().iconst(types::I64, operand as i64);
+                        let val = builder.use_var(reg_vars[ra]);
                         call_helper(&mut builder, "er_jit_set_upvalue", &[vm_val, idx_val, val]);
                     }
                     OpCode::Closure => {
@@ -704,7 +707,11 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::CloseUpvalue => {
-                        let slot_val = builder.ins().iconst(types::I64, ra as i64);
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                        }
+                        let slot_val = builder.ins().iconst(types::I64, operand as i64);
                         call_helper(&mut builder, "er_jit_close_upvalues", &[vm_val, slot_val]);
                     }
                     OpCode::Jump => {
@@ -927,6 +934,12 @@ impl CraneliftJitEngine {
                         terminated = false;
                     }
                     OpCode::Return => {
+                        if spills_upvalues {
+                            for i in 0..num_regs {
+                                let v = builder.use_var(reg_vars[i]);
+                                builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            }
+                        }
                         let ret_val = builder.use_var(reg_vars[ra]);
                         builder.ins().store(MemFlags::new(), ret_val, ret_val_out_val, 0);
                         // Return status 1 (YieldReturn)
