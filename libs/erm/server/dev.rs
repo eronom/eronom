@@ -197,10 +197,7 @@ pub fn preload_static_assets(root: &std::path::Path) {
     } else {
         include_str!("../../init/modules/erm/runtime.js").to_string()
     };
-    let prod_runtime = runtime_content.replace(
-        "import { createHotContext, showError } from './hmr.js';",
-        "const createHotContext = () => ({ data: {} }); const showError = (e) => { console.error(e); };",
-    );
+    let prod_runtime = crate::compiler::strip_hmr_for_prod(&runtime_content);
     let minified_runtime = crate::compiler::minify_js(&prod_runtime);
     let runtime_hash = crate::compiler::compute_asset_hash(minified_runtime.as_bytes());
     let runtime_etag = format!("\"{}\"", runtime_hash);

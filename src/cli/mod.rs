@@ -168,9 +168,15 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             in_process: _,
             cranelift,
             external,
+            jit,
         } => {
             if sc && (cranelift || external) {
                 anyhow::bail!("Cannot use --sc together with --cranelift or --external.");
+            }
+            if jit && (sc || cranelift || external || target.is_some() || runner_stub.is_some()) {
+                anyhow::bail!(
+                    "Cannot use --jit together with --sc, --cranelift, --external, --target, or --runner-stub."
+                );
             }
 
             if dir.starts_with("target=") || dir.starts_with("target:") {
@@ -181,13 +187,21 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             let raw_path = Path::new(&dir);
             let resolved_script = resolve_build_script_path(raw_path, &dir);
             let is_script = resolved_script.is_some();
-            let wants_binary = sc
-                || cranelift
-                || external
-                || output.is_some()
-                || target.is_some()
-                || runner_stub.is_some()
-                || is_script;
+            if jit && is_script {
+                anyhow::bail!(
+                    "Cannot use --jit with single script '{}'. Run 'eronom {}' directly or pass a project directory.",
+                    dir,
+                    dir
+                );
+            }
+            let wants_binary = !jit
+                && (sc
+                    || cranelift
+                    || external
+                    || output.is_some()
+                    || target.is_some()
+                    || runner_stub.is_some()
+                    || is_script);
 
             let stem = if let Some(ref script_path) = resolved_script {
                 script_path.file_stem().unwrap_or_default()
@@ -284,6 +298,12 @@ pub fn run_command(cmd: Commands) -> anyhow::Result<()> {
             } else {
                 BuildMode::Ssr
             };
+
+            if jit {
+                let runtime = build::BuildRuntime::Jit;
+                build::build_project_with_options(&dir, mode, runtime, output.as_deref().map(Path::new))?;
+                return Ok(());
+            }
 
             // Build web assets / templates
             build_project(&dir, mode)?;
@@ -470,6 +490,23 @@ mod tests {
             "--cranelift".into(),
         ]);
         assert!(res_clif.is_err());
+
+        let res_jit_conflict = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            ".".into(),
+            "--jit".into(),
+            "--cranelift".into(),
+        ]);
+        assert!(res_jit_conflict.is_err());
+
+        let res_jit_script = run_cli(vec![
+            "eronom".into(),
+            "build".into(),
+            "app.er".into(),
+            "--jit".into(),
+        ]);
+        assert!(res_jit_script.is_err());
     }
 
     #[test]

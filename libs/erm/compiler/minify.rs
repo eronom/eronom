@@ -259,6 +259,87 @@ pub fn inline_public_env_vars(code: &str) -> String {
     out
 }
 
+fn skip_ws_idx_js(s: &str, pos: usize) -> usize {
+    for (off, ch) in s[pos..].char_indices() {
+        if !ch.is_whitespace() {
+            return pos + off;
+        }
+    }
+    s.len()
+}
+
+/// Replaces the `import { ... } from './hmr.js'` statement in client runtime source.
+pub fn replace_hmr_import(src: &str, replacement: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(off) = src[search_from..].find("import") {
+        let start = search_from + off;
+        let prev_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        if !prev_ok {
+            search_from = start + 6;
+            continue;
+        }
+        let mut p = skip_ws_idx_js(src, start + 6);
+        if bytes.get(p) != Some(&b'{') {
+            search_from = start + 6;
+            continue;
+        }
+        let Some(close_brace_rel) = src[p + 1..].find('}') else {
+            break;
+        };
+        let specifiers = &src[p + 1..p + 1 + close_brace_rel];
+        if specifiers.contains(';') || specifiers.contains("from") {
+            search_from = start + 6;
+            continue;
+        }
+        p = skip_ws_idx_js(src, p + 1 + close_brace_rel + 1);
+        if !src[p..].starts_with("from") {
+            search_from = start + 6;
+            continue;
+        }
+        let after_from = p + 4;
+        let q_pos = skip_ws_idx_js(src, after_from);
+        if q_pos == after_from {
+            search_from = start + 6;
+            continue;
+        }
+        let Some(&q) = bytes.get(q_pos) else {
+            break;
+        };
+        if (q != b'\'' && q != b'"') || !src[q_pos + 1..].starts_with("./hmr.js") {
+            search_from = start + 6;
+            continue;
+        }
+        let after_path = q_pos + 1 + "./hmr.js".len();
+        let Some(&close_q) = bytes.get(after_path) else {
+            break;
+        };
+        if close_q != q {
+            search_from = start + 6;
+            continue;
+        }
+        let mut end = after_path + 1;
+        if bytes.get(end) == Some(&b';') {
+            end += 1;
+        }
+        let mut out = String::with_capacity(src.len() + replacement.len());
+        out.push_str(&src[..start]);
+        out.push_str(replacement);
+        out.push_str(&src[end..]);
+        return out;
+    }
+    src.to_string()
+}
+
+/// Strips the dev `./hmr.js` import and substitutes no-op lifecycle stubs for production bundles.
+pub fn strip_hmr_for_prod(src: &str) -> String {
+    replace_hmr_import(
+        src,
+        "const createHotContext = () => ({ data: {}, accept: () => {}, dispose: () => {}, invalidate: () => {}, prune: () => {}, decline: () => {}, on: () => {} }); const showError = (e) => { console.error(e); }; const clearError = () => {};",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

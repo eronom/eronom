@@ -4,6 +4,92 @@ use std::path::Path;
 use crate::compiler;
 use super::commands::{get_port_from_config_file, BuildMode};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildRuntime {
+    Default,
+    Jit,
+}
+
+pub const JIT_BUILD_METADATA_FILE: &str = ".eronom-build.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitBuildMetadata {
+    pub runtime: String,
+    pub mode: String,
+    pub entry: String,
+    pub port: u16,
+}
+
+pub fn write_jit_build_metadata(
+    bundle_dir: &Path,
+    mode: BuildMode,
+    entry: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    let mode_str = match mode {
+        BuildMode::Ssr => "ssr",
+        BuildMode::Ssg => "ssg",
+        BuildMode::Ppr => "ppr",
+    };
+    let mut escaped_entry = String::new();
+    eronom_core::json::escape_json_string(&mut escaped_entry, entry);
+    let json = format!(
+        "{{\n  \"runtime\": \"jit\",\n  \"mode\": \"{}\",\n  \"entry\": {},\n  \"port\": {}\n}}\n",
+        mode_str, escaped_entry, port
+    );
+    fs::write(bundle_dir.join(JIT_BUILD_METADATA_FILE), json)?;
+    Ok(())
+}
+
+pub fn read_jit_build_metadata(bundle_dir: &Path) -> Option<JitBuildMetadata> {
+    let meta_path = bundle_dir.join(JIT_BUILD_METADATA_FILE);
+    let content = fs::read_to_string(&meta_path).ok()?;
+    let val = eronom_core::json::json_parse(&content)?;
+    if !val.is_object() {
+        return None;
+    }
+    let mut runtime = None;
+    let mut mode = None;
+    let mut entry = None;
+    let mut port = None;
+    unsafe {
+        match &(*val.as_gc_ptr()).data {
+            eronom_core::gc::GcData::Struct(s) => {
+                for (key, &idx) in &s.descriptor.field_indices {
+                    let Some(k) = key.0.as_str() else { continue };
+                    let fv = s.fields[idx];
+                    match k {
+                        "runtime" => runtime = fv.as_str().map(|v| v.to_string()),
+                        "mode" => mode = fv.as_str().map(|v| v.to_string()),
+                        "entry" => entry = fv.as_str().map(|v| v.to_string()),
+                        "port" if fv.is_number() => port = Some(fv.as_number() as u16),
+                        _ => {}
+                    }
+                }
+            }
+            eronom_core::gc::GcData::Object(map) => {
+                for (key, &fv) in map {
+                    let Some(k) = key.0.as_str() else { continue };
+                    match k {
+                        "runtime" => runtime = fv.as_str().map(|v| v.to_string()),
+                        "mode" => mode = fv.as_str().map(|v| v.to_string()),
+                        "entry" => entry = fv.as_str().map(|v| v.to_string()),
+                        "port" if fv.is_number() => port = Some(fv.as_number() as u16),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(JitBuildMetadata {
+        runtime: runtime?,
+        mode: mode.unwrap_or_else(|| "ssr".to_string()),
+        entry: entry.unwrap_or_else(|| "server.er".to_string()),
+        port: port.unwrap_or(3000),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct PageRoute {
     pub rel_path: String,
@@ -499,6 +585,7 @@ fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<St
         let rel = path.strip_prefix(build_root)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if rel_str == "manifest.json"
+            || rel_str == JIT_BUILD_METADATA_FILE
             || rel_str == "app.eraot"
             || rel_str == "eronom.toml"
             || rel_str == "server.er"
@@ -548,6 +635,7 @@ fn copy_external_dir_recursive(
         } else {
             if rel_str == "server.er"
                 || rel_str == "server.aot.er"
+                || rel_str == JIT_BUILD_METADATA_FILE
                 || rel_str.ends_with(".er")
                 || rel_str.ends_with(".erm")
             {
@@ -647,66 +735,7 @@ pub fn rewrite_api_route_paths(content: &str, prefix: &str) -> String {
 }
 
 fn replace_hmr_import(src: &str, replacement: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(off) = src[search_from..].find("import") {
-        let start = search_from + off;
-        let prev_ok = start == 0
-            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
-        if !prev_ok {
-            search_from = start + 6;
-            continue;
-        }
-        let mut p = skip_ws_idx(src, start + 6);
-        if bytes.get(p) != Some(&b'{') {
-            search_from = start + 6;
-            continue;
-        }
-        let Some(close_brace_rel) = src[p + 1..].find('}') else {
-            break;
-        };
-        let specifiers = &src[p + 1..p + 1 + close_brace_rel];
-        if specifiers.contains(';') || specifiers.contains("from") {
-            search_from = start + 6;
-            continue;
-        }
-        p = skip_ws_idx(src, p + 1 + close_brace_rel + 1);
-        if !src[p..].starts_with("from") {
-            search_from = start + 6;
-            continue;
-        }
-        let after_from = p + 4;
-        let q_pos = skip_ws_idx(src, after_from);
-        if q_pos == after_from {
-            search_from = start + 6;
-            continue;
-        }
-        let Some(&q) = bytes.get(q_pos) else {
-            break;
-        };
-        if (q != b'\'' && q != b'"') || !src[q_pos + 1..].starts_with("./hmr.js") {
-            search_from = start + 6;
-            continue;
-        }
-        let after_path = q_pos + 1 + "./hmr.js".len();
-        let Some(&close_q) = bytes.get(after_path) else {
-            break;
-        };
-        if close_q != q {
-            search_from = start + 6;
-            continue;
-        }
-        let mut end = after_path + 1;
-        if bytes.get(end) == Some(&b';') {
-            end += 1;
-        }
-        let mut out = String::with_capacity(src.len() + replacement.len());
-        out.push_str(&src[..start]);
-        out.push_str(replacement);
-        out.push_str(&src[end..]);
-        return out;
-    }
-    src.to_string()
+    compiler::replace_hmr_import(src, replacement)
 }
 
 fn is_ignored_build_file(name_str: &str, path: &Path) -> bool {
@@ -737,6 +766,7 @@ pub fn process_static_assets(
     root: &Path,
     current: &Path,
     build_root: &Path,
+    skip_dir: Option<&Path>,
     manifest: &mut std::collections::HashMap<String, String>,
 ) -> anyhow::Result<()> {
     for entry in fs::read_dir(current)? {
@@ -748,9 +778,14 @@ pub fn process_static_assets(
         if is_ignored_build_file(&name_str, &path) {
             continue;
         }
+        if let Some(skip) = skip_dir {
+            if path.canonicalize().ok().as_deref() == Some(skip) {
+                continue;
+            }
+        }
 
         if path.is_dir() {
-            process_static_assets(root, &path, build_root, manifest)?;
+            process_static_assets(root, &path, build_root, skip_dir, manifest)?;
         } else {
             let rel_path = path.strip_prefix(root)?;
             let dest_path = build_root.join(rel_path);
@@ -811,7 +846,9 @@ pub fn build_dir_recursive(
     root: &Path,
     current: &Path,
     build_root: &Path,
+    skip_dir: Option<&Path>,
     mode: BuildMode,
+    runtime: BuildRuntime,
     routes: &mut Vec<PageRoute>,
     api_routes: &mut Vec<String>,
 ) -> anyhow::Result<()> {
@@ -824,32 +861,39 @@ pub fn build_dir_recursive(
         if is_ignored_build_file(&name_str, &path) {
             continue;
         }
+        if let Some(skip) = skip_dir {
+            if path.canonicalize().ok().as_deref() == Some(skip) {
+                continue;
+            }
+        }
 
         if path.is_dir() {
-            build_dir_recursive(root, &path, build_root, mode, routes, api_routes)?;
+            build_dir_recursive(root, &path, build_root, skip_dir, mode, runtime, routes, api_routes)?;
         } else {
             let rel_path = path.strip_prefix(root)?;
             let dest_path = build_root.join(rel_path);
-            
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
 
             if name_str.ends_with(".erm") {
                 if mode == BuildMode::Ssr {
-                    // SSR mode: copy the .erm file
-                    fs::copy(&path, &dest_path)?;
+                    if runtime == BuildRuntime::Default {
+                        if let Some(parent) = dest_path.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(&path, &dest_path)?;
+                    }
                     if let Some(r) = get_page_route(&rel_path.to_string_lossy()) {
                         routes.push(r);
                     }
                 } else {
-                    // SSG or PPR mode: compile to .html
                     if name_str == "layout.erm" || name_str == "loading.erm" {
                         continue;
                     }
                     // Skip components (starts with uppercase)
                     if name_str.chars().next().unwrap().is_ascii_uppercase() {
                         continue;
+                    }
+                    if let Some(parent) = dest_path.parent() {
+                        fs::create_dir_all(parent)?;
                     }
 
                     let content = fs::read_to_string(&path)?;
@@ -873,6 +917,9 @@ pub fn build_dir_recursive(
                     }
                 }
             } else if name_str.ends_with(".er") {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 let rel_path_str = rel_path.to_string_lossy().replace('\\', "/");
                 if rel_path_str.starts_with("server/api/") {
                     let content = fs::read_to_string(&path)?;
@@ -894,6 +941,9 @@ pub fn build_dir_recursive(
                     fs::copy(&path, &dest_path)?;
                 }
             } else if !dest_path.exists() {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
                 // Copy any other static assets not processed in pass 1
                 fs::copy(&path, &dest_path)?;
             }
@@ -943,6 +993,16 @@ fn parse_manifest(manifest_str: &str) -> Option<std::collections::HashMap<String
 }
 
 pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
+    build_project_with_options(dir, mode, BuildRuntime::Default, None)?;
+    Ok(())
+}
+
+pub fn build_project_with_options(
+    dir: &str,
+    mode: BuildMode,
+    runtime: BuildRuntime,
+    output_dir: Option<&Path>,
+) -> anyhow::Result<std::path::PathBuf> {
     let input_path = Path::new(dir);
     if !input_path.exists() {
         anyhow::bail!("Project directory not found: '{}'", dir);
@@ -950,11 +1010,21 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     if input_path.is_file() {
         anyhow::bail!("Cannot build project from single file '{}'. Use 'eronom build {} --target <target>' to compile a script.", dir, dir);
     }
-    let build_dir = input_path.join("build");
+    let build_dir = match output_dir {
+        Some(custom) => custom.to_path_buf(),
+        None => input_path.join("build"),
+    };
+    let base_path = fs::canonicalize(dir)?;
+    if let Ok(canon_out) = build_dir.canonicalize() {
+        if canon_out == base_path {
+            anyhow::bail!("Output directory '{}' cannot be the same as the project directory.", build_dir.display());
+        }
+    }
+    let runtime_label = if runtime == BuildRuntime::Jit { " (JIT)" } else { "" };
     match mode {
-        BuildMode::Ssr => println!("Building project for SSR to {:?}", build_dir),
-        BuildMode::Ssg => println!("Building project (SSG) to {:?}", build_dir),
-        BuildMode::Ppr => println!("Building project for PPR (Partial Prerendering) to {:?}", build_dir),
+        BuildMode::Ssr => println!("Building project for SSR{} to {:?}", runtime_label, build_dir),
+        BuildMode::Ssg => println!("Building project (SSG{}) to {:?}", runtime_label, build_dir),
+        BuildMode::Ppr => println!("Building project for PPR (Partial Prerendering{}) to {:?}", runtime_label, build_dir),
     }
     
     if build_dir.exists() {
@@ -962,7 +1032,8 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     }
     fs::create_dir_all(&build_dir)?;
 
-    let base_path = fs::canonicalize(dir)?;
+    let canon_build_dir = build_dir.canonicalize().ok();
+    let skip_dir = canon_build_dir.as_deref();
 
     let assets_dir = build_dir.join("assets");
     fs::create_dir_all(&assets_dir)?;
@@ -976,10 +1047,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
         include_str!("../../libs/init/modules/erm/runtime.js").to_string()
     };
     // Strip HMR development dependency from production runtime
-    let prod_runtime = replace_hmr_import(
-        &runtime_src,
-        "const createHotContext = () => ({ data: {}, accept: () => {}, dispose: () => {}, invalidate: () => {}, prune: () => {}, decline: () => {}, on: () => {} }); const showError = (e) => { console.error(e); }; const clearError = () => {};",
-    );
+    let prod_runtime = compiler::strip_hmr_for_prod(&runtime_src);
     let minified_runtime = compiler::minify_js(&prod_runtime);
     let runtime_hash = compiler::compute_asset_hash(minified_runtime.as_bytes());
     let hashed_runtime_name = format!("runtime-{}.js", runtime_hash);
@@ -1011,7 +1079,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     manifest.insert("/modules/erm/a11y.js".to_string(), format!("/assets/{}", hashed_a11y_name));
 
     // Pass 1: Process and bundle all static assets (CSS, JS, images)
-    process_static_assets(&base_path, &base_path, &build_dir, &mut manifest)?;
+    process_static_assets(&base_path, &base_path, &build_dir, skip_dir, &mut manifest)?;
 
     // Update in-memory manifest for component compilation
     *crate::compiler::ASSET_MANIFEST.lock().unwrap() = manifest.clone();
@@ -1023,12 +1091,38 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     // Pass 2: Compile routes, templates, and API endpoints
     let mut routes = Vec::new();
     let mut api_routes = Vec::new();
-    build_dir_recursive(&base_path, &base_path, &build_dir, mode, &mut routes, &mut api_routes)?;
+    build_dir_recursive(&base_path, &base_path, &build_dir, skip_dir, mode, runtime, &mut routes, &mut api_routes)?;
 
     let port = get_port_from_config_file(dir).unwrap_or(3000);
 
-    match mode {
-        BuildMode::Ssr => {
+    match (runtime, mode) {
+        (BuildRuntime::Jit, BuildMode::Ssr) => {
+            let lowered_pages = emit_ssr_aot_pages(&base_path, &build_dir, &routes)?;
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let jit_server_content =
+                generate_server_er_aot_ssr(&lowered_pages, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.er"), jit_server_content)?;
+            write_jit_build_metadata(&build_dir, mode, "server.er", port)?;
+        }
+        (BuildRuntime::Jit, BuildMode::Ssg) => {
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let jit_server_content =
+                generate_server_er_aot_ssg(&routes, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.er"), jit_server_content)?;
+            write_jit_build_metadata(&build_dir, mode, "server.er", port)?;
+        }
+        (BuildRuntime::Jit, BuildMode::Ppr) => {
+            let ppr_pages = emit_ppr_aot_pages(&base_path, &build_dir, &routes)?;
+            let mut public_static = Vec::new();
+            collect_public_static_routes(&build_dir, &build_dir, &mut public_static)?;
+            let jit_server_content =
+                generate_server_er_aot_ppr(&ppr_pages, &api_routes, &public_static, port);
+            fs::write(build_dir.join("server.er"), jit_server_content)?;
+            write_jit_build_metadata(&build_dir, mode, "server.er", port)?;
+        }
+        (BuildRuntime::Default, BuildMode::Ssr) => {
             // Write server.er (for VM/runner) plus lowered _erm_pages + server.aot.er (for Cranelift AOT)
             let server_er_content = generate_server_er(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
@@ -1041,7 +1135,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
                 generate_server_er_aot_ssr(&aot_pages, &api_routes, &public_static, port);
             fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
-        BuildMode::Ssg => {
+        (BuildRuntime::Default, BuildMode::Ssg) => {
             // Write generated server.er (for runner/start) and server.aot.er (for Cranelift AOT)
             let server_er_content = generate_server_er_ssg(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
@@ -1052,7 +1146,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
             let aot_server_content = generate_server_er_aot_ssg(&routes, &api_routes, &public_static, port);
             fs::write(build_dir.join("server.aot.er"), aot_server_content)?;
         }
-        BuildMode::Ppr => {
+        (BuildRuntime::Default, BuildMode::Ppr) => {
             // Write server.er (for runner/start) plus static shells + hole builders in _erm_pages + streaming server.aot.er
             let server_er_content = generate_server_er_ssg(&routes, &api_routes, port);
             let server_er_path = build_dir.join("server.er");
@@ -1069,7 +1163,7 @@ pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
 
     println!("✓ Successfully built project to \"{}\"", build_dir.display());
 
-    Ok(())
+    Ok(build_dir)
 }
 
 #[cfg(test)]
@@ -1384,6 +1478,87 @@ myapp.get("/", untouched);
         assert!(dist_dir.join("app/pages/about.html").is_file());
         assert!(!dist_dir.join("_erm_pages").exists());
         assert!(!dist_dir.join("server.aot.er").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_jit_build_ssg_ssr_ppr_layouts_omit_binaries_and_aot_payloads() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_jit_layouts_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages/user")).unwrap();
+        fs::create_dir_all(temp_dir.join("server/api")).unwrap();
+
+        fs::write(
+            temp_dir.join("app/pages/index.erm"),
+            "<script server>\nlet deal = c.req.query.deal || \"Special\";\n</script>\n<h1>Home</h1>\n<Loading fallback={<div class=\"sk\">Loading</div>}>\n  <div>{deal}</div>\n</Loading>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("app/pages/user/[id].erm"),
+            "<script server>\nlet uid = c.req.params.id;\n</script>\n<p>User: {uid}</p>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("server/api/routes.er"),
+            "import { router } from \"std/http\"\nlet app = router()\napp.get('/ping', (c) => { return c.json({ ok: true }) })\n",
+        )
+        .unwrap();
+        fs::write(temp_dir.join("styles.css"), "body { color: #333; }").unwrap();
+
+        // 1. SSG --jit into custom output dir inside project
+        let out_ssg = temp_dir.join("out_ssg");
+        build_project_with_options(
+            temp_dir.to_str().unwrap(),
+            BuildMode::Ssg,
+            BuildRuntime::Jit,
+            Some(&out_ssg),
+        )
+        .unwrap();
+        let meta_ssg = read_jit_build_metadata(&out_ssg).expect("missing .eronom-build.json for ssg");
+        assert_eq!(meta_ssg.runtime, "jit");
+        assert_eq!(meta_ssg.mode, "ssg");
+        assert_eq!(meta_ssg.entry, "server.er");
+        assert!(out_ssg.join("app/pages/index.html").is_file());
+        assert!(!out_ssg.join("server.aot.er").exists());
+        assert!(!out_ssg.join("app.eraot").exists());
+        assert!(!out_ssg.join("_erm_pages").exists());
+
+        // 2. SSR --jit into custom output dir
+        let out_ssr = temp_dir.join("out_ssr");
+        build_project_with_options(
+            temp_dir.to_str().unwrap(),
+            BuildMode::Ssr,
+            BuildRuntime::Jit,
+            Some(&out_ssr),
+        )
+        .unwrap();
+        let meta_ssr = read_jit_build_metadata(&out_ssr).expect("missing .eronom-build.json for ssr");
+        assert_eq!(meta_ssr.mode, "ssr");
+        assert!(out_ssr.join("_erm_pages/_helpers.er").is_file());
+        assert!(out_ssr.join("server.er").is_file());
+        assert!(!out_ssr.join("server.aot.er").exists());
+        assert!(!out_ssr.join("app/pages/index.erm").exists(), "JIT SSR must not ship raw .erm files");
+        assert!(!out_ssr.join("app/pages/user/[id].erm").exists());
+
+        // 3. PPR --jit into default build/
+        let out_ppr = build_project_with_options(
+            temp_dir.to_str().unwrap(),
+            BuildMode::Ppr,
+            BuildRuntime::Jit,
+            None,
+        )
+        .unwrap();
+        let meta_ppr = read_jit_build_metadata(&out_ppr).expect("missing .eronom-build.json for ppr");
+        assert_eq!(meta_ppr.mode, "ppr");
+        let srv_ppr = fs::read_to_string(out_ppr.join("server.er")).unwrap();
+        assert!(srv_ppr.contains("c.streamStart"));
+        assert!(srv_ppr.contains("c.streamShell"));
+        assert!(!out_ppr.join("server.aot.er").exists());
+        assert!(!out_ppr.join("app.eraot").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

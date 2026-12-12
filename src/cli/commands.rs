@@ -113,6 +113,7 @@ pub enum Commands {
         in_process: bool,
         cranelift: bool,
         external: bool,
+        jit: bool,
     },
     /// Start the server in production mode
     Start {
@@ -180,6 +181,7 @@ pub const BUILD_PARAMS: &[eronom_clap::Param<eronom_clap::Help>] = eronom_clap::
     "--in-process/--no-cc        Build standalone binary in-process without external cc",
     "--cranelift                 Use pure-Rust Cranelift backend (default for scripts)",
     "--external                  Emit generic runtime binary with external app.eraot and assets",
+    "--jit                       Build portable binary-free bundle for installed eronom JIT runtime",
     "-h, --help                  Print help",
 ));
 pub static BUILD_TABLE: &eronom_clap::ConvertedTable = eronom_clap::comptime_table!(BUILD_PARAMS, cold);
@@ -277,6 +279,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
             let in_process = parsed.flag("--in-process") || parsed.flag("--no-cc");
             let cranelift = parsed.flag("--cranelift");
             let external = parsed.flag("--external");
+            let jit = parsed.flag("--jit");
             Ok(Commands::Build {
                 dir,
                 target,
@@ -289,6 +292,7 @@ pub fn parse_command(subcommand: &str, args: &[&[u8]]) -> anyhow::Result<Command
                 in_process,
                 cranelift,
                 external,
+                jit,
             })
         }
         "start" => {
@@ -545,5 +549,17 @@ mod tests {
         }
 
         assert!(parse_command("build", &[b"app.er", b"--aot"]).is_err());
+
+        let cli_jit = Cli::try_parse_from(["eronom", "build", ".", "--jit", "--ppr", "-o", "dist"]).unwrap();
+        match cli_jit.command.unwrap() {
+            Commands::Build { dir, output, ppr, jit, sc, cranelift, external, .. } => {
+                assert_eq!(dir, ".");
+                assert_eq!(output.as_deref(), Some("dist"));
+                assert!(ppr);
+                assert!(jit);
+                assert!(!sc && !cranelift && !external);
+            }
+            other => panic!("Expected Build command, got {:?}", other),
+        }
     }
 }
