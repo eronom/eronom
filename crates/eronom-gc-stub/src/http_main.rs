@@ -15,7 +15,6 @@ use eronom_core::gc::{GcData, get_or_create_string, get_pooled_map, gc_allocate}
 use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
-use eronom_net::brotli::{BROTLI_FAST_QUALITY, compress_if_smaller as brotli_compress_if_smaller};
 use eronom_net::http_encoding::{ContentEncoding, is_compressible_mime, negotiate_content_encoding};
 use eronom_net::natives::resolve_net_stdlib_global;
 use eronom_net::{
@@ -368,6 +367,39 @@ fn read_fresh_aot_sidecar(resolved: &std::path::Path, ext: &str) -> Option<Vec<u
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
+fn active_request_negotiated_encoding() -> ContentEncoding {
+    ACTIVE_AOT_REQ.with(|req| {
+        let r = req.borrow();
+        let ae = r
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str());
+        negotiate_content_encoding(ae)
+    })
+}
+
+fn apply_aot_body_compression(
+    accept_encoding: Option<&str>,
+    header_pairs: &mut Vec<(String, String)>,
+    body: &mut Vec<u8>,
+) {
+    let has_vary_ae = header_pairs.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("vary")
+            && (v.trim() == "*" || v.to_ascii_lowercase().contains("accept-encoding"))
+    });
+    if !has_vary_ae {
+        header_pairs.push(("vary".to_string(), "Accept-Encoding".to_string()));
+    }
+    let negotiated = negotiate_content_encoding(accept_encoding);
+    if let (Some(compressed), Some(enc_val)) = (negotiated.compress_fast(body), negotiated.header_value()) {
+        header_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        header_pairs.push(("content-encoding".to_string(), enc_val.to_string()));
+        *body = compressed;
+    }
+}
+
 fn native_context_serve_static(args: Vec<Value>) -> Value {
     let Some(path_str) = args.first().and_then(|v| v.as_str()) else {
         finish_aot_response(b"{\"error\":\"Not Found\"}".to_vec(), "application/json; charset=utf-8", Some(&Value::number(404.0)));
@@ -379,16 +411,7 @@ fn native_context_serve_static(args: Vec<Value>) -> Value {
     };
     let mime = mime_type_for_path(resolved.to_string_lossy().as_ref());
     if is_compressible_mime(mime) {
-        let negotiated = ACTIVE_AOT_REQ.with(|req| {
-            let r = req.borrow();
-            let ae = r
-                .headers
-                .iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
-                .map(|(_, v)| v.as_str());
-            negotiate_content_encoding(ae)
-        });
+        let negotiated = active_request_negotiated_encoding();
         if let Some(sidecar_ext) = negotiated.sidecar_ext() {
             if let Some(sidecar_bytes) = read_fresh_aot_sidecar(&resolved, sidecar_ext) {
                 if let Some(enc_val) = negotiated.header_value() {
@@ -976,30 +999,19 @@ extern "C" fn aot_http_request_handler(
         && is_compressible_mime(effective_ct);
 
     if compressible {
-        let has_vary_ae = header_pairs.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("vary")
-                && (v.trim() == "*" || v.to_ascii_lowercase().contains("accept-encoding"))
-        });
-        if !has_vary_ae {
-            header_pairs.push(("vary".to_string(), "Accept-Encoding".to_string()));
-        }
-        let negotiated = ACTIVE_AOT_REQ.with(|req| {
-            let r = req.borrow();
-            let ae = r
+        let accept_encoding = ACTIVE_AOT_REQ.with(|req| {
+            req.borrow()
                 .headers
                 .iter()
                 .rev()
                 .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
-                .map(|(_, v)| v.as_str());
-            negotiate_content_encoding(ae)
+                .map(|(_, v)| v.clone())
         });
-        if negotiated == ContentEncoding::Br {
-            if let Some(br) = brotli_compress_if_smaller(&resp_body_bytes, BROTLI_FAST_QUALITY) {
-                header_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-                header_pairs.push(("content-encoding".to_string(), "br".to_string()));
-                resp_body_bytes = br;
-            }
-        }
+        apply_aot_body_compression(
+            accept_encoding.as_deref(),
+            &mut header_pairs,
+            &mut resp_body_bytes,
+        );
     }
 
     let key_ptrs: Vec<*const c_char> = header_pairs.iter().map(|(k, _)| k.as_ptr() as *const c_char).collect();
@@ -1095,7 +1107,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::slice_shell_closing_tags;
+    use super::{apply_aot_body_compression, slice_shell_closing_tags};
 
     #[test]
     fn test_slice_shell_closing_tags_splits_case_insensitive_end() {
@@ -1108,5 +1120,47 @@ mod tests {
         let (p2, t2) = slice_shell_closing_tags(no_tail);
         assert_eq!(p2, no_tail);
         assert!(t2.is_empty());
+    }
+
+    #[test]
+    fn test_apply_aot_body_compression_supports_br_gzip_and_deflate() {
+        let payload = "<p>AOT HTTP compression payload repeated cleanly across entries.</p>"
+            .repeat(12)
+            .into_bytes();
+
+        let mut hdrs_br = vec![("content-length".to_string(), payload.len().to_string())];
+        let mut body_br = payload.clone();
+        apply_aot_body_compression(Some("gzip, deflate, br"), &mut hdrs_br, &mut body_br);
+        assert!(hdrs_br.iter().any(|(k, v)| k == "content-encoding" && v == "br"));
+        assert!(!hdrs_br.iter().any(|(k, _)| k == "content-length"));
+        assert_eq!(
+            eronom_net::brotli::decompress(&body_br, payload.len() + 64).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        let mut hdrs_gz = vec![("content-length".to_string(), payload.len().to_string())];
+        let mut body_gz = payload.clone();
+        apply_aot_body_compression(Some("gzip, deflate"), &mut hdrs_gz, &mut body_gz);
+        assert!(hdrs_gz.iter().any(|(k, v)| k == "content-encoding" && v == "gzip"));
+        assert_eq!(
+            eronom_net::deflate::gzip_decompress(&body_gz, payload.len() + 64).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        let mut hdrs_df = vec![("Vary".to_string(), "Accept-Encoding".to_string())];
+        let mut body_df = payload.clone();
+        apply_aot_body_compression(Some("deflate"), &mut hdrs_df, &mut body_df);
+        assert!(hdrs_df.iter().any(|(k, v)| k == "content-encoding" && v == "deflate"));
+        assert_eq!(hdrs_df.iter().filter(|(k, _)| k.eq_ignore_ascii_case("vary")).count(), 1);
+        assert_eq!(
+            eronom_net::deflate::zlib_decompress(&body_df, payload.len() + 64).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        let mut hdrs_id = Vec::new();
+        let mut body_id = payload.clone();
+        apply_aot_body_compression(None, &mut hdrs_id, &mut body_id);
+        assert!(!hdrs_id.iter().any(|(k, _)| k == "content-encoding"));
+        assert_eq!(body_id, payload);
     }
 }
