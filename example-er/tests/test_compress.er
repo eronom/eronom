@@ -1,0 +1,49 @@
+import { describe, test, assertEqual, assertNull, assertTrue, runTests } from "std/test"
+import { process } from "std/process"
+import {
+  gzip, gunzip, gunzipText,
+  deflate, inflate, inflateText,
+  zlibCompress, zlibDecompress, zlibDecompressText,
+  brotliCompress, brotliDecompress, brotliDecompressText,
+  crc32, adler32, compress
+} from "std/compress"
+
+const payload = "Eronom standard compression test payload repeated for measurable shrinkage. Eronom standard compression test payload repeated for measurable shrinkage."
+
+describe("std/compress Module", () => {
+  test("gzip roundtrip and shrink", () => {
+    const encoded = gzip(payload, 12)
+    const raw = gunzip(encoded)
+    assertEqual(raw.length, payload.length, "decoded byte count matches")
+    assertTrue(encoded.length < payload.length, "gzip payload should shrink repeated input")
+    assertEqual(gunzipText(encoded), payload, "gunzipText restores original string")
+    assertEqual(compress.gunzipText(compress.gzip(raw)), payload, "namespace byte-array roundtrip")
+  })
+
+  test("deflate and zlib roundtrip", () => {
+    const df = deflate(payload, 6)
+    const zl = zlibCompress(payload, 6)
+    assertEqual(inflate(df).length, payload.length, "deflate raw length matches")
+    assertEqual(inflateText(df), payload, "inflateText restores original string")
+    assertEqual(zlibDecompress(zl).length, payload.length, "zlib raw length matches")
+    assertEqual(zlibDecompressText(zl), payload, "zlibDecompressText restores original string")
+  })
+
+  test("brotli roundtrip", () => {
+    const br = brotliCompress(payload, 4)
+    assertEqual(brotliDecompress(br).length, payload.length, "brotli raw length matches")
+    assertEqual(brotliDecompressText(br), payload, "brotliDecompressText restores original string")
+  })
+
+  test("crc32, adler32, and malformed rejection", () => {
+    assertEqual(crc32("123456789"), 3421780262, "CRC-32 IEEE vector")
+    assertEqual(adler32("Wikipedia"), 300286872, "Adler-32 vector")
+    assertNull(gunzipText([31, 139, 8, 0, 255]), "corrupt gzip returns null")
+    assertNull(inflateText([1, 2, 3], 64), "corrupt deflate returns null")
+  })
+})
+
+const results = runTests()
+if (!results.success) {
+  process.exit(1)
+}
