@@ -425,7 +425,7 @@ void register_route_impl(TApp* app, void* rust_server, const std::string& method
 template <bool SSL, typename TApp>
 void register_ws_route_impl(TApp* app, void* rust_server, const std::string& path_str, uint32_t route_id) {
     typename uWS::TemplatedApp<SSL>::template WebSocketBehavior<PerSocketData> ws_behavior;
-    ws_behavior.compression = uWS::CompressOptions(uWS::SHARED_COMPRESSOR);
+    ws_behavior.compression = uWS::CompressOptions(uWS::SHARED_COMPRESSOR | uWS::SHARED_DECOMPRESSOR);
     ws_behavior.maxPayloadLength = 16 * 1024 * 1024;
     ws_behavior.idleTimeout = 120;
     ws_behavior.maxBackpressure = 16 * 1024 * 1024;
@@ -703,12 +703,16 @@ void er_ws_register_route(const char* path) {
     }
 }
 
-void er_ws_send(void* ws, const char* message, size_t message_len, int is_binary) {
+void er_ws_send_with_compress(void* ws, const char* message, size_t message_len, int is_binary, int compress) {
     if (!ws || !message) return;
     dispatch_ws(ws, [&](auto* web_socket) {
         uWS::OpCode op = (is_binary != 0) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT;
-        web_socket->send(std::string_view(message, message_len), op, false);
+        web_socket->send(std::string_view(message, message_len), op, compress != 0);
     });
+}
+
+void er_ws_send(void* ws, const char* message, size_t message_len, int is_binary) {
+    er_ws_send_with_compress(ws, message, message_len, is_binary, message_len >= 256 ? 1 : 0);
 }
 
 void er_ws_close(void* ws) {
@@ -750,24 +754,29 @@ bool er_ws_is_subscribed(void* ws, const char* topic, size_t topic_len) {
     });
 }
 
-bool er_ws_publish(void* ws, const char* topic, size_t topic_len, const char* message, size_t message_len, int is_binary) {
+bool er_ws_publish_with_compress(void* ws, const char* topic, size_t topic_len, const char* message, size_t message_len, int is_binary, int compress) {
     if (!ws || !topic || !message) return false;
     return dispatch_ws(ws, [&](auto* web_socket) {
         uWS::OpCode op = (is_binary != 0) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT;
-        return web_socket->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op);
+        return web_socket->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op, compress != 0);
     });
+}
+
+bool er_ws_publish(void* ws, const char* topic, size_t topic_len, const char* message, size_t message_len, int is_binary) {
+    return er_ws_publish_with_compress(ws, topic, topic_len, message, message_len, is_binary, message_len >= 256 ? 1 : 0);
 }
 
 bool er_app_publish(const char* topic, size_t topic_len, const char* message, size_t message_len, int is_binary) {
     if (!g_default_server || !topic || !message) return false;
     uWS::OpCode op = (is_binary != 0) ? uWS::OpCode::BINARY : uWS::OpCode::TEXT;
+    bool compress = message_len >= 256;
 #ifndef LIBUS_NO_SSL
     if (g_default_server->ssl && g_default_server->ssl_app) {
-        return g_default_server->ssl_app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op);
+        return g_default_server->ssl_app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op, compress);
     } else
 #endif
     if (g_default_server->app) {
-        return g_default_server->app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op);
+        return g_default_server->app->publish(std::string_view(topic, topic_len), std::string_view(message, message_len), op, compress);
     }
     return false;
 }

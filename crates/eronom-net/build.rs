@@ -204,6 +204,7 @@ fn main() {
 
     // Compile uWebSockets C++ wrapper
     let u_websockets_dir = root_dir.join("deps").join("uWebSockets");
+    let zlib_dir = root_dir.join("deps").join("zlib");
     let er_http_cpp = Path::new(&manifest_dir).join("cpp").join("er_http.cpp");
     let er_clif_cpp = Path::new(&manifest_dir).join("cpp").join("er_clif.cpp");
     let er_fetch_cpp = Path::new(&manifest_dir).join("cpp").join("er_fetch.cpp");
@@ -223,7 +224,7 @@ fn main() {
         .file(&er_clif_cpp)
         .include(u_websockets_dir.join("src"))
         .include(u_sockets_dir.join("src"))
-        .define("UWS_NO_ZLIB", None)
+        .include(&zlib_dir)
         .flag_if_supported("-fno-exceptions")
         .flag_if_supported("-fno-rtti")
         .flag_if_supported("-fno-unwind-tables")
@@ -344,7 +345,6 @@ fn main() {
         deflate_build.compile("deflate");
     }
 
-    let zlib_dir = root_dir.join("deps").join("zlib");
     if zlib_dir.exists() {
         const ZLIB_HEADERS: &[&str] = &[
             "zlib.h",

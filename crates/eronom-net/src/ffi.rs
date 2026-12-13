@@ -178,12 +178,14 @@ unsafe extern "C" {
     // WebSocket APIs
     pub fn er_ws_register_route(path: *const c_char);
     pub fn er_ws_send(ws: *mut c_void, message: *const c_char, message_len: usize, is_binary: i32);
+    pub fn er_ws_send_with_compress(ws: *mut c_void, message: *const c_char, message_len: usize, is_binary: i32, compress: i32);
     pub fn er_ws_close(ws: *mut c_void);
     pub fn er_ws_close_with_code(ws: *mut c_void, code: i32, message: *const c_char, message_len: usize);
     pub fn er_ws_subscribe(ws: *mut c_void, topic: *const c_char, topic_len: usize) -> bool;
     pub fn er_ws_unsubscribe(ws: *mut c_void, topic: *const c_char, topic_len: usize) -> bool;
     pub fn er_ws_is_subscribed(ws: *mut c_void, topic: *const c_char, topic_len: usize) -> bool;
     pub fn er_ws_publish(ws: *mut c_void, topic: *const c_char, topic_len: usize, message: *const c_char, message_len: usize, is_binary: i32) -> bool;
+    pub fn er_ws_publish_with_compress(ws: *mut c_void, topic: *const c_char, topic_len: usize, message: *const c_char, message_len: usize, is_binary: i32, compress: i32) -> bool;
     pub fn er_app_publish(topic: *const c_char, topic_len: usize, message: *const c_char, message_len: usize, is_binary: i32) -> bool;
     pub fn er_app_num_subscribers(topic: *const c_char, topic_len: usize) -> u32;
 
