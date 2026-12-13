@@ -3,5 +3,6 @@ pub mod deflate;
 pub mod ffi;
 pub mod http_encoding;
 pub mod natives;
+pub mod zlib;
 
 pub use ffi::*;

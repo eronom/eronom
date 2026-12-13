@@ -1,6 +1,116 @@
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 pub type HeaderIterCallback = extern "C" fn(user_data: *mut c_void, key: *const c_char, key_len: usize, val: *const c_char, val_len: usize);
+
+pub const ZLIB_VERSION_CSTR: &[u8] = b"1.4\0";
+
+pub const Z_NO_FLUSH: c_int = 0;
+pub const Z_PARTIAL_FLUSH: c_int = 1;
+pub const Z_SYNC_FLUSH: c_int = 2;
+pub const Z_FULL_FLUSH: c_int = 3;
+pub const Z_FINISH: c_int = 4;
+pub const Z_BLOCK: c_int = 5;
+
+pub const Z_OK: c_int = 0;
+pub const Z_STREAM_END: c_int = 1;
+pub const Z_NEED_DICT: c_int = 2;
+pub const Z_ERRNO: c_int = -1;
+pub const Z_STREAM_ERROR: c_int = -2;
+pub const Z_DATA_ERROR: c_int = -3;
+pub const Z_MEM_ERROR: c_int = -4;
+pub const Z_BUF_ERROR: c_int = -5;
+pub const Z_VERSION_ERROR: c_int = -6;
+
+pub const Z_NO_COMPRESSION: c_int = 0;
+pub const Z_BEST_SPEED: c_int = 1;
+pub const Z_BEST_COMPRESSION: c_int = 9;
+pub const Z_DEFAULT_COMPRESSION: c_int = -1;
+
+pub const Z_DEFAULT_STRATEGY: c_int = 0;
+pub const Z_FILTERED: c_int = 1;
+pub const Z_HUFFMAN_ONLY: c_int = 2;
+pub const Z_RLE: c_int = 3;
+pub const Z_FIXED: c_int = 4;
+
+pub const Z_DEFLATED: c_int = 8;
+
+/// C ABI layout for `z_stream` (`deps/zlib/zlib.h`).
+#[repr(C)]
+pub struct ZStream {
+    pub next_in: *const u8,
+    pub avail_in: c_uint,
+    pub total_in: c_ulong,
+    pub next_out: *mut u8,
+    pub avail_out: c_uint,
+    pub total_out: c_ulong,
+    pub msg: *const c_char,
+    pub state: *mut c_void,
+    pub zalloc: *const c_void,
+    pub zfree: *const c_void,
+    pub opaque: *mut c_void,
+    pub data_type: c_int,
+    pub adler: c_ulong,
+    pub reserved: c_ulong,
+}
+
+impl Default for ZStream {
+    fn default() -> Self {
+        Self {
+            next_in: std::ptr::null(),
+            avail_in: 0,
+            total_in: 0,
+            next_out: std::ptr::null_mut(),
+            avail_out: 0,
+            total_out: 0,
+            msg: std::ptr::null(),
+            state: std::ptr::null_mut(),
+            zalloc: std::ptr::null(),
+            zfree: std::ptr::null(),
+            opaque: std::ptr::null_mut(),
+            data_type: 0,
+            adler: 0,
+            reserved: 0,
+        }
+    }
+}
+
+/// C ABI layout for `gz_header` (`deps/zlib/zlib.h`).
+#[repr(C)]
+pub struct GzHeader {
+    pub text: c_int,
+    pub time: c_ulong,
+    pub xflags: c_int,
+    pub os: c_int,
+    pub extra: *mut u8,
+    pub extra_len: c_uint,
+    pub extra_max: c_uint,
+    pub name: *mut u8,
+    pub name_max: c_uint,
+    pub comment: *mut u8,
+    pub comm_max: c_uint,
+    pub hcrc: c_int,
+    pub done: c_int,
+}
+
+impl Default for GzHeader {
+    fn default() -> Self {
+        Self {
+            text: 0,
+            time: 0,
+            xflags: 0,
+            os: 255,
+            extra: std::ptr::null_mut(),
+            extra_len: 0,
+            extra_max: 0,
+            name: std::ptr::null_mut(),
+            name_max: 0,
+            comment: std::ptr::null_mut(),
+            comm_max: 0,
+            hcrc: 0,
+            done: 0,
+        }
+    }
+}
 
 /// Status codes returned by `libdeflate` decompression functions.
 #[repr(C)]
@@ -238,6 +348,49 @@ unsafe extern "C" {
 
     pub fn libdeflate_adler32(adler: u32, buffer: *const c_void, len: usize) -> u32;
     pub fn libdeflate_crc32(crc: u32, buffer: *const c_void, len: usize) -> u32;
+
+    // C zlib 1.4 streaming DEFLATE / zlib / gzip API (deps/zlib)
+    pub fn zlibVersion() -> *const c_char;
+    pub fn deflateInit2_(
+        strm: *mut ZStream,
+        level: c_int,
+        method: c_int,
+        window_bits: c_int,
+        mem_level: c_int,
+        strategy: c_int,
+        version: *const c_char,
+        stream_size: c_int,
+    ) -> c_int;
+    pub fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
+    pub fn deflateEnd(strm: *mut ZStream) -> c_int;
+    pub fn deflateReset(strm: *mut ZStream) -> c_int;
+    pub fn deflateBound(strm: *mut ZStream, source_len: c_ulong) -> c_ulong;
+    pub fn deflateBound_z(strm: *mut ZStream, source_len: usize) -> usize;
+    pub fn deflateParams(strm: *mut ZStream, level: c_int, strategy: c_int) -> c_int;
+    pub fn deflateSetDictionary(
+        strm: *mut ZStream,
+        dictionary: *const u8,
+        dict_length: c_uint,
+    ) -> c_int;
+    pub fn deflateSetHeader(strm: *mut ZStream, head: *mut GzHeader) -> c_int;
+    pub fn inflateInit2_(
+        strm: *mut ZStream,
+        window_bits: c_int,
+        version: *const c_char,
+        stream_size: c_int,
+    ) -> c_int;
+    pub fn inflate(strm: *mut ZStream, flush: c_int) -> c_int;
+    pub fn inflateEnd(strm: *mut ZStream) -> c_int;
+    pub fn inflateReset(strm: *mut ZStream) -> c_int;
+    pub fn inflateReset2(strm: *mut ZStream, window_bits: c_int) -> c_int;
+    pub fn inflateSetDictionary(
+        strm: *mut ZStream,
+        dictionary: *const u8,
+        dict_length: c_uint,
+    ) -> c_int;
+    pub fn inflateGetHeader(strm: *mut ZStream, head: *mut GzHeader) -> c_int;
+    pub fn adler32_z(adler: c_ulong, buf: *const u8, len: usize) -> c_ulong;
+    pub fn crc32_z(crc: c_ulong, buf: *const u8, len: usize) -> c_ulong;
 }
 
 #[cfg(feature = "tls")]

@@ -344,8 +344,75 @@ fn main() {
         deflate_build.compile("deflate");
     }
 
+    let zlib_dir = root_dir.join("deps").join("zlib");
+    if zlib_dir.exists() {
+        const ZLIB_HEADERS: &[&str] = &[
+            "zlib.h",
+            "zconf.h",
+            "crc32.h",
+            "deflate.h",
+            "gzguts.h",
+            "inffast.h",
+            "inffixed.h",
+            "inflate.h",
+            "inftrees.h",
+            "trees.h",
+            "zutil.h",
+        ];
+        const ZLIB_SRCS: &[&str] = &[
+            "adler32.c",
+            "compress.c",
+            "crc32.c",
+            "deflate.c",
+            "gzclose.c",
+            "gzlib.c",
+            "gzread.c",
+            "gzwrite.c",
+            "inflate.c",
+            "infback.c",
+            "inftrees.c",
+            "inffast.c",
+            "trees.c",
+            "uncompr.c",
+            "zutil.c",
+        ];
+
+        for hdr in ZLIB_HEADERS {
+            println!("cargo:rerun-if-changed={}", zlib_dir.join(hdr).display());
+        }
+
+        let mut zlib_build = cc::Build::new();
+        zlib_build
+            .include(&zlib_dir)
+            .define("NDEBUG", None)
+            .flag_if_supported("-fno-unwind-tables")
+            .flag_if_supported("-fno-asynchronous-unwind-tables")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections")
+            .flag_if_supported("-fvisibility=hidden")
+            .warnings(false)
+            .opt_level(3);
+
+        if is_windows {
+            zlib_build
+                .define("_CRT_SECURE_NO_WARNINGS", None)
+                .define("_CRT_NONSTDC_NO_DEPRECATE", None);
+        } else {
+            zlib_build
+                .define("HAVE_UNISTD_H", "1")
+                .define("HAVE_STDARG_H", "1");
+        }
+
+        for src in ZLIB_SRCS {
+            let src_path = zlib_dir.join(src);
+            println!("cargo:rerun-if-changed={}", src_path.display());
+            zlib_build.file(src_path);
+        }
+        zlib_build.compile("z");
+    }
+
     // Copy compiled static libraries to target/er_native/
-    for name in &["er_http", "usockets", "uv", "boringssl", "brotli", "deflate"] {
+    for name in &["er_http", "usockets", "uv", "boringssl", "brotli", "deflate", "z"] {
         let candidates = [
             format!("{}.lib", name),
             format!("lib{}.a", name),
