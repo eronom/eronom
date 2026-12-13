@@ -1704,6 +1704,7 @@ app.get("/ping", (c) => {
         assert!(dist_dir.join("app/pages/about.html").is_file());
         assert!(dist_dir.join("app/pages/about.html.br").is_file());
         assert!(dist_dir.join("app/pages/about.html.gz").is_file());
+        assert!(dist_dir.join("app/pages/about.html.zst").is_file());
 
         let port = bind_ephemeral_test_port();
         let mut srv = std::process::Command::new(&eronom_bin)
@@ -1722,6 +1723,11 @@ app.get("/ping", (c) => {
         let ssr_br_raw = send_http_raw_with_retry(
             port,
             b"GET /?q=BrotliTest HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
+        );
+        // 1b. Dynamic SSR HTML with Accept-Encoding: gzip, deflate, br, zstd -> prefers zstd
+        let ssr_zst_raw = send_http_raw_with_retry(
+            port,
+            b"GET /?q=ZstdTest HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: close\r\n\r\n",
         );
         // 2. Dynamic SSR HTML with Accept-Encoding: gzip -> falls back to gzip
         let ssr_gz_raw = send_http_raw_with_retry(
@@ -1754,9 +1760,25 @@ app.get("/ping", (c) => {
             );
             send_http_raw_with_retry(port, req.as_bytes())
         });
+        // 6. Static HTML with zstd -> serves exact .zst sidecar bytes + -zst ETag -> 304
+        let about_zst_raw = send_http_raw_with_retry(
+            port,
+            b"GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: close\r\n\r\n",
+        );
+        let about_zst_etag = about_zst_raw
+            .as_ref()
+            .and_then(|r| extract_http_header_value(&split_http_head_and_body(r).0, "etag"));
+        let about_zst_304_raw = about_zst_etag.as_ref().and_then(|tag| {
+            let req = format!(
+                "GET /about HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: zstd\r\nIf-None-Match: {}\r\nConnection: close\r\n\r\n",
+                tag
+            );
+            send_http_raw_with_retry(port, req.as_bytes())
+        });
 
         let expected_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.br")).unwrap();
         let expected_gz_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.gz")).unwrap();
+        let expected_zst_sidecar = std::fs::read(dist_dir.join("app/pages/about.html.zst")).unwrap();
         let expected_plain = std::fs::read(dist_dir.join("app/pages/about.html")).unwrap();
 
         let _ = srv.kill();
@@ -1772,6 +1794,15 @@ app.get("/ping", (c) => {
         )
         .unwrap();
         assert!(ssr_decoded.contains("Hello BrotliTest"), "{}", ssr_decoded);
+
+        let (ssr_zst_head, ssr_zst_body) = split_http_head_and_body(ssr_zst_raw.as_ref().expect("SSR zstd"));
+        assert_eq!(extract_http_header_value(&ssr_zst_head, "content-encoding").as_deref(), Some("zstd"));
+        assert_eq!(extract_http_header_value(&ssr_zst_head, "vary").as_deref(), Some("Accept-Encoding"));
+        let ssr_zst_decoded = String::from_utf8(
+            eronom_net::zstd::decompress(ssr_zst_body, 1024 * 1024).expect("decode SSR zstd"),
+        )
+        .unwrap();
+        assert!(ssr_zst_decoded.contains("Hello ZstdTest"), "{}", ssr_zst_decoded);
 
         let (ssr_gz_head, ssr_gz_body) = split_http_head_and_body(ssr_gz_raw.as_ref().expect("SSR gz"));
         assert_eq!(extract_http_header_value(&ssr_gz_head, "content-encoding").as_deref(), Some("gzip"));
@@ -1814,6 +1845,20 @@ app.get("/ping", (c) => {
 
         let (about_304_head, _) = split_http_head_and_body(about_304_raw.as_ref().expect("static 304"));
         assert!(about_304_head.starts_with("HTTP/1.1 304"));
+
+        let (about_zst_head, about_zst_body) =
+            split_http_head_and_body(about_zst_raw.as_ref().expect("static zstd"));
+        assert_eq!(extract_http_header_value(&about_zst_head, "content-encoding").as_deref(), Some("zstd"));
+        assert_eq!(about_zst_body, expected_zst_sidecar.as_slice());
+        assert!(about_zst_body.len() < expected_plain.len());
+        assert!(about_zst_etag.unwrap().ends_with("-zst\""));
+        let about_zst_decoded =
+            eronom_net::zstd::decompress(about_zst_body, 1024 * 1024).expect("decode static zst");
+        assert_eq!(about_zst_decoded, expected_plain);
+
+        let (about_zst_304_head, _) =
+            split_http_head_and_body(about_zst_304_raw.as_ref().expect("static zst 304"));
+        assert!(about_zst_304_head.starts_with("HTTP/1.1 304"));
     }
 }
 

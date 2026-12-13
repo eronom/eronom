@@ -599,6 +599,7 @@ fn collect_public_static_routes(build_root: &Path, curr: &Path, out: &mut Vec<St
             || rel_str.ends_with(".erm")
             || rel_str.ends_with(".br")
             || rel_str.ends_with(".gz")
+            || rel_str.ends_with(".zst")
         {
             continue;
         }
@@ -1200,6 +1201,14 @@ fn emit_compressed_sidecars(path: &Path) -> anyhow::Result<()> {
         fs::write(Path::new(&gz_os), gz_bytes)?;
     }
 
+    if let Some(zst_bytes) =
+        eronom_net::zstd::compress_if_smaller(&bytes, eronom_net::zstd::ZSTD_MAX_LEVEL)
+    {
+        let mut zst_os = path.as_os_str().to_os_string();
+        zst_os.push(".zst");
+        fs::write(Path::new(&zst_os), zst_bytes)?;
+    }
+
     Ok(())
 }
 
@@ -1228,6 +1237,7 @@ fn precompress_build_dir_recursive(build_root: &Path, curr: &Path) -> anyhow::Re
             || rel_str.ends_with(".erm")
             || rel_str.ends_with(".br")
             || rel_str.ends_with(".gz")
+            || rel_str.ends_with(".zst")
         {
             continue;
         }
@@ -1237,7 +1247,7 @@ fn precompress_build_dir_recursive(build_root: &Path, curr: &Path) -> anyhow::Re
     Ok(())
 }
 
-/// Generates high-ratio `.br` and `.gz` sidecar files alongside built static assets and HTML pages.
+/// Generates high-ratio `.zst`, `.br`, and `.gz` sidecar files alongside built static assets and HTML pages.
 pub fn precompress_build_tree(build_dir: &Path) -> anyhow::Result<()> {
     precompress_build_dir_recursive(build_dir, build_dir)
 }
@@ -1306,8 +1316,10 @@ mod tests {
         );
         let runtime_br = build_dir.join(format!("{}.br", runtime_hashed.trim_start_matches('/')));
         let runtime_gz = build_dir.join(format!("{}.gz", runtime_hashed.trim_start_matches('/')));
+        let runtime_zst = build_dir.join(format!("{}.zst", runtime_hashed.trim_start_matches('/')));
         assert!(runtime_br.exists(), "Expected Brotli sidecar for runtime asset");
         assert!(runtime_gz.exists(), "Expected gzip sidecar for runtime asset");
+        assert!(runtime_zst.exists(), "Expected zstd sidecar for runtime asset");
         let runtime_gz_bytes = fs::read(&runtime_gz).unwrap();
         let runtime_gz_decoded = eronom_net::deflate::gzip_decompress(
             &runtime_gz_bytes,
@@ -1315,12 +1327,28 @@ mod tests {
         )
         .expect("gzip sidecar must roundtrip cleanly");
         assert_eq!(runtime_gz_decoded, runtime_data.as_bytes());
+        let runtime_zst_bytes = fs::read(&runtime_zst).unwrap();
+        let runtime_zst_decoded = eronom_net::zstd::decompress(
+            &runtime_zst_bytes,
+            runtime_data.len() + 64,
+        )
+        .expect("zstd sidecar must roundtrip cleanly");
+        assert_eq!(runtime_zst_decoded, runtime_data.as_bytes());
         assert!(fs::metadata(&runtime_br).unwrap().len() < fs::metadata(&runtime_gz).unwrap().len());
-        assert!(!manifest.keys().any(|k| k.ends_with(".br") || k.ends_with(".gz")));
+        assert!(fs::metadata(&runtime_zst).unwrap().len() < runtime_data.len() as u64);
+        assert!(
+            !manifest
+                .keys()
+                .any(|k| k.ends_with(".br") || k.ends_with(".gz") || k.ends_with(".zst"))
+        );
 
         let mut static_routes = Vec::new();
         collect_public_static_routes(&build_dir, &build_dir, &mut static_routes).unwrap();
-        assert!(!static_routes.iter().any(|r| r.ends_with(".br") || r.ends_with(".gz")));
+        assert!(
+            !static_routes
+                .iter()
+                .any(|r| r.ends_with(".br") || r.ends_with(".gz") || r.ends_with(".zst"))
+        );
 
         let styles_file = build_dir.join(styles_hashed.trim_start_matches('/'));
         assert!(styles_file.exists());
