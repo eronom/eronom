@@ -11,6 +11,7 @@ use eronom_core::value::{MapKey, Value};
 #[cfg(feature = "tls")]
 use crate::ffi;
 use crate::zlib::{FlushMode, StreamFormat, ZLIB_DEFAULT_LEVEL, ZLIB_MAX_LEVEL, ZlibDecoder, ZlibEncoder};
+use crate::zstd::{ZSTD_FAST_LEVEL, ZstdDecoder, ZstdEncoder};
 
 const DEFAULT_MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -180,6 +181,101 @@ pub fn native_decompress_brotli_text(args: Vec<Value>) -> Value {
     decompress_text_value(&args, crate::brotli::decompress)
 }
 
+pub fn native_zstd_version(_args: Vec<Value>) -> Value {
+    let ptr = gc_alloc_string(crate::zstd::zstd_version());
+    Value::string(ptr)
+}
+
+pub fn native_compress_zstd(args: Vec<Value>) -> Value {
+    compress_bytes_value(&args, ZSTD_FAST_LEVEL, 22, crate::zstd::compress)
+}
+
+pub fn native_decompress_zstd(args: Vec<Value>) -> Value {
+    decompress_bytes_value(&args, crate::zstd::decompress)
+}
+
+pub fn native_decompress_zstd_text(args: Vec<Value>) -> Value {
+    decompress_text_value(&args, crate::zstd::decompress)
+}
+
+pub fn native_compress_zstd_with_dict(args: Vec<Value>) -> Value {
+    let (Some(data_val), Some(dict_val)) = (args.first(), args.get(1)) else {
+        return Value::null();
+    };
+    let input = extract_bytes(data_val);
+    let dict = extract_bytes(dict_val);
+    let level = args
+        .get(2)
+        .filter(|v| v.is_number())
+        .map(|v| (v.as_number() as i32).clamp(0, 22))
+        .unwrap_or(ZSTD_FAST_LEVEL);
+    match crate::zstd::compress_with_dict(&input, &dict, level) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+fn decompress_zstd_dict_bytes(args: &[Value]) -> Option<Vec<u8>> {
+    let (Some(data_val), Some(dict_val)) = (args.first(), args.get(1)) else {
+        return None;
+    };
+    let input = extract_bytes(data_val);
+    let dict = extract_bytes(dict_val);
+    let max_bytes = args
+        .get(2)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MAX_DECOMPRESS_BYTES);
+    crate::zstd::decompress_with_dict(&input, &dict, max_bytes)
+}
+
+pub fn native_decompress_zstd_with_dict(args: Vec<Value>) -> Value {
+    match decompress_zstd_dict_bytes(&args) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+pub fn native_decompress_zstd_text_with_dict(args: Vec<Value>) -> Value {
+    match decompress_zstd_dict_bytes(&args) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            Value::string(gc_alloc_string(&text))
+        }
+        None => Value::null(),
+    }
+}
+
+pub fn native_zstd_train_dict(args: Vec<Value>) -> Value {
+    let Some(samples_val) = args.first() else {
+        return Value::null();
+    };
+    if !samples_val.is_array() {
+        return Value::null();
+    }
+    let samples_owned: Vec<Vec<u8>> = unsafe {
+        if let GcData::Array(ref arr) = (*samples_val.as_gc_ptr()).data {
+            arr.iter().map(extract_bytes).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let sample_refs: Vec<&[u8]> = samples_owned.iter().map(Vec::as_slice).collect();
+    let max_dict_bytes = args
+        .get(1)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number())
+        .filter(|n| n.is_finite() && *n >= 256.0)
+        .map(|n| (n as usize).min(1024 * 1024))
+        .unwrap_or(16384);
+    match crate::zstd::train_dictionary(&sample_refs, max_dict_bytes) {
+        Some(dict) => bytes_to_value_array(&dict),
+        None => Value::null(),
+    }
+}
+
 pub fn native_checksum_crc32(args: Vec<Value>) -> Value {
     let Some(first) = args.first() else {
         return Value::number(0.0);
@@ -207,8 +303,10 @@ pub fn native_checksum_adler32(args: Vec<Value>) -> Value {
 }
 
 enum NativeStream {
-    Encoder(ZlibEncoder),
-    Decoder(ZlibDecoder),
+    ZlibEncoder(ZlibEncoder),
+    ZlibDecoder(ZlibDecoder),
+    ZstdEncoder(ZstdEncoder),
+    ZstdDecoder(ZstdDecoder),
 }
 
 struct StreamRegistry {
@@ -351,7 +449,19 @@ pub fn native_stream_create(args: Vec<Value>) -> Value {
                     return Value::null();
                 }
             }
-            NativeStream::Encoder(enc)
+            NativeStream::ZlibEncoder(enc)
+        }
+        "zstd" => {
+            let level = parse_level_arg(&args, ZSTD_FAST_LEVEL, 22);
+            let Some(mut enc) = ZstdEncoder::new(level) else {
+                return Value::null();
+            };
+            if let Some(ref d) = dict {
+                if !enc.set_dictionary(d) {
+                    return Value::null();
+                }
+            }
+            NativeStream::ZstdEncoder(enc)
         }
         "gunzip" | "inflate" | "unzlib" | "auto" => {
             let fmt = match kind {
@@ -372,7 +482,19 @@ pub fn native_stream_create(args: Vec<Value>) -> Value {
                     return Value::null();
                 }
             }
-            NativeStream::Decoder(dec)
+            NativeStream::ZlibDecoder(dec)
+        }
+        "unzstd" => {
+            let max_bytes = parse_max_bytes_arg(&args);
+            let Some(mut dec) = ZstdDecoder::new(max_bytes) else {
+                return Value::null();
+            };
+            if let Some(ref d) = dict {
+                if !dec.set_dictionary(d) {
+                    return Value::null();
+                }
+            }
+            NativeStream::ZstdDecoder(dec)
         }
         _ => return Value::null(),
     };
@@ -394,8 +516,10 @@ fn stream_push_bytes(args: &[Value]) -> Option<Vec<u8>> {
     NATIVE_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
         match reg.slots.get_mut(&id)? {
-            NativeStream::Encoder(enc) => enc.push(&data, flush),
-            NativeStream::Decoder(dec) => dec.push(&data),
+            NativeStream::ZlibEncoder(enc) => enc.push(&data, flush),
+            NativeStream::ZlibDecoder(dec) => dec.push(&data),
+            NativeStream::ZstdEncoder(enc) => enc.push(&data, flush),
+            NativeStream::ZstdDecoder(dec) => dec.push(&data),
         }
     })
 }
@@ -422,8 +546,10 @@ fn stream_finish_bytes(args: &[Value]) -> Option<Vec<u8>> {
     NATIVE_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
         match reg.slots.get_mut(&id)? {
-            NativeStream::Encoder(enc) => enc.finish(),
-            NativeStream::Decoder(dec) => dec.finish(),
+            NativeStream::ZlibEncoder(enc) => enc.finish(),
+            NativeStream::ZlibDecoder(dec) => dec.finish(),
+            NativeStream::ZstdEncoder(enc) => enc.finish(),
+            NativeStream::ZstdDecoder(dec) => dec.finish(),
         }
     })
 }
@@ -453,7 +579,7 @@ pub fn native_stream_reset(args: Vec<Value>) -> Value {
     let ok = NATIVE_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
         match reg.slots.get_mut(&id) {
-            Some(NativeStream::Encoder(enc)) => {
+            Some(NativeStream::ZlibEncoder(enc)) => {
                 if !enc.reset() {
                     return false;
                 }
@@ -463,7 +589,15 @@ pub fn native_stream_reset(args: Vec<Value>) -> Value {
                     true
                 }
             }
-            Some(NativeStream::Decoder(dec)) => dec.reset(dict.as_deref()),
+            Some(NativeStream::ZlibDecoder(dec)) => dec.reset(dict.as_deref()),
+            Some(NativeStream::ZstdEncoder(enc)) => {
+                if let Some(ref d) = dict {
+                    enc.reset_with_dictionary(Some(d))
+                } else {
+                    enc.reset()
+                }
+            }
+            Some(NativeStream::ZstdDecoder(dec)) => dec.reset(dict.as_deref()),
             None => false,
         }
     });
@@ -496,7 +630,7 @@ pub fn native_stream_set_header(args: Vec<Value>) -> Value {
     let ok = NATIVE_STREAMS.with(|reg| {
         let mut reg = reg.borrow_mut();
         match reg.slots.get_mut(&id) {
-            Some(NativeStream::Encoder(enc)) => {
+            Some(NativeStream::ZlibEncoder(enc)) => {
                 enc.set_gzip_header(name.as_deref(), comment.as_deref(), time, text)
             }
             _ => false,
@@ -512,7 +646,7 @@ pub fn native_stream_get_header(args: Vec<Value>) -> Value {
     let hdr_opt = NATIVE_STREAMS.with(|reg| {
         let reg = reg.borrow();
         match reg.slots.get(&id) {
-            Some(NativeStream::Decoder(dec)) => dec.gzip_header(),
+            Some(NativeStream::ZlibDecoder(dec)) => dec.gzip_header(),
             _ => None,
         }
     });
@@ -864,6 +998,14 @@ fn resolve_compress_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
         "Eronom_nativeBrotliCompress" => native_compress_brotli,
         "Eronom_nativeBrotliDecompress" => native_decompress_brotli,
         "Eronom_nativeBrotliDecompressText" => native_decompress_brotli_text,
+        "Eronom_nativeZstdVersion" => native_zstd_version,
+        "Eronom_nativeZstdCompress" => native_compress_zstd,
+        "Eronom_nativeZstdDecompress" => native_decompress_zstd,
+        "Eronom_nativeZstdDecompressText" => native_decompress_zstd_text,
+        "Eronom_nativeZstdCompressWithDict" => native_compress_zstd_with_dict,
+        "Eronom_nativeZstdDecompressWithDict" => native_decompress_zstd_with_dict,
+        "Eronom_nativeZstdDecompressTextWithDict" => native_decompress_zstd_text_with_dict,
+        "Eronom_nativeZstdTrainDict" => native_zstd_train_dict,
         "Eronom_nativeCrc32" => native_checksum_crc32,
         "Eronom_nativeAdler32" => native_checksum_adler32,
         "Eronom_nativeZlibVersion" => native_zlib_version,
@@ -981,6 +1123,14 @@ mod common_tests {
             "Eronom_nativeBrotliCompress",
             "Eronom_nativeBrotliDecompress",
             "Eronom_nativeBrotliDecompressText",
+            "Eronom_nativeZstdVersion",
+            "Eronom_nativeZstdCompress",
+            "Eronom_nativeZstdDecompress",
+            "Eronom_nativeZstdDecompressText",
+            "Eronom_nativeZstdCompressWithDict",
+            "Eronom_nativeZstdDecompressWithDict",
+            "Eronom_nativeZstdDecompressTextWithDict",
+            "Eronom_nativeZstdTrainDict",
             "Eronom_nativeCrc32",
             "Eronom_nativeAdler32",
             "Eronom_nativeZlibVersion",
@@ -1008,6 +1158,7 @@ mod common_tests {
         }
 
         assert_eq!(native_zlib_version(vec![]).as_str(), Some("1.4"));
+        assert_eq!(native_zstd_version(vec![]).as_str(), Some("1.6.0"));
 
         let input = Value::string(gc_alloc_string("hello eronom std/compress!"));
         let gz = native_compress_gzip(vec![input]);
@@ -1025,6 +1176,10 @@ mod common_tests {
         let br = native_compress_brotli(vec![input, Value::number(4.0)]);
         let br_text = native_decompress_brotli_text(vec![br]);
         assert_eq!(br_text.as_str(), Some("hello eronom std/compress!"));
+
+        let zst = native_compress_zstd(vec![input, Value::number(3.0)]);
+        let zst_text = native_decompress_zstd_text(vec![zst]);
+        assert_eq!(zst_text.as_str(), Some("hello eronom std/compress!"));
 
         let crc_input = Value::string(gc_alloc_string("123456789"));
         assert_eq!(native_checksum_crc32(vec![crc_input]).as_number() as u32, 0xCBF4_3926);
@@ -1069,6 +1224,59 @@ mod common_tests {
         assert!(hdr_obj.is_object());
         assert!(native_stream_reset(vec![gz_dec]).as_boolean());
         assert!(native_stream_close(vec![gz_dec]).as_boolean());
+
+        // Zstd trained dictionary + streaming roundtrip
+        let mut sample_arr = get_pooled_vec(64);
+        for i in 0..64 {
+            let s = format!(
+                "{{\"service\":\"eronom\",\"codec\":\"zstd\",\"version\":\"1.6.0\",\"seq\":{i}}}"
+            );
+            sample_arr.push(Value::string(gc_alloc_string(&s)));
+        }
+        let samples_val = Value::array(gc_allocate(GcData::Array(sample_arr)));
+        let trained_dict = native_zstd_train_dict(vec![samples_val, Value::number(1024.0)]);
+        assert!(trained_dict.is_array());
+        let zst_dict_msg = Value::string(gc_alloc_string(
+            "{\"service\":\"eronom\",\"codec\":\"zstd\",\"version\":\"1.6.0\",\"seq\":999}",
+        ));
+        let zst_dict_wire =
+            native_compress_zstd_with_dict(vec![zst_dict_msg, trained_dict, Value::number(6.0)]);
+        assert_eq!(
+            native_decompress_zstd_text_with_dict(vec![zst_dict_wire, trained_dict]).as_str(),
+            Some("{\"service\":\"eronom\",\"codec\":\"zstd\",\"version\":\"1.6.0\",\"seq\":999}")
+        );
+
+        let zst_enc = native_stream_create(vec![
+            Value::string(gc_alloc_string("zstd")),
+            Value::number(3.0),
+            trained_dict,
+        ]);
+        let zp1 = native_stream_push(vec![
+            zst_enc,
+            Value::string(gc_alloc_string("{\"service\":\"eronom\",")),
+        ]);
+        let zp2 = native_stream_push(vec![
+            zst_enc,
+            Value::string(gc_alloc_string("\"codec\":\"zstd\",\"version\":\"1.6.0\"}")),
+        ]);
+        let zp3 = native_stream_finish(vec![zst_enc]);
+        assert!(native_stream_close(vec![zst_enc]).as_boolean());
+
+        let zst_dec = native_stream_create(vec![
+            Value::string(gc_alloc_string("unzstd")),
+            Value::number((1024 * 1024) as f64),
+            trained_dict,
+        ]);
+        let zd1 = native_stream_push_text(vec![zst_dec, zp1]).as_str().unwrap().to_string();
+        let zd2 = native_stream_push_text(vec![zst_dec, zp2]).as_str().unwrap().to_string();
+        let zd3 = native_stream_push_text(vec![zst_dec, zp3]).as_str().unwrap().to_string();
+        let zd4 = native_stream_finish_text(vec![zst_dec]).as_str().unwrap().to_string();
+        assert_eq!(
+            format!("{zd1}{zd2}{zd3}{zd4}"),
+            "{\"service\":\"eronom\",\"codec\":\"zstd\",\"version\":\"1.6.0\"}"
+        );
+        assert!(native_stream_reset(vec![zst_dec]).as_boolean());
+        assert!(native_stream_close(vec![zst_dec]).as_boolean());
     }
 }
 

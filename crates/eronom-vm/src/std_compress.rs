@@ -1,14 +1,17 @@
 pub use eronom_net::natives::{
     native_checksum_adler32, native_checksum_crc32, native_compress_brotli,
     native_compress_deflate, native_compress_deflate_with_dict, native_compress_gzip,
-    native_compress_zlib, native_compress_zlib_with_dict, native_decompress_brotli,
-    native_decompress_brotli_text, native_decompress_deflate, native_decompress_deflate_text,
+    native_compress_zlib, native_compress_zlib_with_dict, native_compress_zstd,
+    native_compress_zstd_with_dict, native_decompress_brotli, native_decompress_brotli_text,
+    native_decompress_deflate, native_decompress_deflate_text,
     native_decompress_deflate_text_with_dict, native_decompress_deflate_with_dict,
     native_decompress_gzip, native_decompress_gzip_text, native_decompress_zlib,
     native_decompress_zlib_text, native_decompress_zlib_text_with_dict,
-    native_decompress_zlib_with_dict, native_stream_close, native_stream_create,
-    native_stream_finish, native_stream_finish_text, native_stream_get_header, native_stream_push,
-    native_stream_push_text, native_stream_reset, native_stream_set_header, native_zlib_version,
+    native_decompress_zlib_with_dict, native_decompress_zstd, native_decompress_zstd_text,
+    native_decompress_zstd_text_with_dict, native_decompress_zstd_with_dict, native_stream_close,
+    native_stream_create, native_stream_finish, native_stream_finish_text,
+    native_stream_get_header, native_stream_push, native_stream_push_text, native_stream_reset,
+    native_stream_set_header, native_zlib_version, native_zstd_train_dict, native_zstd_version,
 };
 
 use super::execute::VM;
@@ -27,6 +30,14 @@ pub fn register_compress_natives(vm: &mut VM) {
     vm.register_global("Eronom_nativeBrotliCompress", Value::native_function(native_compress_brotli));
     vm.register_global("Eronom_nativeBrotliDecompress", Value::native_function(native_decompress_brotli));
     vm.register_global("Eronom_nativeBrotliDecompressText", Value::native_function(native_decompress_brotli_text));
+    vm.register_global("Eronom_nativeZstdVersion", Value::native_function(native_zstd_version));
+    vm.register_global("Eronom_nativeZstdCompress", Value::native_function(native_compress_zstd));
+    vm.register_global("Eronom_nativeZstdDecompress", Value::native_function(native_decompress_zstd));
+    vm.register_global("Eronom_nativeZstdDecompressText", Value::native_function(native_decompress_zstd_text));
+    vm.register_global("Eronom_nativeZstdCompressWithDict", Value::native_function(native_compress_zstd_with_dict));
+    vm.register_global("Eronom_nativeZstdDecompressWithDict", Value::native_function(native_decompress_zstd_with_dict));
+    vm.register_global("Eronom_nativeZstdDecompressTextWithDict", Value::native_function(native_decompress_zstd_text_with_dict));
+    vm.register_global("Eronom_nativeZstdTrainDict", Value::native_function(native_zstd_train_dict));
     vm.register_global("Eronom_nativeCrc32", Value::native_function(native_checksum_crc32));
     vm.register_global("Eronom_nativeAdler32", Value::native_function(native_checksum_adler32));
     vm.register_global("Eronom_nativeZlibVersion", Value::native_function(native_zlib_version));

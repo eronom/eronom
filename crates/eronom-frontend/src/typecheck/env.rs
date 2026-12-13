@@ -347,6 +347,9 @@ impl TypeEnv {
             "Eronom_nativeZlibDecompress",
             "Eronom_nativeBrotliCompress",
             "Eronom_nativeBrotliDecompress",
+            "Eronom_nativeZstdCompress",
+            "Eronom_nativeZstdDecompress",
+            "Eronom_nativeZstdTrainDict",
         ] {
             env.define_var(name.to_string(), compress_fn_ty.clone());
         }
@@ -360,6 +363,7 @@ impl TypeEnv {
             "Eronom_nativeDeflateDecompressText",
             "Eronom_nativeZlibDecompressText",
             "Eronom_nativeBrotliDecompressText",
+            "Eronom_nativeZstdDecompressText",
         ] {
             env.define_var(name.to_string(), decompress_text_ty.clone());
         }
@@ -373,6 +377,8 @@ impl TypeEnv {
             "Eronom_nativeZlibDecompressWithDict",
             "Eronom_nativeDeflateCompressWithDict",
             "Eronom_nativeDeflateDecompressWithDict",
+            "Eronom_nativeZstdCompressWithDict",
+            "Eronom_nativeZstdDecompressWithDict",
         ] {
             env.define_var(name.to_string(), dict_bytes_ty.clone());
         }
@@ -384,12 +390,20 @@ impl TypeEnv {
         for name in [
             "Eronom_nativeZlibDecompressTextWithDict",
             "Eronom_nativeDeflateDecompressTextWithDict",
+            "Eronom_nativeZstdDecompressTextWithDict",
         ] {
             env.define_var(name.to_string(), dict_text_ty.clone());
         }
 
         env.define_var(
             "Eronom_nativeZlibVersion".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(str_ty.clone()),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeZstdVersion".to_string(),
             TypeNode::Function {
                 params: vec![],
                 return_type: Box::new(str_ty.clone()),

@@ -16,6 +16,15 @@ export const brotliCompress = Eronom_nativeBrotliCompress
 export const brotliDecompress = Eronom_nativeBrotliDecompress
 export const brotliDecompressText = Eronom_nativeBrotliDecompressText
 
+export const zstdCompress = Eronom_nativeZstdCompress
+export const zstdDecompress = Eronom_nativeZstdDecompress
+export const zstdDecompressText = Eronom_nativeZstdDecompressText
+export const zstdVersion = Eronom_nativeZstdVersion
+export const zstdCompressWithDict = Eronom_nativeZstdCompressWithDict
+export const zstdDecompressWithDict = Eronom_nativeZstdDecompressWithDict
+export const zstdDecompressTextWithDict = Eronom_nativeZstdDecompressTextWithDict
+export const zstdTrainDict = Eronom_nativeZstdTrainDict
+
 export const crc32 = Eronom_nativeCrc32
 export const adler32 = Eronom_nativeAdler32
 
@@ -89,6 +98,14 @@ export const createUnzlibStream = (maxBytes, dict) => {
   return makeStream("unzlib", maxBytes, dict)
 }
 
+export const createZstdStream = (level, dict) => {
+  return makeStream("zstd", level, dict)
+}
+
+export const createUnzstdStream = (maxBytes, dict) => {
+  return makeStream("unzstd", maxBytes, dict)
+}
+
 export const compress = {
   gzip: gzip,
   gunzip: gunzip,
@@ -102,6 +119,14 @@ export const compress = {
   brotliCompress: brotliCompress,
   brotliDecompress: brotliDecompress,
   brotliDecompressText: brotliDecompressText,
+  zstdCompress: zstdCompress,
+  zstdDecompress: zstdDecompress,
+  zstdDecompressText: zstdDecompressText,
+  zstdVersion: zstdVersion,
+  zstdCompressWithDict: zstdCompressWithDict,
+  zstdDecompressWithDict: zstdDecompressWithDict,
+  zstdDecompressTextWithDict: zstdDecompressTextWithDict,
+  zstdTrainDict: zstdTrainDict,
   crc32: crc32,
   adler32: adler32,
   zlibVersion: zlibVersion,
@@ -116,5 +141,7 @@ export const compress = {
   createDeflateStream: createDeflateStream,
   createInflateStream: createInflateStream,
   createZlibStream: createZlibStream,
-  createUnzlibStream: createUnzlibStream
+  createUnzlibStream: createUnzlibStream,
+  createZstdStream: createZstdStream,
+  createUnzstdStream: createUnzstdStream
 }
