@@ -136,7 +136,25 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
     h_ch.join().unwrap();
     assert_eq!(fetched_ch, plain);
 
-    // 6. Malformed gzip payload must return Err instead of corrupt bytes
+    // 6. Concatenated multi-member gzip stream
+    let p1 = eronom_net::zlib::compress_stream_oneshot(b"part-one-", eronom_net::zlib::StreamFormat::Gzip, 6)
+        .expect("member 1");
+    let p2 = eronom_net::zlib::compress_stream_oneshot(b"part-two", eronom_net::zlib::StreamFormat::Gzip, 9)
+        .expect("member 2");
+    let mut multi_gz = Vec::with_capacity(p1.len() + p2.len());
+    multi_gz.extend_from_slice(&p1);
+    multi_gz.extend_from_slice(&p2);
+    let (port_mgz, _, h_mgz) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "gzip")],
+        &multi_gz,
+    ));
+    let fetched_mgz =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/multi-gz", port_mgz))
+            .expect("fetch multi-member gzip");
+    h_mgz.join().unwrap();
+    assert_eq!(fetched_mgz, "part-one-part-two");
+
+    // 7. Malformed and truncated gzip/deflate payloads must return Err instead of corrupt bytes
     let (port_bad, _, h_bad) = spawn_single_response_server(build_http_response(
         &[("Content-Encoding", "gzip")],
         &[0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff],
@@ -145,4 +163,13 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
         eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/bad", port_bad));
     h_bad.join().unwrap();
     assert!(fetched_bad.is_err(), "expected malformed gzip payload to fail");
+
+    let (port_trunc, _, h_trunc) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "gzip")],
+        &gz_body[..gz_body.len().saturating_sub(4)],
+    ));
+    let fetched_trunc =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/trunc", port_trunc));
+    h_trunc.join().unwrap();
+    assert!(fetched_trunc.is_err(), "expected truncated gzip payload to fail");
 }

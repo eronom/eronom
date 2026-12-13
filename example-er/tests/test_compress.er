@@ -5,6 +5,12 @@ import {
   deflate, inflate, inflateText,
   zlibCompress, zlibDecompress, zlibDecompressText,
   brotliCompress, brotliDecompress, brotliDecompressText,
+  zlibVersion,
+  zlibCompressWithDict, zlibDecompressTextWithDict,
+  deflateWithDict, inflateTextWithDict,
+  createGzipStream, createGunzipStream,
+  createDeflateStream, createInflateStream,
+  createZlibStream, createUnzlibStream,
   crc32, adler32, compress
 } from "std/compress"
 
@@ -33,6 +39,56 @@ describe("std/compress Module", () => {
     const br = brotliCompress(payload, 4)
     assertEqual(brotliDecompress(br).length, payload.length, "brotli raw length matches")
     assertEqual(brotliDecompressText(br), payload, "brotliDecompressText restores original string")
+  })
+
+  test("zlib 1.4 streaming, gzip headers, and dictionary roundtrip", () => {
+    assertEqual(zlibVersion(), "1.4", "vendored zlib reports version 1.4")
+
+    const dict = "service=eronom;format="
+    const msg = "service=eronom;format=json;ok=true"
+    const zDict = zlibCompressWithDict(msg, dict, 6)
+    assertEqual(zlibDecompressTextWithDict(zDict, dict), msg, "zlib dictionary roundtrip")
+    const dDict = deflateWithDict(msg, dict, 6)
+    assertEqual(inflateTextWithDict(dDict, dict), msg, "raw deflate dictionary roundtrip")
+
+    const gEnc = createGzipStream(6)
+    assertTrue(gEnc.setHeader({ name: "sample.txt", comment: "eronom-gz", time: 1700000000, text: true }), "set gzip header")
+    const c1 = gEnc.push("Hello streaming ")
+    const c2 = gEnc.push("zlib 1.4!")
+    const c3 = gEnc.finish()
+    assertTrue(gEnc.close(), "close gzip encoder stream")
+
+    const gDec = createGunzipStream()
+    const out1 = gDec.pushText(c1)
+    const out2 = gDec.pushText(c2)
+    const out3 = gDec.pushText(c3)
+    const out4 = gDec.finishText()
+    assertEqual(out1 + out2 + out3 + out4, "Hello streaming zlib 1.4!", "streaming gzip roundtrip")
+    const hdr = gDec.getHeader()
+    assertTrue(hdr != null && hdr.name == "sample.txt" && hdr.comment == "eronom-gz", "gzip header metadata decoded")
+    assertTrue(gDec.close(), "close gzip decoder stream")
+
+    const zEnc = createZlibStream(6)
+    const z1 = zEnc.push("part-A-")
+    const z2 = zEnc.push("part-B")
+    const z3 = zEnc.finish()
+    zEnc.close()
+
+    const zDec = createUnzlibStream()
+    const zo = zDec.pushText(z1) + zDec.pushText(z2) + zDec.pushText(z3) + zDec.finishText()
+    zDec.close()
+    assertEqual(zo, "part-A-part-B", "streaming zlib roundtrip")
+
+    const dEnc = createDeflateStream(6)
+    const df1 = dEnc.push("raw-A-")
+    const df2 = dEnc.push("raw-B")
+    const df3 = dEnc.finish()
+    dEnc.close()
+
+    const dDec = createInflateStream()
+    const dfo = dDec.pushText(df1) + dDec.pushText(df2) + dDec.pushText(df3) + dDec.finishText()
+    dDec.close()
+    assertEqual(dfo, "raw-A-raw-B", "streaming raw deflate roundtrip")
   })
 
   test("crc32, adler32, and malformed rejection", () => {

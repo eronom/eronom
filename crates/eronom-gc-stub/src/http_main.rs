@@ -1157,7 +1157,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_aot_body_compression, slice_shell_closing_tags};
+    use super::{apply_aot_body_compression, prepare_streaming_compression, slice_shell_closing_tags};
+    use eronom_net::zlib::FlushMode;
 
     #[test]
     fn test_slice_shell_closing_tags_splits_case_insensitive_end() {
@@ -1212,5 +1213,55 @@ mod tests {
         apply_aot_body_compression(None, &mut hdrs_id, &mut body_id);
         assert!(!hdrs_id.iter().any(|(k, _)| k == "content-encoding"));
         assert_eq!(body_id, payload);
+    }
+
+    #[test]
+    fn test_prepare_streaming_compression_roundtrip_gzip_and_deflate() {
+        let chunks = [
+            b"<section>Streaming chunk 1 repeated text. </section>".as_slice(),
+            b"<section>Streaming chunk 2 repeated text. </section>".as_slice(),
+            b"<section>Streaming chunk 3 repeated text. </section>".as_slice(),
+        ];
+        let full: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+
+        let mut hdrs_gz = vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())];
+        let mut enc_gz = prepare_streaming_compression(
+            200,
+            false,
+            "text/html; charset=utf-8",
+            Some("gzip, deflate, br"),
+            &mut hdrs_gz,
+        )
+        .expect("gzip stream encoder");
+        assert!(hdrs_gz.iter().any(|(k, v)| k == "content-encoding" && v == "gzip"));
+        let mut wire_gz = Vec::new();
+        for c in chunks {
+            wire_gz.extend_from_slice(&enc_gz.push(c, FlushMode::Sync).unwrap());
+        }
+        wire_gz.extend_from_slice(&enc_gz.finish().unwrap());
+        assert_eq!(
+            eronom_net::deflate::gzip_decompress(&wire_gz, full.len() + 64).as_deref(),
+            Some(full.as_slice())
+        );
+
+        let mut hdrs_df = vec![("content-type".to_string(), "text/plain".to_string())];
+        let mut enc_df = prepare_streaming_compression(
+            200,
+            false,
+            "text/plain",
+            Some("deflate"),
+            &mut hdrs_df,
+        )
+        .expect("deflate stream encoder");
+        assert!(hdrs_df.iter().any(|(k, v)| k == "content-encoding" && v == "deflate"));
+        let mut wire_df = Vec::new();
+        for c in chunks {
+            wire_df.extend_from_slice(&enc_df.push(c, FlushMode::Sync).unwrap());
+        }
+        wire_df.extend_from_slice(&enc_df.finish().unwrap());
+        assert_eq!(
+            eronom_net::deflate::zlib_decompress(&wire_df, full.len() + 64).as_deref(),
+            Some(full.as_slice())
+        );
     }
 }

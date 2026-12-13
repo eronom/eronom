@@ -983,6 +983,22 @@ mod common_tests {
             "Eronom_nativeBrotliDecompressText",
             "Eronom_nativeCrc32",
             "Eronom_nativeAdler32",
+            "Eronom_nativeZlibVersion",
+            "Eronom_nativeZlibCompressWithDict",
+            "Eronom_nativeZlibDecompressWithDict",
+            "Eronom_nativeZlibDecompressTextWithDict",
+            "Eronom_nativeDeflateCompressWithDict",
+            "Eronom_nativeDeflateDecompressWithDict",
+            "Eronom_nativeDeflateDecompressTextWithDict",
+            "Eronom_nativeStreamCreate",
+            "Eronom_nativeStreamPush",
+            "Eronom_nativeStreamPushText",
+            "Eronom_nativeStreamFinish",
+            "Eronom_nativeStreamFinishText",
+            "Eronom_nativeStreamReset",
+            "Eronom_nativeStreamClose",
+            "Eronom_nativeStreamSetHeader",
+            "Eronom_nativeStreamGetHeader",
         ] {
             assert!(is_compress_stdlib_global(name), "expected compress global: {name}");
             assert!(
@@ -990,6 +1006,8 @@ mod common_tests {
                 "expected resolved compress global: {name}"
             );
         }
+
+        assert_eq!(native_zlib_version(vec![]).as_str(), Some("1.4"));
 
         let input = Value::string(gc_alloc_string("hello eronom std/compress!"));
         let gz = native_compress_gzip(vec![input]);
@@ -1012,6 +1030,45 @@ mod common_tests {
         assert_eq!(native_checksum_crc32(vec![crc_input]).as_number() as u32, 0xCBF4_3926);
         let adler_input = Value::string(gc_alloc_string("Wikipedia"));
         assert_eq!(native_checksum_adler32(vec![adler_input]).as_number() as u32, 0x11E6_0398);
+
+        // Stateful streaming + gzip header + dictionary native roundtrips
+        let dict = Value::string(gc_alloc_string("{\"service\":\"eronom\","));
+        let dict_payload = Value::string(gc_alloc_string("{\"service\":\"eronom\",\"zlib\":\"1.4\"}"));
+        let z_dict = native_compress_zlib_with_dict(vec![dict_payload, dict]);
+        assert_eq!(
+            native_decompress_zlib_text_with_dict(vec![z_dict, dict]).as_str(),
+            Some("{\"service\":\"eronom\",\"zlib\":\"1.4\"}")
+        );
+        let d_dict = native_compress_deflate_with_dict(vec![dict_payload, dict]);
+        assert_eq!(
+            native_decompress_deflate_text_with_dict(vec![d_dict, dict]).as_str(),
+            Some("{\"service\":\"eronom\",\"zlib\":\"1.4\"}")
+        );
+
+        let gz_enc = native_stream_create(vec![Value::string(gc_alloc_string("gzip")), Value::number(6.0)]);
+        assert!(native_stream_set_header(vec![
+            gz_enc,
+            Value::string(gc_alloc_string("notes.txt")),
+            Value::string(gc_alloc_string("stream-meta")),
+            Value::number(1700000100.0),
+            Value::boolean(true),
+        ])
+        .as_boolean());
+        let p1 = native_stream_push(vec![gz_enc, Value::string(gc_alloc_string("chunk one "))]);
+        let p2 = native_stream_push(vec![gz_enc, Value::string(gc_alloc_string("chunk two"))]);
+        let p3 = native_stream_finish(vec![gz_enc]);
+        assert!(native_stream_close(vec![gz_enc]).as_boolean());
+
+        let gz_dec = native_stream_create(vec![Value::string(gc_alloc_string("gunzip"))]);
+        let d1 = native_stream_push_text(vec![gz_dec, p1]).as_str().unwrap().to_string();
+        let d2 = native_stream_push_text(vec![gz_dec, p2]).as_str().unwrap().to_string();
+        let d3 = native_stream_push_text(vec![gz_dec, p3]).as_str().unwrap().to_string();
+        let d4 = native_stream_finish_text(vec![gz_dec]).as_str().unwrap().to_string();
+        assert_eq!(format!("{d1}{d2}{d3}{d4}"), "chunk one chunk two");
+        let hdr_obj = native_stream_get_header(vec![gz_dec]);
+        assert!(hdr_obj.is_object());
+        assert!(native_stream_reset(vec![gz_dec]).as_boolean());
+        assert!(native_stream_close(vec![gz_dec]).as_boolean());
     }
 }
 

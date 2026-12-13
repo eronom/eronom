@@ -340,4 +340,57 @@ mod tests {
             "\"123-456\""
         );
     }
+
+    #[test]
+    fn test_negotiate_streaming_and_prepare_compression() {
+        assert_eq!(
+            negotiate_streaming_content_encoding(Some("gzip, deflate, br")),
+            ContentEncoding::Gzip
+        );
+        assert_eq!(
+            negotiate_streaming_content_encoding(Some("br;q=1.0, deflate;q=0.9, gzip;q=0.5")),
+            ContentEncoding::Deflate
+        );
+        assert_eq!(
+            negotiate_streaming_content_encoding(Some("br, gzip;q=0, deflate;q=0")),
+            ContentEncoding::Identity
+        );
+
+        let mut hdrs = vec![
+            ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+            ("content-length".to_string(), "999".to_string()),
+        ];
+        let enc = prepare_streaming_compression(
+            200,
+            false,
+            "text/html; charset=utf-8",
+            Some("gzip, deflate, br"),
+            &mut hdrs,
+        );
+        assert!(enc.is_some());
+        assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
+        assert!(hdrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("vary") && v == "Accept-Encoding"));
+        assert!(!hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+
+        let mut head_hdrs = vec![("content-type".to_string(), "text/plain".to_string())];
+        assert!(
+            prepare_streaming_compression(200, true, "text/plain", Some("gzip"), &mut head_hdrs)
+                .is_none()
+        );
+
+        let mut no_tx_hdrs = vec![
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("cache-control".to_string(), "no-transform".to_string()),
+        ];
+        assert!(
+            prepare_streaming_compression(200, false, "text/plain", Some("gzip"), &mut no_tx_hdrs)
+                .is_none()
+        );
+
+        let mut png_hdrs = vec![("content-type".to_string(), "image/png".to_string())];
+        assert!(
+            prepare_streaming_compression(200, false, "image/png", Some("gzip"), &mut png_hdrs)
+                .is_none()
+        );
+    }
 }
