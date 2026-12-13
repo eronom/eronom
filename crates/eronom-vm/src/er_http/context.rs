@@ -678,7 +678,7 @@ fn ensure_vm_stream_started(status_opt: Option<u16>, content_type_opt: Option<&s
     if res_ptr.is_null() {
         return None;
     }
-    let (already_started, already_ended, status_code, headers, cookies) = ACTIVE_RESPONSE_STATE.with(|state| {
+    let (already_started, already_ended, status_code, mut headers, cookies) = ACTIVE_RESPONSE_STATE.with(|state| {
         let mut s = state.borrow_mut();
         if s.stream_ended || (s.finished && !s.stream_started) {
             return (s.stream_started, true, 200, Vec::new(), Vec::new());
@@ -712,18 +712,70 @@ fn ensure_vm_stream_started(status_opt: Option<u16>, content_type_opt: Option<&s
     }
     let default_ct = content_type_opt
         .filter(|s| !s.is_empty())
-        .or(Some("text/html; charset=utf-8"));
+        .unwrap_or("text/html; charset=utf-8");
+    let is_head = ACTIVE_REQUEST_METHOD.with(|m| m.borrow().eq_ignore_ascii_case("HEAD"));
+    let accept_encoding = ACTIVE_REQUEST_HEADERS.with(|h| h.borrow().get("accept-encoding").cloned());
+    let stream_enc = eronom_net::http_encoding::prepare_streaming_compression(
+        status_code,
+        is_head,
+        default_ct,
+        accept_encoding.as_deref(),
+        &mut headers,
+    );
+    ACTIVE_STREAM_ENCODER.with(|enc| {
+        *enc.borrow_mut() = stream_enc;
+    });
     unsafe {
         write_response_status_and_headers(
             res_ptr,
             status_code,
-            default_ct,
+            Some(default_ct),
             &headers,
             &cookies,
             true,
         );
     }
     Some(res_ptr)
+}
+
+fn write_vm_stream_chunk(res_ptr: *mut c_void, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let compressed = ACTIVE_STREAM_ENCODER.with(|enc| {
+        enc.borrow_mut()
+            .as_mut()
+            .and_then(|e| e.push(bytes, eronom_net::zlib::FlushMode::Sync))
+    });
+    let payload: &[u8] = compressed.as_deref().unwrap_or(bytes);
+    if payload.is_empty() {
+        return true;
+    }
+    unsafe { er_http_response_write(res_ptr, payload.as_ptr() as *const c_char, payload.len()) }
+}
+
+fn finish_vm_stream(res_ptr: *mut c_void, tail_bytes: &[u8]) -> bool {
+    let enc_opt = ACTIVE_STREAM_ENCODER.with(|enc| enc.borrow_mut().take());
+    if let Some(mut enc) = enc_opt {
+        let final_payload = enc
+            .push(tail_bytes, eronom_net::zlib::FlushMode::Finish)
+            .unwrap_or_default();
+        unsafe {
+            er_http_response_end(
+                res_ptr,
+                final_payload.as_ptr() as *const c_char,
+                final_payload.len(),
+            )
+        }
+    } else {
+        unsafe {
+            er_http_response_end(
+                res_ptr,
+                tail_bytes.as_ptr() as *const c_char,
+                tail_bytes.len(),
+            )
+        }
+    }
 }
 
 pub fn native_context_stream_start(args: Vec<Value>) -> Value {
@@ -754,11 +806,7 @@ pub fn native_context_stream_write(args: Vec<Value>) -> Value {
         return Value::boolean(true);
     };
     let bytes = value_as_bytes(chunk_val);
-    if bytes.is_empty() {
-        return Value::boolean(true);
-    }
-    let ok = unsafe { er_http_response_write(res_ptr, bytes.as_ptr() as *const c_char, bytes.len()) };
-    Value::boolean(ok)
+    Value::boolean(write_vm_stream_chunk(res_ptr, &bytes))
 }
 
 pub fn native_context_stream_shell(args: Vec<Value>) -> Value {
@@ -776,9 +824,7 @@ pub fn native_context_stream_shell(args: Vec<Value>) -> Value {
     };
     let (prefix, tail) = slice_shell_closing_tags(&bytes);
     if let Some(res_ptr) = ensure_vm_stream_started(None, Some("text/html; charset=utf-8")) {
-        if !prefix.is_empty() {
-            let _ = unsafe { er_http_response_write(res_ptr, prefix.as_ptr() as *const c_char, prefix.len()) };
-        }
+        let _ = write_vm_stream_chunk(res_ptr, prefix);
     }
     let tail_str = std::str::from_utf8(tail).unwrap_or("</body></html>");
     Value::string(get_or_create_string(tail_str))
@@ -789,7 +835,7 @@ pub fn native_context_stream_end(args: Vec<Value>) -> Value {
         return Value::boolean(false);
     };
     let bytes = args.first().copied().map(value_as_bytes).unwrap_or_default();
-    let ok = unsafe { er_http_response_end(res_ptr, bytes.as_ptr() as *const c_char, bytes.len()) };
+    let ok = finish_vm_stream(res_ptr, &bytes);
     ACTIVE_RESPONSE_STATE.with(|state| {
         let mut s = state.borrow_mut();
         s.stream_ended = true;
@@ -813,9 +859,7 @@ pub fn finalize_vm_stream_if_needed(res_ptr: *mut c_void) {
         }
     });
     if should_end {
-        unsafe {
-            er_http_response_end(res_ptr, b"".as_ptr() as *const c_char, 0);
-        }
+        let _ = finish_vm_stream(res_ptr, b"");
     }
 }
 

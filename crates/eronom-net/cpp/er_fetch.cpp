@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <limits>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -22,7 +23,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509.h>
-#include <libdeflate.h>
+#include <zlib.h>
 #include <brotli/decode.h>
 
 namespace {
@@ -149,106 +150,97 @@ static std::string extract_content_encoding(const std::string& headers_lower) {
     return std::string();
 }
 
-enum class DeflateWrapKind {
-    Gzip,
-    Zlib,
-    RawDeflate,
-};
-
-static bool libdeflate_decompress_bounded(
-    struct libdeflate_decompressor* decomp,
-    const uint8_t* in_data,
-    size_t in_len,
-    DeflateWrapKind kind,
-    size_t initial_cap,
-    size_t max_bytes,
-    std::string& out_data,
-    size_t* out_consumed
+static bool zlib_inflate_streaming(
+    const std::string& input,
+    int window_bits,
+    bool allow_multi_member,
+    std::string& out
 ) {
-    size_t cap = std::min(max_bytes, std::max<size_t>(initial_cap, 64));
-    std::vector<uint8_t> buf(cap);
-    while (true) {
-        size_t actual_in = in_len;
-        size_t actual_out = 0;
-        enum libdeflate_result res = LIBDEFLATE_BAD_DATA;
-        if (kind == DeflateWrapKind::Gzip) {
-            res = libdeflate_gzip_decompress_ex(
-                decomp, in_data, in_len, buf.data(), buf.size(), &actual_in, &actual_out);
-        } else if (kind == DeflateWrapKind::Zlib) {
-            res = libdeflate_zlib_decompress(
-                decomp, in_data, in_len, buf.data(), buf.size(), &actual_out);
-        } else {
-            res = libdeflate_deflate_decompress(
-                decomp, in_data, in_len, buf.data(), buf.size(), &actual_out);
-        }
-        if (res == LIBDEFLATE_SUCCESS) {
-            out_data.append(reinterpret_cast<const char*>(buf.data()), actual_out);
-            if (out_consumed) *out_consumed = actual_in;
-            return true;
-        }
-        if (res == LIBDEFLATE_INSUFFICIENT_SPACE && cap < max_bytes) {
-            size_t next_cap = (cap > max_bytes / 2) ? max_bytes : (cap * 2);
-            if (next_cap <= cap) return false;
-            cap = next_cap;
-            buf.resize(cap);
-            continue;
-        }
+    if (input.empty()) return false;
+    z_stream zs{};
+    if (inflateInit2(&zs, window_bits) != Z_OK) {
         return false;
     }
+
+    out.clear();
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
+    size_t offset = 0;
+    bool ok = true;
+    bool member_ended = false;
+    uint8_t chunk[16384];
+    constexpr size_t kMaxStep = static_cast<size_t>(std::numeric_limits<uInt>::max());
+
+    while (offset < input.size()) {
+        size_t step = std::min(input.size() - offset, kMaxStep);
+        if (member_ended) {
+            if (!allow_multi_member || inflateReset(&zs) != Z_OK) {
+                ok = false;
+                break;
+            }
+            member_ended = false;
+        }
+
+        zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(raw + offset));
+        zs.avail_in = static_cast<uInt>(step);
+        offset += step;
+
+        while (true) {
+            zs.next_out = chunk;
+            zs.avail_out = static_cast<uInt>(sizeof(chunk));
+            int rc = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = sizeof(chunk) - static_cast<size_t>(zs.avail_out);
+            if (produced > ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size()) {
+                ok = false;
+                break;
+            }
+            if (produced > 0) {
+                out.append(reinterpret_cast<const char*>(chunk), produced);
+            }
+
+            if (rc == Z_STREAM_END) {
+                member_ended = true;
+                if (zs.avail_in > 0) {
+                    if (!allow_multi_member || inflateReset(&zs) != Z_OK) {
+                        ok = false;
+                        break;
+                    }
+                    member_ended = false;
+                    continue;
+                }
+                break;
+            }
+            if (rc == Z_DATA_ERROR || rc == Z_MEM_ERROR || rc == Z_STREAM_ERROR ||
+                rc == Z_VERSION_ERROR || rc == Z_NEED_DICT) {
+                ok = false;
+                break;
+            }
+            if (rc == Z_BUF_ERROR && zs.avail_in == 0 && produced == 0) {
+                break;
+            }
+            if (zs.avail_out > 0 && zs.avail_in == 0) {
+                break;
+            }
+        }
+
+        if (!ok) {
+            break;
+        }
+    }
+
+    inflateEnd(&zs);
+    return ok && member_ended;
 }
 
 static bool decompress_gzip_body(const std::string& input, std::string& out) {
-    if (input.empty()) return false;
-    struct libdeflate_decompressor* decomp = libdeflate_alloc_decompressor();
-    if (!decomp) return false;
-
-    out.clear();
-    size_t offset = 0;
-    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
-    bool ok = true;
-    while (offset < input.size()) {
-        size_t rem = input.size() - offset;
-        size_t budget = ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size();
-        size_t hint = std::min(budget, std::max<size_t>(64, rem * 4));
-        if (rem >= 18) {
-            uint32_t isize = static_cast<uint32_t>(raw[offset + rem - 4])
-                | (static_cast<uint32_t>(raw[offset + rem - 3]) << 8)
-                | (static_cast<uint32_t>(raw[offset + rem - 2]) << 16)
-                | (static_cast<uint32_t>(raw[offset + rem - 1]) << 24);
-            if (isize > 0) {
-                hint = std::min<size_t>(budget, isize);
-            }
-        }
-        size_t consumed = 0;
-        if (!libdeflate_decompress_bounded(
-                decomp, raw + offset, rem, DeflateWrapKind::Gzip, hint, budget, out, &consumed) ||
-            consumed == 0) {
-            ok = false;
-            break;
-        }
-        offset += consumed;
-    }
-    libdeflate_free_decompressor(decomp);
-    return ok;
+    return zlib_inflate_streaming(input, 15 + 16, true, out);
 }
 
 static bool decompress_deflate_body(const std::string& input, std::string& out) {
-    if (input.empty()) return false;
-    struct libdeflate_decompressor* decomp = libdeflate_alloc_decompressor();
-    if (!decomp) return false;
-
-    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
-    size_t hint = std::min(ER_FETCH_MAX_DECOMPRESSED_BYTES, std::max<size_t>(64, input.size() * 4));
-    out.clear();
-    bool ok = libdeflate_decompress_bounded(
-        decomp, raw, input.size(), DeflateWrapKind::Zlib, hint, ER_FETCH_MAX_DECOMPRESSED_BYTES, out, nullptr);
-    if (!ok) {
-        out.clear();
-        ok = libdeflate_decompress_bounded(
-            decomp, raw, input.size(), DeflateWrapKind::RawDeflate, hint, ER_FETCH_MAX_DECOMPRESSED_BYTES, out, nullptr);
+    if (zlib_inflate_streaming(input, 15, false, out)) {
+        return true;
     }
-    libdeflate_free_decompressor(decomp);
-    return ok;
+    out.clear();
+    return zlib_inflate_streaming(input, -15, false, out);
 }
 
 static bool decompress_brotli_body(const std::string& input, std::string& out) {

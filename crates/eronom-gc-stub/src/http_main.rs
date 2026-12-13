@@ -15,8 +15,11 @@ use eronom_core::gc::{GcData, get_or_create_string, get_pooled_map, gc_allocate}
 use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
-use eronom_net::http_encoding::{ContentEncoding, is_compressible_mime, negotiate_content_encoding};
+use eronom_net::http_encoding::{
+    ContentEncoding, is_compressible_mime, negotiate_content_encoding, prepare_streaming_compression,
+};
 use eronom_net::natives::resolve_net_stdlib_global;
+use eronom_net::zlib::{FlushMode, ZlibEncoder};
 use eronom_net::{
     er_clif_aot_begin_stream, er_clif_aot_end_stream, er_clif_aot_serve, er_clif_aot_write_chunk,
     er_clif_aot_write_response, er_http_create_timer,
@@ -27,6 +30,7 @@ static GLOBAL: eronom_core::alloc::MiMalloc = eronom_core::alloc::MiMalloc;
 
 #[derive(Default)]
 struct AotRequestSnapshot {
+    method: String,
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
     query: Vec<(String, String)>,
@@ -42,6 +46,7 @@ struct AotResponseState {
     stream_started: bool,
     stream_ended: bool,
     res_token: usize,
+    stream_encoder: Option<ZlibEncoder>,
 }
 
 impl AotResponseState {
@@ -54,6 +59,7 @@ impl AotResponseState {
         self.stream_started = false;
         self.stream_ended = false;
         self.res_token = 0;
+        self.stream_encoder = None;
     }
 }
 
@@ -439,6 +445,16 @@ fn native_context_serve_static(args: Vec<Value>) -> Value {
 }
 
 fn ensure_aot_stream_started(status_opt: Option<i32>, content_type_opt: Option<&str>) -> Option<*mut c_void> {
+    let (is_head, accept_encoding) = ACTIVE_AOT_REQ.with(|req| {
+        let r = req.borrow();
+        let ae = r
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.clone());
+        (r.method.eq_ignore_ascii_case("HEAD"), ae)
+    });
     let (already_started, already_ended, token_ptr, status, header_pairs) = ACTIVE_AOT_RESP.with(|r| {
         let mut resp = r.borrow_mut();
         if resp.stream_ended || (resp.finished && !resp.stream_started) {
@@ -450,14 +466,20 @@ fn ensure_aot_stream_started(status_opt: Option<i32>, content_type_opt: Option<&
         if let Some(st) = status_opt {
             resp.status = Some(st);
         }
-        if let Some(ct) = content_type_opt {
-            if !ct.is_empty() && !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-                resp.headers.push(("content-type".to_string(), ct.to_string()));
-            }
-        } else if !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
-            resp.headers.push(("content-type".to_string(), "text/html; charset=utf-8".to_string()));
+        let default_ct = content_type_opt
+            .filter(|s| !s.is_empty())
+            .unwrap_or("text/html; charset=utf-8");
+        if !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            resp.headers.push(("content-type".to_string(), default_ct.to_string()));
         }
         let st = resp.status.unwrap_or(200);
+        resp.stream_encoder = prepare_streaming_compression(
+            st as u16,
+            is_head,
+            default_ct,
+            accept_encoding.as_deref(),
+            &mut resp.headers,
+        );
         let hdrs = resp.headers.clone();
         let tok = resp.res_token as *mut c_void;
         resp.stream_started = true;
@@ -540,6 +562,39 @@ fn native_context_stream_start(args: Vec<Value>) -> Value {
     Value::boolean(ok)
 }
 
+fn write_aot_stream_chunk(tok: *mut c_void, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let compressed = ACTIVE_AOT_RESP.with(|r| {
+        r.borrow_mut()
+            .stream_encoder
+            .as_mut()
+            .and_then(|enc| enc.push(bytes, FlushMode::Sync))
+    });
+    let payload: &[u8] = compressed.as_deref().unwrap_or(bytes);
+    if payload.is_empty() {
+        return true;
+    }
+    unsafe { er_clif_aot_write_chunk(tok, payload.as_ptr() as *const c_char, payload.len()) }
+}
+
+fn finish_aot_stream(tok: *mut c_void, tail_bytes: &[u8]) -> bool {
+    let enc_opt = ACTIVE_AOT_RESP.with(|r| r.borrow_mut().stream_encoder.take());
+    if let Some(mut enc) = enc_opt {
+        let final_payload = enc.push(tail_bytes, FlushMode::Finish).unwrap_or_default();
+        unsafe {
+            er_clif_aot_end_stream(
+                tok,
+                final_payload.as_ptr() as *const c_char,
+                final_payload.len(),
+            )
+        }
+    } else {
+        unsafe { er_clif_aot_end_stream(tok, tail_bytes.as_ptr() as *const c_char, tail_bytes.len()) }
+    }
+}
+
 fn native_context_stream_write(args: Vec<Value>) -> Value {
     let Some(tok) = ensure_aot_stream_started(None, None) else {
         return Value::boolean(false);
@@ -548,11 +603,7 @@ fn native_context_stream_write(args: Vec<Value>) -> Value {
         return Value::boolean(true);
     };
     let bytes = value_as_bytes(chunk_val);
-    if bytes.is_empty() {
-        return Value::boolean(true);
-    }
-    let ok = unsafe { er_clif_aot_write_chunk(tok, bytes.as_ptr() as *const c_char, bytes.len()) };
-    Value::boolean(ok)
+    Value::boolean(write_aot_stream_chunk(tok, &bytes))
 }
 
 fn native_context_stream_shell(args: Vec<Value>) -> Value {
@@ -567,9 +618,7 @@ fn native_context_stream_shell(args: Vec<Value>) -> Value {
     };
     let (prefix, tail) = slice_shell_closing_tags(&bytes);
     if let Some(tok) = ensure_aot_stream_started(None, Some("text/html; charset=utf-8")) {
-        if !prefix.is_empty() {
-            let _ = unsafe { er_clif_aot_write_chunk(tok, prefix.as_ptr() as *const c_char, prefix.len()) };
-        }
+        let _ = write_aot_stream_chunk(tok, prefix);
     }
     let tail_str = std::str::from_utf8(tail).unwrap_or("</body></html>");
     Value::string(get_or_create_string(tail_str))
@@ -580,7 +629,7 @@ fn native_context_stream_end(args: Vec<Value>) -> Value {
         return Value::boolean(false);
     };
     let bytes = args.first().copied().map(value_as_bytes).unwrap_or_default();
-    let ok = unsafe { er_clif_aot_end_stream(tok, bytes.as_ptr() as *const c_char, bytes.len()) };
+    let ok = finish_aot_stream(tok, &bytes);
     ACTIVE_AOT_RESP.with(|r| {
         let mut resp = r.borrow_mut();
         resp.stream_ended = true;
@@ -641,7 +690,10 @@ fn build_request_context(
     headers_raw: &str,
     body: &str,
 ) -> u64 {
-    let mut snap = AotRequestSnapshot::default();
+    let mut snap = AotRequestSnapshot {
+        method: method.to_string(),
+        ..Default::default()
+    };
 
     let mut ctx_roots = [Value::null().0; 6];
     er_aot_push_roots(ctx_roots.as_ptr(), ctx_roots.len());
@@ -889,9 +941,7 @@ extern "C" fn aot_http_request_handler(
     });
     if stream_started {
         if !stream_ended && stream_tok != 0 {
-            unsafe {
-                er_clif_aot_end_stream(stream_tok as *mut c_void, std::ptr::null(), 0);
-            }
+            let _ = finish_aot_stream(stream_tok as *mut c_void, b"");
         }
         ACTIVE_AOT_RESP.with(|r| r.borrow_mut().reset());
         er_aot_pop_roots();
