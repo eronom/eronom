@@ -3,6 +3,8 @@
 /// Selected HTTP response content-coding negotiated from a client `Accept-Encoding` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEncoding {
+    /// Zstandard (`Content-Encoding: zstd`)
+    Zstd,
     /// Brotli (`Content-Encoding: br`)
     Br,
     /// Gzip (`Content-Encoding: gzip`)
@@ -13,10 +15,35 @@ pub enum ContentEncoding {
     Identity,
 }
 
+/// Unified stateful streaming encoder for incremental chunked HTTP compression (`zstd`, `gzip`, `deflate`).
+pub enum StreamEncoder {
+    Zlib(crate::zlib::ZlibEncoder),
+    Zstd(crate::zstd::ZstdEncoder),
+}
+
+impl StreamEncoder {
+    /// Feeds `input` into the active stream compressor using `flush` and returns emitted bytes.
+    pub fn push(&mut self, input: &[u8], flush: crate::zlib::FlushMode) -> Option<Vec<u8>> {
+        match self {
+            Self::Zlib(enc) => enc.push(input, flush),
+            Self::Zstd(enc) => enc.push(input, flush),
+        }
+    }
+
+    /// Finalizes the active compressed stream or frame and returns trailing trailer bytes.
+    pub fn finish(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Zlib(enc) => enc.finish(),
+            Self::Zstd(enc) => enc.finish(),
+        }
+    }
+}
+
 impl ContentEncoding {
     /// Returns the HTTP `Content-Encoding` header value, or `None` for `Identity`.
     pub fn header_value(self) -> Option<&'static str> {
         match self {
+            Self::Zstd => Some("zstd"),
             Self::Br => Some("br"),
             Self::Gzip => Some("gzip"),
             Self::Deflate => Some("deflate"),
@@ -27,6 +54,7 @@ impl ContentEncoding {
     /// Returns the precompressed sidecar file extension suffix without leading dot.
     pub fn sidecar_ext(self) -> Option<&'static str> {
         match self {
+            Self::Zstd => Some("zst"),
             Self::Br => Some("br"),
             Self::Gzip => Some("gz"),
             Self::Deflate | Self::Identity => None,
@@ -36,6 +64,7 @@ impl ContentEncoding {
     /// Returns the `ETag` variant suffix appended before the closing quote.
     pub fn etag_suffix(self) -> &'static str {
         match self {
+            Self::Zstd => "-zst",
             Self::Br => "-br",
             Self::Gzip => "-gz",
             Self::Deflate => "-df",
@@ -47,6 +76,7 @@ impl ContentEncoding {
     /// returning `None` for `Identity` or when compressed output is not strictly smaller.
     pub fn compress_fast(self, body: &[u8]) -> Option<Vec<u8>> {
         match self {
+            Self::Zstd => crate::zstd::compress_if_smaller(body, crate::zstd::ZSTD_FAST_LEVEL),
             Self::Br => crate::brotli::compress_if_smaller(body, crate::brotli::BROTLI_FAST_QUALITY),
             Self::Gzip => crate::deflate::gzip_compress_if_smaller(
                 body,
@@ -60,7 +90,7 @@ impl ContentEncoding {
         }
     }
 
-    /// Creates a stateful streaming encoder for incremental chunked HTTP compression.
+    /// Creates a stateful streaming `zlib` encoder (`gzip` / `deflate`) for legacy callers.
     pub fn stream_encoder(self) -> Option<crate::zlib::ZlibEncoder> {
         match self {
             Self::Gzip => crate::zlib::ZlibEncoder::new(
@@ -71,12 +101,24 @@ impl ContentEncoding {
                 crate::zlib::StreamFormat::Zlib,
                 crate::zlib::ZLIB_DEFAULT_LEVEL,
             ),
+            Self::Zstd | Self::Br | Self::Identity => None,
+        }
+    }
+
+    /// Creates a unified stateful streaming encoder (`zstd`, `gzip`, `deflate`) for chunked HTTP compression.
+    pub fn unified_stream_encoder(self) -> Option<StreamEncoder> {
+        match self {
+            Self::Zstd => {
+                crate::zstd::ZstdEncoder::new(crate::zstd::ZSTD_FAST_LEVEL).map(StreamEncoder::Zstd)
+            }
+            Self::Gzip | Self::Deflate => self.stream_encoder().map(StreamEncoder::Zlib),
             Self::Br | Self::Identity => None,
         }
     }
 }
 
-fn parse_encoding_qualities(header: &str) -> (f32, f32, f32) {
+fn parse_encoding_qualities(header: &str) -> (f32, f32, f32, f32) {
+    let mut zstd_q: Option<f32> = None;
     let mut br_q: Option<f32> = None;
     let mut gzip_q: Option<f32> = None;
     let mut deflate_q: Option<f32> = None;
@@ -84,7 +126,9 @@ fn parse_encoding_qualities(header: &str) -> (f32, f32, f32) {
 
     for part in header.split(',') {
         let (coding, q) = parse_coding_item(part);
-        if coding.eq_ignore_ascii_case("br") {
+        if coding.eq_ignore_ascii_case("zstd") {
+            zstd_q = Some(zstd_q.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("br") {
             br_q = Some(br_q.map_or(q, |prev| prev.max(q)));
         } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
             gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
@@ -96,6 +140,7 @@ fn parse_encoding_qualities(header: &str) -> (f32, f32, f32) {
     }
 
     (
+        zstd_q.or(star_q).unwrap_or(0.0),
         br_q.or(star_q).unwrap_or(0.0),
         gzip_q.or(star_q).unwrap_or(0.0),
         deflate_q.or(star_q).unwrap_or(0.0),
@@ -121,15 +166,17 @@ fn parse_coding_item(item: &str) -> (&str, f32) {
     (coding, q)
 }
 
-/// Negotiates the preferred encoding (`br` -> `gzip` -> `deflate` -> `identity`) honoring HTTP `q` weights.
+/// Negotiates the preferred encoding (`zstd` -> `br` -> `gzip` -> `deflate` -> `identity`) honoring HTTP `q` weights.
 pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncoding {
     let Some(header) = accept_encoding else {
         return ContentEncoding::Identity;
     };
-    let (eff_br, eff_gzip, eff_deflate) = parse_encoding_qualities(header);
+    let (eff_zstd, eff_br, eff_gzip, eff_deflate) = parse_encoding_qualities(header);
 
-    if eff_br <= 0.0 && eff_gzip <= 0.0 && eff_deflate <= 0.0 {
+    if eff_zstd <= 0.0 && eff_br <= 0.0 && eff_gzip <= 0.0 && eff_deflate <= 0.0 {
         ContentEncoding::Identity
+    } else if eff_zstd >= eff_br && eff_zstd >= eff_gzip && eff_zstd >= eff_deflate {
+        ContentEncoding::Zstd
     } else if eff_br >= eff_gzip && eff_br >= eff_deflate {
         ContentEncoding::Br
     } else if eff_gzip >= eff_deflate {
@@ -139,15 +186,17 @@ pub fn negotiate_content_encoding(accept_encoding: Option<&str>) -> ContentEncod
     }
 }
 
-/// Negotiates the preferred incremental streaming encoding (`gzip` -> `deflate` -> `identity`).
+/// Negotiates the preferred incremental streaming encoding (`zstd` -> `gzip` -> `deflate` -> `identity`).
 pub fn negotiate_streaming_content_encoding(accept_encoding: Option<&str>) -> ContentEncoding {
     let Some(header) = accept_encoding else {
         return ContentEncoding::Identity;
     };
-    let (_eff_br, eff_gzip, eff_deflate) = parse_encoding_qualities(header);
+    let (eff_zstd, _eff_br, eff_gzip, eff_deflate) = parse_encoding_qualities(header);
 
-    if eff_gzip <= 0.0 && eff_deflate <= 0.0 {
+    if eff_zstd <= 0.0 && eff_gzip <= 0.0 && eff_deflate <= 0.0 {
         ContentEncoding::Identity
+    } else if eff_zstd >= eff_gzip && eff_zstd >= eff_deflate {
+        ContentEncoding::Zstd
     } else if eff_gzip >= eff_deflate {
         ContentEncoding::Gzip
     } else {
@@ -155,15 +204,12 @@ pub fn negotiate_streaming_content_encoding(accept_encoding: Option<&str>) -> Co
     }
 }
 
-/// Checks HTTP streaming eligibility, appends `Vary` / `Content-Encoding` headers,
-/// and returns a stateful [`crate::zlib::ZlibEncoder`] when negotiated.
-pub fn prepare_streaming_compression(
+fn prepare_streaming_headers(
     status_code: u16,
     is_head: bool,
     default_content_type: &str,
-    accept_encoding: Option<&str>,
     headers: &mut Vec<(String, String)>,
-) -> Option<crate::zlib::ZlibEncoder> {
+) -> bool {
     let status_allows_body = !matches!(status_code, 100..=199 | 204 | 304);
     let effective_ct = headers
         .iter()
@@ -181,7 +227,7 @@ pub fn prepare_streaming_compression(
         || no_transform
         || !is_compressible_mime(effective_ct)
     {
-        return None;
+        return false;
     }
 
     let has_vary_ae = headers.iter().any(|(k, v)| {
@@ -192,12 +238,44 @@ pub fn prepare_streaming_compression(
         headers.push(("vary".to_string(), "Accept-Encoding".to_string()));
     }
 
-    if is_head {
+    !is_head
+}
+
+/// Checks HTTP streaming eligibility, appends `Vary` / `Content-Encoding` headers,
+/// and returns a stateful [`crate::zlib::ZlibEncoder`] when negotiated.
+pub fn prepare_streaming_compression(
+    status_code: u16,
+    is_head: bool,
+    default_content_type: &str,
+    accept_encoding: Option<&str>,
+    headers: &mut Vec<(String, String)>,
+) -> Option<crate::zlib::ZlibEncoder> {
+    if !prepare_streaming_headers(status_code, is_head, default_content_type, headers) {
         return None;
     }
-
     let negotiated = negotiate_streaming_content_encoding(accept_encoding);
     let enc = negotiated.stream_encoder()?;
+    if let Some(enc_val) = negotiated.header_value() {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        headers.push(("content-encoding".to_string(), enc_val.to_string()));
+    }
+    Some(enc)
+}
+
+/// Checks HTTP streaming eligibility, appends `Vary` / `Content-Encoding` headers,
+/// and returns a unified [`StreamEncoder`] (`zstd`, `gzip`, `deflate`) when negotiated.
+pub fn prepare_unified_streaming_compression(
+    status_code: u16,
+    is_head: bool,
+    default_content_type: &str,
+    accept_encoding: Option<&str>,
+    headers: &mut Vec<(String, String)>,
+) -> Option<StreamEncoder> {
+    if !prepare_streaming_headers(status_code, is_head, default_content_type, headers) {
+        return None;
+    }
+    let negotiated = negotiate_streaming_content_encoding(accept_encoding);
+    let enc = negotiated.unified_stream_encoder()?;
     if let Some(enc_val) = negotiated.header_value() {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
         headers.push(("content-encoding".to_string(), enc_val.to_string()));
@@ -216,6 +294,11 @@ fn accepts_any_coding(accept_encoding: Option<&str>, names: &[&str]) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` when `Accept-Encoding` explicitly accepts `zstd` with positive `q`.
+pub fn accepts_zstd(accept_encoding: Option<&str>) -> bool {
+    accepts_any_coding(accept_encoding, &["zstd"])
 }
 
 /// Returns `true` when `Accept-Encoding` explicitly accepts `gzip`/`x-gzip` with positive `q`.
@@ -271,7 +354,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_negotiate_content_encoding_prioritizes_br_and_q_values() {
+    fn test_negotiate_content_encoding_prioritizes_zstd_br_and_q_values() {
+        assert_eq!(
+            negotiate_content_encoding(Some("gzip, deflate, br, zstd")),
+            ContentEncoding::Zstd
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("zstd;q=0.5, br;q=0.9, gzip;q=0.8")),
+            ContentEncoding::Br
+        );
         assert_eq!(
             negotiate_content_encoding(Some("gzip, deflate, br")),
             ContentEncoding::Br
@@ -290,6 +381,10 @@ mod tests {
         );
         assert_eq!(
             negotiate_content_encoding(Some("br;q=0, *;q=0.5")),
+            ContentEncoding::Zstd
+        );
+        assert_eq!(
+            negotiate_content_encoding(Some("zstd;q=0, br;q=0, *;q=0.5")),
             ContentEncoding::Gzip
         );
         assert_eq!(
@@ -309,13 +404,15 @@ mod tests {
             ContentEncoding::Deflate
         );
         assert_eq!(
-            negotiate_content_encoding(Some("br;q=0, gzip;q=0, *;q=0.5")),
+            negotiate_content_encoding(Some("zstd;q=0, br;q=0, gzip;q=0, *;q=0.5")),
             ContentEncoding::Deflate
         );
         assert_eq!(
             negotiate_content_encoding(Some("br;q=0, gzip;q=0, deflate;q=0")),
             ContentEncoding::Identity
         );
+        assert!(accepts_zstd(Some("gzip, deflate, br, zstd")));
+        assert!(!accepts_zstd(Some("zstd;q=0, br")));
         assert!(accepts_deflate(Some("gzip, deflate")));
         assert!(!accepts_deflate(Some("deflate;q=0, gzip")));
         assert_eq!(negotiate_content_encoding(None), ContentEncoding::Identity);
@@ -323,6 +420,10 @@ mod tests {
 
     #[test]
     fn test_make_encoded_etag_preserves_quotes_and_suffix() {
+        assert_eq!(
+            make_encoded_etag("\"123-456\"", ContentEncoding::Zstd),
+            "\"123-456-zst\""
+        );
         assert_eq!(
             make_encoded_etag("\"123-456\"", ContentEncoding::Br),
             "\"123-456-br\""
@@ -344,6 +445,14 @@ mod tests {
     #[test]
     fn test_negotiate_streaming_and_prepare_compression() {
         assert_eq!(
+            negotiate_streaming_content_encoding(Some("gzip, deflate, br, zstd")),
+            ContentEncoding::Zstd
+        );
+        assert_eq!(
+            negotiate_streaming_content_encoding(Some("zstd;q=0.4, gzip;q=0.9")),
+            ContentEncoding::Gzip
+        );
+        assert_eq!(
             negotiate_streaming_content_encoding(Some("gzip, deflate, br")),
             ContentEncoding::Gzip
         );
@@ -354,6 +463,29 @@ mod tests {
         assert_eq!(
             negotiate_streaming_content_encoding(Some("br, gzip;q=0, deflate;q=0")),
             ContentEncoding::Identity
+        );
+
+        let mut hdrs_zst = vec![
+            ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+            ("content-length".to_string(), "999".to_string()),
+        ];
+        let mut enc_zst = prepare_unified_streaming_compression(
+            200,
+            false,
+            "text/html; charset=utf-8",
+            Some("gzip, deflate, br, zstd"),
+            &mut hdrs_zst,
+        )
+        .expect("zstd stream encoder");
+        assert!(hdrs_zst.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "zstd"));
+        assert!(!hdrs_zst.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+        let mut zst_wire = enc_zst
+            .push(b"Streaming zstd payload repeated! ", crate::zlib::FlushMode::Sync)
+            .unwrap();
+        zst_wire.extend_from_slice(&enc_zst.finish().unwrap());
+        assert_eq!(
+            crate::zstd::decompress(&zst_wire, 1024).as_deref(),
+            Some(b"Streaming zstd payload repeated! ".as_slice())
         );
 
         let mut hdrs = vec![
