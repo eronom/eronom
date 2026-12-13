@@ -39,7 +39,7 @@ eronom-clap = { path = "crates/eronom-clap" }
 eronom-toml = { path = "crates/eronom-toml" }
 anyhow = "1.0.102"
 fnv = "1.0.7"
-object = { version = "0.40.0", features = ["write", "std"] }
+object = { version = "0.40.0", default-features = false, features = ["read", "write", "std"] }
 target-lexicon = "0.13.5"
 
 [profile.release]

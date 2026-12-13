@@ -10,7 +10,7 @@ eronom-core = { path = "../eronom-core" }
 eronom-clap = { path = "../eronom-clap" }
 anyhow = "1.0.102"
 target-lexicon = "0.13.5"
-object = { version = "0.40.0", features = ["write", "std"] }
+object = { version = "0.40.0", default-features = false, features = ["read", "write", "std"] }
 cranelift-codegen = { path = "../../deps/cranelift/codegen", features = ["all-arch", "std"] }
 cranelift-frontend = { path = "../../deps/cranelift/frontend" }
 cranelift-module = { path = "../../deps/cranelift/module" }
