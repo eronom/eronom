@@ -5,12 +5,15 @@ import {
   deflate, inflate, inflateText,
   zlibCompress, zlibDecompress, zlibDecompressText,
   brotliCompress, brotliDecompress, brotliDecompressText,
+  zstdCompress, zstdDecompress, zstdDecompressText,
+  zstdVersion, zstdCompressWithDict, zstdDecompressTextWithDict, zstdTrainDict,
   zlibVersion,
   zlibCompressWithDict, zlibDecompressTextWithDict,
   deflateWithDict, inflateTextWithDict,
   createGzipStream, createGunzipStream,
   createDeflateStream, createInflateStream,
   createZlibStream, createUnzlibStream,
+  createZstdStream, createUnzstdStream,
   crc32, adler32, compress
 } from "std/compress"
 
@@ -39,6 +42,39 @@ describe("std/compress Module", () => {
     const br = brotliCompress(payload, 4)
     assertEqual(brotliDecompress(br).length, payload.length, "brotli raw length matches")
     assertEqual(brotliDecompressText(br), payload, "brotliDecompressText restores original string")
+  })
+
+  test("zstd v1.6.0 one-shot, trained dictionary, and streaming roundtrip", () => {
+    assertEqual(zstdVersion(), "1.6.0", "vendored zstd reports version 1.6.0")
+
+    const zst = zstdCompress(payload, 3)
+    assertTrue(zst.length < payload.length, "zstd payload should shrink repeated input")
+    assertEqual(zstdDecompress(zst).length, payload.length, "zstd raw length matches")
+    assertEqual(zstdDecompressText(zst), payload, "zstdDecompressText restores original string")
+    assertEqual(compress.zstdDecompressText(compress.zstdCompress(zstdDecompress(zst))), payload, "namespace zstd byte-array roundtrip")
+
+    let samples = []
+    let i = 0
+    while (i < 64) {
+      samples.push("service=eronom;codec=zstd;version=1.6.0;payload=shared-header;seq=" + i)
+      i = i + 1
+    }
+    const dict = zstdTrainDict(samples, 1024)
+    assertTrue(dict != null && dict.length >= 256, "trained zstd dictionary")
+    const msg = "service=eronom;codec=zstd;version=1.6.0;payload=shared-header;seq=500"
+    const zDictWire = zstdCompressWithDict(msg, dict, 6)
+    assertEqual(zstdDecompressTextWithDict(zDictWire, dict), msg, "zstd dictionary roundtrip")
+
+    const zsEnc = createZstdStream(3, dict)
+    const zp1 = zsEnc.push("service=eronom;")
+    const zp2 = zsEnc.push("codec=zstd;version=1.6.0")
+    const zp3 = zsEnc.finish()
+    assertTrue(zsEnc.close(), "close zstd encoder stream")
+
+    const zsDec = createUnzstdStream(1048576, dict)
+    const zout = zsDec.pushText(zp1) + zsDec.pushText(zp2) + zsDec.pushText(zp3) + zsDec.finishText()
+    assertEqual(zout, "service=eronom;codec=zstd;version=1.6.0", "streaming zstd roundtrip")
+    assertTrue(zsDec.close(), "close zstd decoder stream")
   })
 
   test("zlib 1.4 streaming, gzip headers, and dictionary roundtrip", () => {
@@ -96,6 +132,7 @@ describe("std/compress Module", () => {
     assertEqual(adler32("Wikipedia"), 300286872, "Adler-32 vector")
     assertNull(gunzipText([31, 139, 8, 0, 255]), "corrupt gzip returns null")
     assertNull(inflateText([1, 2, 3], 64), "corrupt deflate returns null")
+    assertNull(zstdDecompressText([40, 181, 47, 253, 255]), "corrupt zstd returns null")
   })
 })
 

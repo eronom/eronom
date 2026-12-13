@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eronom::frontend::{check_program, parse_and_resolve_imports};
-use eronom::vm::net::{brotli, deflate, natives, zlib};
+use eronom::vm::net::{brotli, deflate, natives, zlib, zstd};
 use eronom::vm::{gc_free_all, std_compress, Compiler, VM};
 
 fn workspace_root() -> PathBuf {
@@ -187,6 +187,14 @@ fn test_net_stdlib_global_resolver_covers_compress_and_crypto() {
         "Eronom_nativeBrotliCompress",
         "Eronom_nativeBrotliDecompress",
         "Eronom_nativeBrotliDecompressText",
+        "Eronom_nativeZstdVersion",
+        "Eronom_nativeZstdCompress",
+        "Eronom_nativeZstdDecompress",
+        "Eronom_nativeZstdDecompressText",
+        "Eronom_nativeZstdCompressWithDict",
+        "Eronom_nativeZstdDecompressWithDict",
+        "Eronom_nativeZstdDecompressTextWithDict",
+        "Eronom_nativeZstdTrainDict",
         "Eronom_nativeCrc32",
         "Eronom_nativeAdler32",
         "Eronom_nativeZlibVersion",
@@ -226,10 +234,13 @@ import {
   deflate, inflate, inflateText,
   zlibCompress, zlibDecompress, zlibDecompressText,
   brotliCompress, brotliDecompress, brotliDecompressText,
+  zstdCompress, zstdDecompress, zstdDecompressText,
+  zstdVersion, zstdCompressWithDict, zstdDecompressTextWithDict, zstdTrainDict,
   zlibVersion, zlibCompressWithDict, zlibDecompressTextWithDict,
   deflateWithDict, inflateTextWithDict,
   createGzipStream, createGunzipStream,
   createDeflateStream, createInflateStream,
+  createZstdStream, createUnzstdStream,
   crc32, adler32, compress
 } from "std/compress"
 
@@ -250,6 +261,31 @@ let zl_ok = zlibDecompressText(zl) == sample && zl_bytes.length == sample.length
 let br = brotliCompress(sample, 4)
 let br_bytes = brotliDecompress(br)
 let br_ok = brotliDecompressText(br) == sample && br_bytes.length == sample.length
+
+let zst = zstdCompress(sample, 3)
+let zst_bytes = zstdDecompress(zst)
+let zst_ok = zstdDecompressText(zst) == sample && zst_bytes.length == sample.length
+let zst_ver_ok = zstdVersion() == "1.6.0"
+
+let z_samples = []
+let zi = 0
+while (zi < 64) {
+  z_samples.push("service=eronom;codec=zstd;version=1.6.0;payload=shared-header;seq=" + zi)
+  zi = zi + 1
+}
+let trained_zdict = zstdTrainDict(z_samples, 1024)
+let zdict_msg = "service=eronom;codec=zstd;version=1.6.0;payload=shared-header;seq=999"
+let zdict_wire = zstdCompressWithDict(zdict_msg, trained_zdict, 6)
+let zst_dict_ok = trained_zdict != null && zstdDecompressTextWithDict(zdict_wire, trained_zdict) == zdict_msg
+
+let zs_enc = createZstdStream(3)
+let zp1 = zs_enc.push("zstd-")
+let zp2 = zs_enc.push("stream")
+let zp3 = zs_enc.finish()
+zs_enc.close()
+let zs_dec = createUnzstdStream()
+let zout = zs_dec.pushText(zp1) + zs_dec.pushText(zp2) + zs_dec.pushText(zp3) + zs_dec.finishText()
+zs_dec.close()
 
 let ver_ok = zlibVersion() == "1.4"
 let dict = "service=eronom;component=compress;version="
@@ -281,9 +317,9 @@ ddec.close()
 
 let crc_ok = crc32("123456789") == 3421780262
 let adler_ok = adler32("Wikipedia") == 300286872
-let bad_ok = gunzipText([31, 139, 8, 0, 255]) == null
+let bad_ok = gunzipText([31, 139, 8, 0, 255]) == null && zstdDecompressText([40, 181, 47, 253, 255]) == null
 
-let all_passed = gz_ok && gz_roundtrip_bytes && df_ok && zl_ok && br_ok && ver_ok && dict_ok && df_dict_ok && hdr_set_ok && gclose_ok && gout == "hello stream" && ghdr_ok && gdec_close_ok && dout == "raw-stream" && crc_ok && adler_ok && bad_ok
+let all_passed = gz_ok && gz_roundtrip_bytes && df_ok && zl_ok && br_ok && zst_ok && zst_ver_ok && zst_dict_ok && zout == "zstd-stream" && ver_ok && dict_ok && df_dict_ok && hdr_set_ok && gclose_ok && gout == "hello stream" && ghdr_ok && gdec_close_ok && dout == "raw-stream" && crc_ok && adler_ok && bad_ok
 "#;
     std::fs::write(&script_path, script).unwrap();
 
@@ -330,17 +366,35 @@ fn test_aot_std_compress_and_http_stub_compression_e2e() {
     std::fs::write(
         &cli_script,
         r#"
-import { gzip, gunzipText, deflate, inflateText, zlibCompress, zlibDecompressText, brotliCompress, brotliDecompressText, zlibVersion, zlibCompressWithDict, zlibDecompressTextWithDict, createGzipStream, createGunzipStream, crc32, adler32 } from "std/compress"
+import { gzip, gunzipText, deflate, inflateText, zlibCompress, zlibDecompressText, brotliCompress, brotliDecompressText, zstdCompress, zstdDecompressText, zstdVersion, zstdCompressWithDict, zstdDecompressTextWithDict, zstdTrainDict, createZstdStream, createUnzstdStream, zlibVersion, zlibCompressWithDict, zlibDecompressTextWithDict, createGzipStream, createGunzipStream, crc32, adler32 } from "std/compress"
 let msg = "AOT standalone libdeflate + brotli verification!"
 print(gunzipText(gzip(msg, 12)))
 print(inflateText(deflate(msg, 6)))
 print(zlibDecompressText(zlibCompress(msg)))
 print(brotliDecompressText(brotliCompress(msg, 4)))
+print(zstdDecompressText(zstdCompress(msg, 3)))
 print(crc32("123456789"))
 print(adler32("Wikipedia"))
 print(zlibVersion())
+print(zstdVersion())
 let dict = "app=eronom;subsystem=compress;"
 print(zlibDecompressTextWithDict(zlibCompressWithDict("app=eronom;subsystem=compress;aot=true", dict), dict))
+let z_samples = []
+let zi = 0
+while (zi < 64) {
+  arrayPush(z_samples, "app=eronom;codec=zstd;payload=shared-aot-header;seq=" + zi)
+  zi = zi + 1
+}
+let z_dict = zstdTrainDict(z_samples, 1024)
+print(zstdDecompressTextWithDict(zstdCompressWithDict("app=eronom;codec=zstd;payload=shared-aot-header;seq=777", z_dict, 6), z_dict))
+let zs = createZstdStream(3)
+let zc1 = zs.push("AOT ")
+let zc2 = zs.push("zstd!")
+let zc3 = zs.finish()
+zs.close()
+let zd = createUnzstdStream()
+print(zd.pushText(zc1) + zd.pushText(zc2) + zd.pushText(zc3) + zd.finishText())
+zd.close()
 let gs = createGzipStream(6)
 let gc1 = gs.push("AOT ")
 let gc2 = gs.push("stream!")
@@ -380,10 +434,14 @@ gd.close()
             "AOT standalone libdeflate + brotli verification!",
             "AOT standalone libdeflate + brotli verification!",
             "AOT standalone libdeflate + brotli verification!",
+            "AOT standalone libdeflate + brotli verification!",
             "3421780262",
             "300286872",
             "1.4",
+            "1.6.0",
             "app=eronom;subsystem=compress;aot=true",
+            "app=eronom;codec=zstd;payload=shared-aot-header;seq=777",
+            "AOT zstd!",
             "AOT stream!",
         ]
     );
@@ -440,6 +498,10 @@ serve({{
         .spawn()
         .expect("spawn AOT HTTP server");
 
+    let zst_raw = send_http_raw_with_retry(
+        port,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: close\r\n\r\n",
+    );
     let br_raw = send_http_raw_with_retry(
         port,
         b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
@@ -456,6 +518,10 @@ serve({{
         port,
         b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     );
+    let stream_zst_raw = send_http_raw_with_retry(
+        port,
+        b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: close\r\n\r\n",
+    );
     let stream_gz_raw = send_http_raw_with_retry(
         port,
         b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
@@ -468,6 +534,13 @@ serve({{
     let _ = srv_proc.kill();
     let _ = srv_proc.wait_with_output();
     let _ = std::fs::remove_dir_all(&work_dir);
+
+    let (zst_head, zst_body) = split_http_head_and_body(zst_raw.as_ref().expect("AOT zstd"));
+    assert_eq!(extract_http_header_value(&zst_head, "content-encoding").as_deref(), Some("zstd"));
+    assert_eq!(
+        zstd::decompress(zst_body, expected_body.len() + 64).as_deref(),
+        Some(expected_body.as_bytes())
+    );
 
     let (br_head, br_body) = split_http_head_and_body(br_raw.as_ref().expect("AOT br"));
     assert_eq!(extract_http_header_value(&br_head, "content-encoding").as_deref(), Some("br"));
@@ -495,6 +568,13 @@ serve({{
     assert_eq!(id_body, expected_body.as_bytes());
 
     let expected_stream = "<div>AOT stream chunk 1 repeated text. </div><div>AOT stream chunk 2 repeated text. </div><div>AOT stream chunk 3 repeated text. </div>";
+    let (szst_head, szst_raw_body) = split_http_head_and_body(stream_zst_raw.as_ref().expect("AOT stream zstd"));
+    assert_eq!(extract_http_header_value(&szst_head, "content-encoding").as_deref(), Some("zstd"));
+    let szst_wire = decode_http_chunked(szst_raw_body);
+    assert_eq!(
+        zstd::decompress(&szst_wire, expected_stream.len() + 64).as_deref(),
+        Some(expected_stream.as_bytes())
+    );
     let (sgz_head, sgz_raw_body) = split_http_head_and_body(stream_gz_raw.as_ref().expect("AOT stream gzip"));
     assert_eq!(extract_http_header_value(&sgz_head, "content-encoding").as_deref(), Some("gzip"));
     let sgz_wire = decode_http_chunked(sgz_raw_body);
@@ -566,7 +646,11 @@ serve({{
         .spawn()
         .expect("spawn VM HTTP+WS server");
 
-    // 1. Verify VM streaming HTTP response compression (gzip)
+    // 1. Verify VM streaming HTTP response compression (zstd & gzip)
+    let stream_zst_raw = send_http_raw_with_retry(
+        port,
+        b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nConnection: close\r\n\r\n",
+    );
     let stream_gz_raw = send_http_raw_with_retry(
         port,
         b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, deflate, br\r\nConnection: close\r\n\r\n",
@@ -626,6 +710,13 @@ serve({{
     let _ = std::fs::remove_dir_all(&work_dir);
 
     let expected_stream = "<p>VM stream part 1 repeated payload. </p><p>VM stream part 2 repeated payload. </p><p>VM stream part 3 repeated payload. </p>";
+    let (szst_head, szst_raw_body) = split_http_head_and_body(stream_zst_raw.as_ref().expect("VM stream zstd"));
+    assert_eq!(extract_http_header_value(&szst_head, "content-encoding").as_deref(), Some("zstd"));
+    let szst_wire = decode_http_chunked(szst_raw_body);
+    assert_eq!(
+        zstd::decompress(&szst_wire, expected_stream.len() + 64).as_deref(),
+        Some(expected_stream.as_bytes())
+    );
     let (sgz_head, sgz_raw_body) = split_http_head_and_body(stream_gz_raw.as_ref().expect("VM stream gzip"));
     assert_eq!(extract_http_header_value(&sgz_head, "content-encoding").as_deref(), Some("gzip"));
     let sgz_wire = decode_http_chunked(sgz_raw_body);

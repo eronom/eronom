@@ -66,7 +66,7 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
             .lock()
             .unwrap()
             .to_ascii_lowercase()
-            .contains("accept-encoding: gzip, deflate, br")
+            .contains("accept-encoding: gzip, deflate, br, zstd")
     );
 
     // 2. Content-Encoding: deflate (zlib-wrapped)
@@ -114,6 +114,21 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
     h_br.join().unwrap();
     assert_eq!(fetched_br, plain);
 
+    // 4b. Content-Encoding: zstd
+    let zst_body = eronom_net::zstd::compress_if_smaller(
+        plain_bytes,
+        eronom_net::zstd::ZSTD_FAST_LEVEL,
+    )
+    .expect("zstd compress");
+    let (port_zst, _, h_zst) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "zstd")],
+        &zst_body,
+    ));
+    let fetched_zst = eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/zst", port_zst))
+        .expect("fetch zstd");
+    h_zst.join().unwrap();
+    assert_eq!(fetched_zst, plain);
+
     // 5. Transfer-Encoding: chunked + Content-Encoding: gzip
     let mid = gz_body.len() / 2;
     let mut chunked_gz = Vec::new();
@@ -154,7 +169,7 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
     h_mgz.join().unwrap();
     assert_eq!(fetched_mgz, "part-one-part-two");
 
-    // 7. Malformed and truncated gzip/deflate payloads must return Err instead of corrupt bytes
+    // 7. Malformed and truncated gzip/deflate/zstd payloads must return Err instead of corrupt bytes
     let (port_bad, _, h_bad) = spawn_single_response_server(build_http_response(
         &[("Content-Encoding", "gzip")],
         &[0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff],
@@ -172,4 +187,59 @@ fn test_er_fetch_advertises_and_decompresses_gzip_deflate_br_and_chunked() {
         eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/trunc", port_trunc));
     h_trunc.join().unwrap();
     assert!(fetched_trunc.is_err(), "expected truncated gzip payload to fail");
+
+    // 8. Transfer-Encoding: chunked + Content-Encoding: zstd & multi-frame zstd & truncated zstd
+    let z_mid = zst_body.len() / 2;
+    let mut chunked_zst = Vec::new();
+    chunked_zst.extend_from_slice(format!("{:x}\r\n", z_mid).as_bytes());
+    chunked_zst.extend_from_slice(&zst_body[..z_mid]);
+    chunked_zst.extend_from_slice(b"\r\n");
+    chunked_zst.extend_from_slice(format!("{:x}\r\n", zst_body.len() - z_mid).as_bytes());
+    chunked_zst.extend_from_slice(&zst_body[z_mid..]);
+    chunked_zst.extend_from_slice(b"\r\n0\r\n\r\n");
+    let (port_czst, _, h_czst) = spawn_single_response_server(build_http_response(
+        &[
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Encoding", "zstd"),
+        ],
+        &chunked_zst,
+    ));
+    let fetched_czst =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/chunked-zst", port_czst))
+            .expect("fetch chunked zstd");
+    h_czst.join().unwrap();
+    assert_eq!(fetched_czst, plain);
+
+    let zf1 = eronom_net::zstd::compress(b"zstd-part-one-", 3).expect("zstd frame 1");
+    let zf2 = eronom_net::zstd::compress(b"zstd-part-two", 6).expect("zstd frame 2");
+    let mut multi_zst = Vec::with_capacity(zf1.len() + zf2.len());
+    multi_zst.extend_from_slice(&zf1);
+    multi_zst.extend_from_slice(&zf2);
+    let (port_mzst, _, h_mzst) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "zstd")],
+        &multi_zst,
+    ));
+    let fetched_mzst =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/multi-zst", port_mzst))
+            .expect("fetch multi-frame zstd");
+    h_mzst.join().unwrap();
+    assert_eq!(fetched_mzst, "zstd-part-one-zstd-part-two");
+
+    let (port_zbad, _, h_zbad) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "zstd")],
+        &[0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff],
+    ));
+    let fetched_zbad =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/bad-zst", port_zbad));
+    h_zbad.join().unwrap();
+    assert!(fetched_zbad.is_err(), "expected malformed zstd payload to fail");
+
+    let (port_ztrunc, _, h_ztrunc) = spawn_single_response_server(build_http_response(
+        &[("Content-Encoding", "zstd")],
+        &zst_body[..zst_body.len().saturating_sub(4)],
+    ));
+    let fetched_ztrunc =
+        eronom_net::natives::perform_native_fetch(&format!("http://127.0.0.1:{}/trunc-zst", port_ztrunc));
+    h_ztrunc.join().unwrap();
+    assert!(fetched_ztrunc.is_err(), "expected truncated zstd payload to fail");
 }
