@@ -24,6 +24,7 @@ fn main() {
     let root_dir = Path::new(&manifest_dir).join("../..");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let is_windows = target_os == "windows";
 
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_TLS");
@@ -235,12 +236,14 @@ fn main() {
         .warnings(false)
         .opt_level_str("z");
 
+    let zstd_dir = root_dir.join("deps").join("zstd");
     if with_bssl {
         u_websockets_build
             .file(&er_fetch_cpp)
             .include(bssl_dir.join("include"))
             .include(root_dir.join("deps").join("libdeflate"))
             .include(root_dir.join("deps").join("brotli").join("c").join("include"))
+            .include(zstd_dir.join("lib"))
             .define("LIBUS_USE_OPENSSL", None);
     } else {
         u_websockets_build.define("LIBUS_NO_SSL", None);
@@ -411,8 +414,66 @@ fn main() {
         zlib_build.compile("z");
     }
 
+    if zstd_dir.exists() {
+        let zstd_lib_dir = zstd_dir.join("lib");
+        let mut zstd_sources = Vec::new();
+        let mut zstd_headers = Vec::new();
+
+        for sub in ["common", "compress", "decompress", "dictBuilder"] {
+            let sub_dir = zstd_lib_dir.join(sub);
+            collect_sources_with_exts(&sub_dir, &mut zstd_sources, &["c"]);
+            collect_sources_with_exts(&sub_dir, &mut zstd_headers, &["h"]);
+        }
+
+        for top_hdr in ["zstd.h", "zstd_errors.h", "zdict.h"] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                zstd_lib_dir.join(top_hdr).display()
+            );
+        }
+        for hdr in &zstd_headers {
+            println!("cargo:rerun-if-changed={}", hdr.display());
+        }
+
+        let mut zstd_build = cc::Build::new();
+        zstd_build
+            .include(&zstd_lib_dir)
+            .include(zstd_lib_dir.join("common"))
+            .define("NDEBUG", None)
+            .define("ZSTD_LEGACY_SUPPORT", "0")
+            .define("XXH_NAMESPACE", "ZSTD_")
+            .flag_if_supported("-fno-unwind-tables")
+            .flag_if_supported("-fno-asynchronous-unwind-tables")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections")
+            .flag_if_supported("-fvisibility=hidden")
+            .warnings(false)
+            .opt_level(3);
+
+        if target_os == "macos" {
+            zstd_build.flag_if_supported("-mno-outline");
+        }
+        if is_windows {
+            zstd_build.define("_CRT_SECURE_NO_WARNINGS", None);
+        }
+
+        let asm_path = zstd_lib_dir.join("decompress").join("huf_decompress_amd64.S");
+        if !is_windows && target_arch == "x86_64" && asm_path.exists() {
+            println!("cargo:rerun-if-changed={}", asm_path.display());
+            zstd_build.file(&asm_path);
+        } else {
+            zstd_build.define("ZSTD_DISABLE_ASM", "1");
+        }
+
+        for src in &zstd_sources {
+            println!("cargo:rerun-if-changed={}", src.display());
+            zstd_build.file(src);
+        }
+        zstd_build.compile("zstd");
+    }
+
     // Copy compiled static libraries to target/er_native/
-    for name in &["er_http", "usockets", "uv", "boringssl", "brotli", "deflate", "z"] {
+    for name in &["er_http", "usockets", "uv", "boringssl", "brotli", "deflate", "z", "zstd"] {
         let candidates = [
             format!("{}.lib", name),
             format!("lib{}.a", name),

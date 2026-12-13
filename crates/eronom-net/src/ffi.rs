@@ -122,6 +122,38 @@ pub enum LibdeflateResult {
     InsufficientSpace = 3,
 }
 
+pub const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
+pub const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
+
+pub const ZSTD_E_CONTINUE: c_int = 0;
+pub const ZSTD_E_FLUSH: c_int = 1;
+pub const ZSTD_E_END: c_int = 2;
+
+pub const ZSTD_C_COMPRESSION_LEVEL: c_int = 100;
+pub const ZSTD_C_WINDOW_LOG: c_int = 101;
+pub const ZSTD_C_CHECKSUM_FLAG: c_int = 201;
+pub const ZSTD_D_WINDOW_LOG_MAX: c_int = 100;
+
+pub const ZSTD_RESET_SESSION_ONLY: c_int = 1;
+pub const ZSTD_RESET_PARAMETERS: c_int = 2;
+pub const ZSTD_RESET_SESSION_AND_PARAMETERS: c_int = 3;
+
+/// C ABI layout for `ZSTD_inBuffer` (`deps/zstd/lib/zstd.h`).
+#[repr(C)]
+pub struct ZstdInBuffer {
+    pub src: *const c_void,
+    pub size: usize,
+    pub pos: usize,
+}
+
+/// C ABI layout for `ZSTD_outBuffer` (`deps/zstd/lib/zstd.h`).
+#[repr(C)]
+pub struct ZstdOutBuffer {
+    pub dst: *mut c_void,
+    pub size: usize,
+    pub pos: usize,
+}
+
 #[allow(dead_code)]
 unsafe extern "C" {
     // Legacy server lifecycle
@@ -393,6 +425,97 @@ unsafe extern "C" {
     pub fn inflateGetHeader(strm: *mut ZStream, head: *mut GzHeader) -> c_int;
     pub fn adler32_z(adler: c_ulong, buf: *const u8, len: usize) -> c_ulong;
     pub fn crc32_z(crc: c_ulong, buf: *const u8, len: usize) -> c_ulong;
+
+    // C zstd v1.6.0 compression, streaming, and dictionary API (deps/zstd)
+    pub fn ZSTD_versionNumber() -> c_uint;
+    pub fn ZSTD_versionString() -> *const c_char;
+    pub fn ZSTD_isError(code: usize) -> c_uint;
+    pub fn ZSTD_getErrorName(code: usize) -> *const c_char;
+    pub fn ZSTD_minCLevel() -> c_int;
+    pub fn ZSTD_maxCLevel() -> c_int;
+    pub fn ZSTD_defaultCLevel() -> c_int;
+    pub fn ZSTD_compressBound(src_size: usize) -> usize;
+    pub fn ZSTD_getFrameContentSize(src: *const c_void, src_size: usize) -> u64;
+    pub fn ZSTD_createCCtx() -> *mut c_void;
+    pub fn ZSTD_freeCCtx(cctx: *mut c_void) -> usize;
+    pub fn ZSTD_CCtx_reset(cctx: *mut c_void, reset: c_int) -> usize;
+    pub fn ZSTD_CCtx_setParameter(cctx: *mut c_void, param: c_int, value: c_int) -> usize;
+    pub fn ZSTD_CCtx_loadDictionary(
+        cctx: *mut c_void,
+        dict: *const c_void,
+        dict_size: usize,
+    ) -> usize;
+    pub fn ZSTD_compressCCtx(
+        cctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+        compression_level: c_int,
+    ) -> usize;
+    pub fn ZSTD_compress2(
+        cctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+    ) -> usize;
+    pub fn ZSTD_compressStream2(
+        cctx: *mut c_void,
+        output: *mut ZstdOutBuffer,
+        input: *mut ZstdInBuffer,
+        end_op: c_int,
+    ) -> usize;
+    pub fn ZSTD_CStreamOutSize() -> usize;
+    pub fn ZSTD_createDCtx() -> *mut c_void;
+    pub fn ZSTD_freeDCtx(dctx: *mut c_void) -> usize;
+    pub fn ZSTD_DCtx_reset(dctx: *mut c_void, reset: c_int) -> usize;
+    pub fn ZSTD_DCtx_setParameter(dctx: *mut c_void, param: c_int, value: c_int) -> usize;
+    pub fn ZSTD_DCtx_loadDictionary(
+        dctx: *mut c_void,
+        dict: *const c_void,
+        dict_size: usize,
+    ) -> usize;
+    pub fn ZSTD_decompressDCtx(
+        dctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+    ) -> usize;
+    pub fn ZSTD_decompressStream(
+        zds: *mut c_void,
+        output: *mut ZstdOutBuffer,
+        input: *mut ZstdInBuffer,
+    ) -> usize;
+    pub fn ZSTD_DStreamOutSize() -> usize;
+    pub fn ZSTD_compress_usingDict(
+        ctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+        dict: *const c_void,
+        dict_size: usize,
+        compression_level: c_int,
+    ) -> usize;
+    pub fn ZSTD_decompress_usingDict(
+        dctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+        dict: *const c_void,
+        dict_size: usize,
+    ) -> usize;
+    pub fn ZDICT_trainFromBuffer(
+        dict_buffer: *mut c_void,
+        dict_buffer_capacity: usize,
+        samples_buffer: *const c_void,
+        samples_sizes: *const usize,
+        nb_samples: c_uint,
+    ) -> usize;
+    pub fn ZDICT_isError(error_code: usize) -> c_uint;
 }
 
 #[cfg(feature = "tls")]
