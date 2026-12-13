@@ -16,10 +16,11 @@ use eronom_core::json::json_stringify;
 use eronom_core::stdlib::file::mime_type_for_path;
 use eronom_core::value::{MapKey, Value};
 use eronom_net::http_encoding::{
-    ContentEncoding, is_compressible_mime, negotiate_content_encoding, prepare_streaming_compression,
+    ContentEncoding, StreamEncoder, is_compressible_mime, negotiate_content_encoding,
+    prepare_streaming_compression,
 };
 use eronom_net::natives::resolve_net_stdlib_global;
-use eronom_net::zlib::{FlushMode, ZlibEncoder};
+use eronom_net::zlib::FlushMode;
 use eronom_net::{
     er_clif_aot_begin_stream, er_clif_aot_end_stream, er_clif_aot_serve, er_clif_aot_write_chunk,
     er_clif_aot_write_response, er_http_create_timer,
@@ -46,7 +47,7 @@ struct AotResponseState {
     stream_started: bool,
     stream_ended: bool,
     res_token: usize,
-    stream_encoder: Option<ZlibEncoder>,
+    stream_encoder: Option<StreamEncoder>,
 }
 
 impl AotResponseState {
@@ -1179,6 +1180,16 @@ mod tests {
             .repeat(12)
             .into_bytes();
 
+        let mut hdrs_zst = vec![("content-length".to_string(), payload.len().to_string())];
+        let mut body_zst = payload.clone();
+        apply_aot_body_compression(Some("gzip, deflate, br, zstd"), &mut hdrs_zst, &mut body_zst);
+        assert!(hdrs_zst.iter().any(|(k, v)| k == "content-encoding" && v == "zstd"));
+        assert!(!hdrs_zst.iter().any(|(k, _)| k == "content-length"));
+        assert_eq!(
+            eronom_net::zstd::decompress(&body_zst, payload.len() + 64).as_deref(),
+            Some(payload.as_slice())
+        );
+
         let mut hdrs_br = vec![("content-length".to_string(), payload.len().to_string())];
         let mut body_br = payload.clone();
         apply_aot_body_compression(Some("gzip, deflate, br"), &mut hdrs_br, &mut body_br);
@@ -1261,6 +1272,26 @@ mod tests {
         wire_df.extend_from_slice(&enc_df.finish().unwrap());
         assert_eq!(
             eronom_net::deflate::zlib_decompress(&wire_df, full.len() + 64).as_deref(),
+            Some(full.as_slice())
+        );
+
+        let mut hdrs_zst = vec![("content-type".to_string(), "text/html; charset=utf-8".to_string())];
+        let mut enc_zst = prepare_streaming_compression(
+            200,
+            false,
+            "text/html; charset=utf-8",
+            Some("gzip, deflate, br, zstd"),
+            &mut hdrs_zst,
+        )
+        .expect("zstd stream encoder");
+        assert!(hdrs_zst.iter().any(|(k, v)| k == "content-encoding" && v == "zstd"));
+        let mut wire_zst = Vec::new();
+        for c in chunks {
+            wire_zst.extend_from_slice(&enc_zst.push(c, FlushMode::Sync).unwrap());
+        }
+        wire_zst.extend_from_slice(&enc_zst.finish().unwrap());
+        assert_eq!(
+            eronom_net::zstd::decompress(&wire_zst, full.len() + 64).as_deref(),
             Some(full.as_slice())
         );
     }

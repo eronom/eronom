@@ -312,8 +312,8 @@ pub fn fallback_render(args: Vec<Value>) -> Value {
 }
 
 pub use eronom_net::http_encoding::{
-    ContentEncoding, accepts_deflate, accepts_gzip, is_compressible_mime, make_encoded_etag,
-    negotiate_content_encoding,
+    ContentEncoding, accepts_deflate, accepts_gzip, accepts_zstd, is_compressible_mime,
+    make_encoded_etag, negotiate_content_encoding,
 };
 
 pub fn gzip_compress_with_level_if_smaller(body: &[u8], best: bool) -> Option<Vec<u8>> {
@@ -333,6 +333,10 @@ pub fn deflate_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
     eronom_net::deflate::zlib_compress_if_smaller(body, eronom_net::deflate::DEFLATE_FAST_LEVEL)
 }
 
+pub fn zstd_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    eronom_net::zstd::compress_if_smaller(body, eronom_net::zstd::ZSTD_FAST_LEVEL)
+}
+
 pub fn make_compressed_etag(etag: &str) -> String {
     make_encoded_etag(etag, ContentEncoding::Gzip)
 }
@@ -350,6 +354,8 @@ mod gzip_tests {
         assert!(!accepts_gzip(Some("br, deflate")));
         assert!(!accepts_gzip(None));
         assert!(accepts_deflate(Some("br, deflate")));
+        assert!(accepts_zstd(Some("br, zstd")));
+        assert!(!accepts_zstd(Some("zstd;q=0, br")));
     }
 
     #[test]
@@ -377,6 +383,13 @@ mod gzip_tests {
         assert!(deflated.len() < large.len());
         assert_eq!(
             eronom_net::deflate::zlib_decompress(&deflated, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
+
+        let zstded = zstd_compress_if_smaller(large.as_bytes()).expect("should zstd compressible body");
+        assert!(zstded.len() < large.len());
+        assert_eq!(
+            eronom_net::zstd::decompress(&zstded, large.len() + 64).as_deref(),
             Some(large.as_bytes())
         );
     }

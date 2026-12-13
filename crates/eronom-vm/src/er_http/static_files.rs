@@ -152,6 +152,7 @@ pub fn serve_static_file(
     } else {
         ContentEncoding::Identity
     };
+    let zstd_etag = make_encoded_etag(&etag, ContentEncoding::Zstd);
     let br_etag = make_encoded_etag(&etag, ContentEncoding::Br);
     let gzip_etag = make_encoded_etag(&etag, ContentEncoding::Gzip);
     let deflate_etag = make_encoded_etag(&etag, ContentEncoding::Deflate);
@@ -179,6 +180,8 @@ pub fn serve_static_file(
         let trimmed = if_none_match.trim();
         let matched_etag = if trimmed == "*" {
             Some(active_request_etag.as_str())
+        } else if if_none_match.contains(&zstd_etag) {
+            Some(zstd_etag.as_str())
         } else if if_none_match.contains(&br_etag) {
             Some(br_etag.as_str())
         } else if if_none_match.contains(&gzip_etag) {
@@ -258,7 +261,7 @@ pub fn serve_static_file(
         }
     }
 
-    // 4. Full file response (prefer precompressed .br / .gz sidecar, then fast runtime compression)
+    // 4. Full file response (prefer precompressed .zst / .br / .gz sidecar, then fast runtime compression)
     let sidecar_payload = negotiated
         .sidecar_ext()
         .and_then(|side_ext| read_fresh_sidecar(file_path, mtime, side_ext));

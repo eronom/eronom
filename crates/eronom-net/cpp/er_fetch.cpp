@@ -25,6 +25,7 @@
 #include <openssl/x509.h>
 #include <zlib.h>
 #include <brotli/decode.h>
+#include <zstd.h>
 
 namespace {
 
@@ -277,6 +278,44 @@ static bool decompress_brotli_body(const std::string& input, std::string& out) {
     return ok;
 }
 
+static bool decompress_zstd_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (!dstream) return false;
+
+    out.clear();
+    ZSTD_inBuffer in_buf{ input.data(), input.size(), 0 };
+    std::vector<uint8_t> chunk(std::max<size_t>(ZSTD_DStreamOutSize(), 16384));
+    size_t last_ret = 1;
+    bool ok = true;
+
+    while (in_buf.pos < in_buf.size || last_ret > 0) {
+        size_t remaining_budget = ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size();
+        size_t cap = remaining_budget > 0 ? std::min(chunk.size(), remaining_budget) : 1;
+        ZSTD_outBuffer out_buf{ chunk.data(), cap, 0 };
+        size_t rc = ZSTD_decompressStream(dstream, &out_buf, &in_buf);
+        if (ZSTD_isError(rc)) {
+            ok = false;
+            break;
+        }
+        if (out_buf.pos > 0) {
+            if (out_buf.pos > remaining_budget) {
+                ok = false;
+                break;
+            }
+            out.append(reinterpret_cast<const char*>(chunk.data()), out_buf.pos);
+        }
+        last_ret = rc;
+        if (in_buf.pos == in_buf.size && out_buf.pos == 0 && last_ret > 0) {
+            ok = false;
+            break;
+        }
+    }
+
+    ZSTD_freeDStream(dstream);
+    return ok && last_ret == 0;
+}
+
 } // namespace
 
 extern "C" {
@@ -393,7 +432,7 @@ int er_fetch(
                         + "Host: " + host + "\r\n"
                         + "User-Agent: Eronom/0.9.4\r\n"
                         + "Accept: */*\r\n"
-                        + "Accept-Encoding: gzip, deflate, br\r\n"
+                        + "Accept-Encoding: gzip, deflate, br, zstd\r\n"
                         + "Connection: close\r\n\r\n";
 
         if (is_ssl) {
@@ -485,6 +524,8 @@ int er_fetch(
                 ok = decompress_deflate_body(final_body, decoded_body);
             } else if (content_encoding == "br") {
                 ok = decompress_brotli_body(final_body, decoded_body);
+            } else if (content_encoding == "zstd") {
+                ok = decompress_zstd_body(final_body, decoded_body);
             } else {
                 ok = true;
             }
@@ -494,7 +535,8 @@ int er_fetch(
                 return -1;
             }
             if (content_encoding == "gzip" || content_encoding == "x-gzip"
-                || content_encoding == "deflate" || content_encoding == "br") {
+                || content_encoding == "deflate" || content_encoding == "br"
+                || content_encoding == "zstd") {
                 final_body.swap(decoded_body);
             }
         }

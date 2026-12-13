@@ -90,28 +90,22 @@ impl ContentEncoding {
         }
     }
 
-    /// Creates a stateful streaming `zlib` encoder (`gzip` / `deflate`) for legacy callers.
-    pub fn stream_encoder(self) -> Option<crate::zlib::ZlibEncoder> {
-        match self {
-            Self::Gzip => crate::zlib::ZlibEncoder::new(
-                crate::zlib::StreamFormat::Gzip,
-                crate::zlib::ZLIB_DEFAULT_LEVEL,
-            ),
-            Self::Deflate => crate::zlib::ZlibEncoder::new(
-                crate::zlib::StreamFormat::Zlib,
-                crate::zlib::ZLIB_DEFAULT_LEVEL,
-            ),
-            Self::Zstd | Self::Br | Self::Identity => None,
-        }
-    }
-
-    /// Creates a unified stateful streaming encoder (`zstd`, `gzip`, `deflate`) for chunked HTTP compression.
-    pub fn unified_stream_encoder(self) -> Option<StreamEncoder> {
+    /// Creates a stateful streaming encoder (`zstd`, `gzip`, `deflate`) for incremental chunked HTTP compression.
+    pub fn stream_encoder(self) -> Option<StreamEncoder> {
         match self {
             Self::Zstd => {
                 crate::zstd::ZstdEncoder::new(crate::zstd::ZSTD_FAST_LEVEL).map(StreamEncoder::Zstd)
             }
-            Self::Gzip | Self::Deflate => self.stream_encoder().map(StreamEncoder::Zlib),
+            Self::Gzip => crate::zlib::ZlibEncoder::new(
+                crate::zlib::StreamFormat::Gzip,
+                crate::zlib::ZLIB_DEFAULT_LEVEL,
+            )
+            .map(StreamEncoder::Zlib),
+            Self::Deflate => crate::zlib::ZlibEncoder::new(
+                crate::zlib::StreamFormat::Zlib,
+                crate::zlib::ZLIB_DEFAULT_LEVEL,
+            )
+            .map(StreamEncoder::Zlib),
             Self::Br | Self::Identity => None,
         }
     }
@@ -242,29 +236,8 @@ fn prepare_streaming_headers(
 }
 
 /// Checks HTTP streaming eligibility, appends `Vary` / `Content-Encoding` headers,
-/// and returns a stateful [`crate::zlib::ZlibEncoder`] when negotiated.
+/// and returns a stateful [`StreamEncoder`] (`zstd`, `gzip`, `deflate`) when negotiated.
 pub fn prepare_streaming_compression(
-    status_code: u16,
-    is_head: bool,
-    default_content_type: &str,
-    accept_encoding: Option<&str>,
-    headers: &mut Vec<(String, String)>,
-) -> Option<crate::zlib::ZlibEncoder> {
-    if !prepare_streaming_headers(status_code, is_head, default_content_type, headers) {
-        return None;
-    }
-    let negotiated = negotiate_streaming_content_encoding(accept_encoding);
-    let enc = negotiated.stream_encoder()?;
-    if let Some(enc_val) = negotiated.header_value() {
-        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-        headers.push(("content-encoding".to_string(), enc_val.to_string()));
-    }
-    Some(enc)
-}
-
-/// Checks HTTP streaming eligibility, appends `Vary` / `Content-Encoding` headers,
-/// and returns a unified [`StreamEncoder`] (`zstd`, `gzip`, `deflate`) when negotiated.
-pub fn prepare_unified_streaming_compression(
     status_code: u16,
     is_head: bool,
     default_content_type: &str,
@@ -275,7 +248,7 @@ pub fn prepare_unified_streaming_compression(
         return None;
     }
     let negotiated = negotiate_streaming_content_encoding(accept_encoding);
-    let enc = negotiated.unified_stream_encoder()?;
+    let enc = negotiated.stream_encoder()?;
     if let Some(enc_val) = negotiated.header_value() {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
         headers.push(("content-encoding".to_string(), enc_val.to_string()));
@@ -469,7 +442,7 @@ mod tests {
             ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
             ("content-length".to_string(), "999".to_string()),
         ];
-        let mut enc_zst = prepare_unified_streaming_compression(
+        let mut enc_zst = prepare_streaming_compression(
             200,
             false,
             "text/html; charset=utf-8",

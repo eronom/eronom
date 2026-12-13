@@ -120,6 +120,6 @@ thread_local! {
     pub static ACTIVE_REQUEST_RAW_QUERY: RefCell<String> = RefCell::new(String::new());
     pub static ACTIVE_REQUEST_METHOD: RefCell<String> = RefCell::new(String::new());
     pub static ACTIVE_RESPONSE_STATE: RefCell<ResponseState> = RefCell::new(ResponseState::new());
-    pub static ACTIVE_STREAM_ENCODER: RefCell<Option<eronom_net::zlib::ZlibEncoder>> = const { RefCell::new(None) };
+    pub static ACTIVE_STREAM_ENCODER: RefCell<Option<eronom_net::http_encoding::StreamEncoder>> = const { RefCell::new(None) };
 }
 
