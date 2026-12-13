@@ -4203,6 +4203,7 @@ pub fn build_cranelift_binary(
                     let libbrotli = find_static_lib("brotli");
                     let libdeflate = find_static_lib("deflate");
                     let libz = find_static_lib("z");
+                    let libzstd = find_static_lib("zstd");
                     let linker_bin = find_msvc_linker();
                     let mut cmd = Command::new(&linker_bin);
                     cmd.arg(&format!("/OUT:{}", output_path.display()))
@@ -4230,6 +4231,11 @@ pub fn build_cranelift_binary(
                         cmd.arg(zlib);
                     } else {
                         cmd.arg("z.lib");
+                    }
+                    if let Some(ref zstd) = libzstd {
+                        cmd.arg(zstd);
+                    } else {
+                        cmd.arg("zstd.lib");
                     }
 
                     cmd.arg("ws2_32.lib")
@@ -4268,6 +4274,9 @@ pub fn build_cranelift_binary(
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
                     if let Some(parent) = libz.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
+                        cmd.arg(format!("/LIBPATH:{}", parent.display()));
+                    }
+                    if let Some(parent) = libzstd.as_ref().and_then(|p| p.parent()).filter(|p| !p.as_os_str().is_empty()) {
                         cmd.arg(format!("/LIBPATH:{}", parent.display()));
                     }
 
@@ -4321,6 +4330,9 @@ pub fn build_cranelift_binary(
                 if let Some(libz) = find_static_lib("z") {
                     cmd.arg(&libz);
                 }
+                if let Some(libzstd) = find_static_lib("zstd") {
+                    cmd.arg(&libzstd);
+                }
                 cmd.arg("-lc++")
                     .arg("-lpthread")
                     .arg("-o")
@@ -4353,6 +4365,9 @@ pub fn build_cranelift_binary(
                 }
                 if let Some(libz) = find_static_lib("z") {
                     cmd.arg(&libz);
+                }
+                if let Some(libzstd) = find_static_lib("zstd") {
+                    cmd.arg(&libzstd);
                 }
                 cmd.arg("-lstdc++")
                     .arg("-lpthread")
