@@ -331,10 +331,12 @@ impl TypeEnv {
 
         let any_ty = TypeNode::Primitive(PrimitiveType::Any);
         let num_ty = TypeNode::Primitive(PrimitiveType::Number);
+        let bool_ty = TypeNode::Primitive(PrimitiveType::Bool);
+        let str_ty = TypeNode::Primitive(PrimitiveType::String);
         let byte_array_ty = TypeNode::Array(Box::new(num_ty.clone()));
         let compress_fn_ty = TypeNode::Function {
             params: vec![any_ty.clone(), num_ty.clone()],
-            return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty))),
+            return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty.clone()))),
         };
         for name in [
             "Eronom_nativeGzipCompress",
@@ -351,9 +353,7 @@ impl TypeEnv {
 
         let decompress_text_ty = TypeNode::Function {
             params: vec![any_ty.clone(), num_ty.clone()],
-            return_type: Box::new(TypeNode::Nullable(Box::new(TypeNode::Primitive(
-                PrimitiveType::String,
-            )))),
+            return_type: Box::new(TypeNode::Nullable(Box::new(str_ty.clone()))),
         };
         for name in [
             "Eronom_nativeGzipDecompressText",
@@ -363,6 +363,107 @@ impl TypeEnv {
         ] {
             env.define_var(name.to_string(), decompress_text_ty.clone());
         }
+
+        let dict_bytes_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), any_ty.clone(), num_ty.clone()],
+            return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty.clone()))),
+        };
+        for name in [
+            "Eronom_nativeZlibCompressWithDict",
+            "Eronom_nativeZlibDecompressWithDict",
+            "Eronom_nativeDeflateCompressWithDict",
+            "Eronom_nativeDeflateDecompressWithDict",
+        ] {
+            env.define_var(name.to_string(), dict_bytes_ty.clone());
+        }
+
+        let dict_text_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), any_ty.clone(), num_ty.clone()],
+            return_type: Box::new(TypeNode::Nullable(Box::new(str_ty.clone()))),
+        };
+        for name in [
+            "Eronom_nativeZlibDecompressTextWithDict",
+            "Eronom_nativeDeflateDecompressTextWithDict",
+        ] {
+            env.define_var(name.to_string(), dict_text_ty.clone());
+        }
+
+        env.define_var(
+            "Eronom_nativeZlibVersion".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(str_ty.clone()),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamCreate".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone(), any_ty.clone(), any_ty.clone()],
+                return_type: Box::new(TypeNode::Nullable(Box::new(num_ty.clone()))),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamPush".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone(), any_ty.clone(), any_ty.clone()],
+                return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty.clone()))),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamPushText".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone(), any_ty.clone()],
+                return_type: Box::new(TypeNode::Nullable(Box::new(str_ty.clone()))),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamFinish".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone()],
+                return_type: Box::new(TypeNode::Nullable(Box::new(byte_array_ty))),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamFinishText".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone()],
+                return_type: Box::new(TypeNode::Nullable(Box::new(str_ty))),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamReset".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone(), any_ty.clone()],
+                return_type: Box::new(bool_ty.clone()),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamClose".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone()],
+                return_type: Box::new(bool_ty.clone()),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamSetHeader".to_string(),
+            TypeNode::Function {
+                params: vec![
+                    any_ty.clone(),
+                    any_ty.clone(),
+                    any_ty.clone(),
+                    any_ty.clone(),
+                    any_ty.clone(),
+                ],
+                return_type: Box::new(bool_ty),
+            },
+        );
+        env.define_var(
+            "Eronom_nativeStreamGetHeader".to_string(),
+            TypeNode::Function {
+                params: vec![any_ty.clone()],
+                return_type: Box::new(any_ty.clone()),
+            },
+        );
 
         let checksum_fn_ty = TypeNode::Function {
             params: vec![any_ty, num_ty.clone()],

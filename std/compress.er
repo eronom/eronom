@@ -19,6 +19,76 @@ export const brotliDecompressText = Eronom_nativeBrotliDecompressText
 export const crc32 = Eronom_nativeCrc32
 export const adler32 = Eronom_nativeAdler32
 
+export const zlibVersion = Eronom_nativeZlibVersion
+export const zlibCompressWithDict = Eronom_nativeZlibCompressWithDict
+export const zlibDecompressWithDict = Eronom_nativeZlibDecompressWithDict
+export const zlibDecompressTextWithDict = Eronom_nativeZlibDecompressTextWithDict
+export const deflateWithDict = Eronom_nativeDeflateCompressWithDict
+export const inflateWithDict = Eronom_nativeDeflateDecompressWithDict
+export const inflateTextWithDict = Eronom_nativeDeflateDecompressTextWithDict
+
+const makeStream = (kind, opt, dict) => {
+  const id = Eronom_nativeStreamCreate(kind, opt, dict)
+  if (id == null) {
+    return null
+  }
+  return {
+    handle: id,
+    push: (chunk, flush) => {
+      return Eronom_nativeStreamPush(id, chunk, flush)
+    },
+    pushText: (chunk) => {
+      return Eronom_nativeStreamPushText(id, chunk)
+    },
+    finish: () => {
+      return Eronom_nativeStreamFinish(id)
+    },
+    finishText: () => {
+      return Eronom_nativeStreamFinishText(id)
+    },
+    reset: (nextDict) => {
+      return Eronom_nativeStreamReset(id, nextDict)
+    },
+    close: () => {
+      return Eronom_nativeStreamClose(id)
+    },
+    setHeader: (opts) => {
+      const name = opts && opts.name ? opts.name : null
+      const comment = opts && opts.comment ? opts.comment : null
+      const time = opts && opts.time ? opts.time : 0
+      const text = opts && opts.text ? true : false
+      return Eronom_nativeStreamSetHeader(id, name, comment, time, text)
+    },
+    getHeader: () => {
+      return Eronom_nativeStreamGetHeader(id)
+    }
+  }
+}
+
+export const createGzipStream = (level) => {
+  return makeStream("gzip", level, null)
+}
+
+export const createGunzipStream = (maxBytes) => {
+  return makeStream("gunzip", maxBytes, null)
+}
+
+export const createDeflateStream = (level, dict) => {
+  return makeStream("deflate", level, dict)
+}
+
+export const createInflateStream = (maxBytes, dict) => {
+  return makeStream("inflate", maxBytes, dict)
+}
+
+export const createZlibStream = (level, dict) => {
+  return makeStream("zlib", level, dict)
+}
+
+export const createUnzlibStream = (maxBytes, dict) => {
+  return makeStream("unzlib", maxBytes, dict)
+}
+
 export const compress = {
   gzip: gzip,
   gunzip: gunzip,
@@ -33,5 +103,18 @@ export const compress = {
   brotliDecompress: brotliDecompress,
   brotliDecompressText: brotliDecompressText,
   crc32: crc32,
-  adler32: adler32
+  adler32: adler32,
+  zlibVersion: zlibVersion,
+  zlibCompressWithDict: zlibCompressWithDict,
+  zlibDecompressWithDict: zlibDecompressWithDict,
+  zlibDecompressTextWithDict: zlibDecompressTextWithDict,
+  deflateWithDict: deflateWithDict,
+  inflateWithDict: inflateWithDict,
+  inflateTextWithDict: inflateTextWithDict,
+  createGzipStream: createGzipStream,
+  createGunzipStream: createGunzipStream,
+  createDeflateStream: createDeflateStream,
+  createInflateStream: createInflateStream,
+  createZlibStream: createZlibStream,
+  createUnzlibStream: createUnzlibStream
 }

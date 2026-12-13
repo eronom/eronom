@@ -1,14 +1,16 @@
 //! Shared BoringSSL HTTP client, cryptographic, and compression stdlib primitives for VM and AOT runtimes.
 
-use eronom_core::gc::{GcData, gc_alloc_string, gc_allocate, get_pooled_vec};
-#[cfg(feature = "tls")]
-use eronom_core::gc::{get_or_create_string, get_pooled_map};
-#[cfg(feature = "tls")]
-use eronom_core::value::MapKey;
-use eronom_core::value::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use eronom_core::gc::{
+    GcData, gc_alloc_string, gc_allocate, get_or_create_string, get_pooled_map, get_pooled_vec,
+};
+use eronom_core::value::{MapKey, Value};
 
 #[cfg(feature = "tls")]
 use crate::ffi;
+use crate::zlib::{FlushMode, StreamFormat, ZLIB_DEFAULT_LEVEL, ZLIB_MAX_LEVEL, ZlibDecoder, ZlibEncoder};
 
 const DEFAULT_MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 
@@ -202,6 +204,355 @@ pub fn native_checksum_adler32(args: Vec<Value>) -> Value {
         .map(|v| v.as_number() as u32)
         .unwrap_or(1);
     Value::number(crate::deflate::adler32(seed, &data) as f64)
+}
+
+enum NativeStream {
+    Encoder(ZlibEncoder),
+    Decoder(ZlibDecoder),
+}
+
+struct StreamRegistry {
+    next_id: u64,
+    slots: HashMap<u64, NativeStream>,
+}
+
+thread_local! {
+    static NATIVE_STREAMS: RefCell<StreamRegistry> = RefCell::new(StreamRegistry {
+        next_id: 1,
+        slots: HashMap::new(),
+    });
+}
+
+fn parse_stream_id(args: &[Value]) -> Option<u64> {
+    let v = args.first().filter(|v| v.is_number())?;
+    let n = v.as_number();
+    if !n.is_finite() || n < 1.0 {
+        return None;
+    }
+    Some(n as u64)
+}
+
+fn parse_flush_mode(val: Option<&Value>) -> FlushMode {
+    match val.and_then(|v| v.as_str()) {
+        Some("none") => FlushMode::None,
+        Some("full") => FlushMode::Full,
+        Some("finish") => FlushMode::Finish,
+        _ => FlushMode::Sync,
+    }
+}
+
+fn parse_optional_dict(val: Option<&Value>) -> Option<Vec<u8>> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    let bytes = extract_bytes(v);
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+fn compress_dict_bytes(args: &[Value], format: StreamFormat) -> Value {
+    let (Some(data_val), Some(dict_val)) = (args.first(), args.get(1)) else {
+        return Value::null();
+    };
+    let input = extract_bytes(data_val);
+    let dict = extract_bytes(dict_val);
+    let level = args
+        .get(2)
+        .filter(|v| v.is_number())
+        .map(|v| (v.as_number() as i32).clamp(0, ZLIB_MAX_LEVEL))
+        .unwrap_or(ZLIB_DEFAULT_LEVEL);
+    match crate::zlib::compress_with_dict(&input, &dict, format, level) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+fn decompress_dict_bytes(args: &[Value], format: StreamFormat) -> Option<Vec<u8>> {
+    let (Some(data_val), Some(dict_val)) = (args.first(), args.get(1)) else {
+        return None;
+    };
+    let input = extract_bytes(data_val);
+    let dict = extract_bytes(dict_val);
+    let max_bytes = args
+        .get(2)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MAX_DECOMPRESS_BYTES);
+    crate::zlib::decompress_with_dict(&input, &dict, format, max_bytes)
+}
+
+pub fn native_zlib_version(_args: Vec<Value>) -> Value {
+    let ptr = gc_alloc_string(crate::zlib::zlib_version());
+    Value::string(ptr)
+}
+
+pub fn native_compress_zlib_with_dict(args: Vec<Value>) -> Value {
+    compress_dict_bytes(&args, StreamFormat::Zlib)
+}
+
+pub fn native_decompress_zlib_with_dict(args: Vec<Value>) -> Value {
+    match decompress_dict_bytes(&args, StreamFormat::Zlib) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+pub fn native_decompress_zlib_text_with_dict(args: Vec<Value>) -> Value {
+    match decompress_dict_bytes(&args, StreamFormat::Zlib) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            Value::string(gc_alloc_string(&text))
+        }
+        None => Value::null(),
+    }
+}
+
+pub fn native_compress_deflate_with_dict(args: Vec<Value>) -> Value {
+    compress_dict_bytes(&args, StreamFormat::Deflate)
+}
+
+pub fn native_decompress_deflate_with_dict(args: Vec<Value>) -> Value {
+    match decompress_dict_bytes(&args, StreamFormat::Deflate) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+pub fn native_decompress_deflate_text_with_dict(args: Vec<Value>) -> Value {
+    match decompress_dict_bytes(&args, StreamFormat::Deflate) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            Value::string(gc_alloc_string(&text))
+        }
+        None => Value::null(),
+    }
+}
+
+pub fn native_stream_create(args: Vec<Value>) -> Value {
+    let Some(kind) = args.first().and_then(|v| v.as_str()) else {
+        return Value::null();
+    };
+    let dict = parse_optional_dict(args.get(2));
+    let stream = match kind {
+        "gzip" | "deflate" | "zlib" => {
+            let fmt = match kind {
+                "gzip" => StreamFormat::Gzip,
+                "deflate" => StreamFormat::Deflate,
+                _ => StreamFormat::Zlib,
+            };
+            let level = parse_level_arg(&args, ZLIB_DEFAULT_LEVEL, ZLIB_MAX_LEVEL);
+            let Some(mut enc) = ZlibEncoder::new(fmt, level) else {
+                return Value::null();
+            };
+            if let Some(ref d) = dict {
+                if !enc.set_dictionary(d) {
+                    return Value::null();
+                }
+            }
+            NativeStream::Encoder(enc)
+        }
+        "gunzip" | "inflate" | "unzlib" | "auto" => {
+            let fmt = match kind {
+                "gunzip" => StreamFormat::Gzip,
+                "inflate" => StreamFormat::Deflate,
+                "unzlib" => StreamFormat::Zlib,
+                _ => StreamFormat::Auto,
+            };
+            let max_bytes = parse_max_bytes_arg(&args);
+            let Some(mut dec) = ZlibDecoder::new(fmt, max_bytes) else {
+                return Value::null();
+            };
+            if matches!(fmt, StreamFormat::Gzip | StreamFormat::Auto) {
+                let _ = dec.enable_gzip_header_capture();
+            }
+            if let Some(ref d) = dict {
+                if !dec.set_dictionary(d) {
+                    return Value::null();
+                }
+            }
+            NativeStream::Decoder(dec)
+        }
+        _ => return Value::null(),
+    };
+
+    let id = NATIVE_STREAMS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        let id = reg.next_id;
+        reg.next_id = reg.next_id.wrapping_add(1).max(1);
+        reg.slots.insert(id, stream);
+        id
+    });
+    Value::number(id as f64)
+}
+
+fn stream_push_bytes(args: &[Value]) -> Option<Vec<u8>> {
+    let id = parse_stream_id(args)?;
+    let data = args.get(1).map(extract_bytes).unwrap_or_default();
+    let flush = parse_flush_mode(args.get(2));
+    NATIVE_STREAMS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        match reg.slots.get_mut(&id)? {
+            NativeStream::Encoder(enc) => enc.push(&data, flush),
+            NativeStream::Decoder(dec) => dec.push(&data),
+        }
+    })
+}
+
+pub fn native_stream_push(args: Vec<Value>) -> Value {
+    match stream_push_bytes(&args) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+pub fn native_stream_push_text(args: Vec<Value>) -> Value {
+    match stream_push_bytes(&args) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            Value::string(gc_alloc_string(&text))
+        }
+        None => Value::null(),
+    }
+}
+
+fn stream_finish_bytes(args: &[Value]) -> Option<Vec<u8>> {
+    let id = parse_stream_id(args)?;
+    NATIVE_STREAMS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        match reg.slots.get_mut(&id)? {
+            NativeStream::Encoder(enc) => enc.finish(),
+            NativeStream::Decoder(dec) => dec.finish(),
+        }
+    })
+}
+
+pub fn native_stream_finish(args: Vec<Value>) -> Value {
+    match stream_finish_bytes(&args) {
+        Some(out) => bytes_to_value_array(&out),
+        None => Value::null(),
+    }
+}
+
+pub fn native_stream_finish_text(args: Vec<Value>) -> Value {
+    match stream_finish_bytes(&args) {
+        Some(out) => {
+            let text = String::from_utf8_lossy(&out);
+            Value::string(gc_alloc_string(&text))
+        }
+        None => Value::null(),
+    }
+}
+
+pub fn native_stream_reset(args: Vec<Value>) -> Value {
+    let Some(id) = parse_stream_id(&args) else {
+        return Value::boolean(false);
+    };
+    let dict = parse_optional_dict(args.get(1));
+    let ok = NATIVE_STREAMS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        match reg.slots.get_mut(&id) {
+            Some(NativeStream::Encoder(enc)) => {
+                if !enc.reset() {
+                    return false;
+                }
+                if let Some(ref d) = dict {
+                    enc.set_dictionary(d)
+                } else {
+                    true
+                }
+            }
+            Some(NativeStream::Decoder(dec)) => dec.reset(dict.as_deref()),
+            None => false,
+        }
+    });
+    Value::boolean(ok)
+}
+
+pub fn native_stream_close(args: Vec<Value>) -> Value {
+    let Some(id) = parse_stream_id(&args) else {
+        return Value::boolean(false);
+    };
+    let removed = NATIVE_STREAMS.with(|reg| reg.borrow_mut().slots.remove(&id).is_some());
+    Value::boolean(removed)
+}
+
+pub fn native_stream_set_header(args: Vec<Value>) -> Value {
+    let Some(id) = parse_stream_id(&args) else {
+        return Value::boolean(false);
+    };
+    let name = args.get(1).and_then(|v| v.as_str()).map(str::to_string);
+    let comment = args.get(2).and_then(|v| v.as_str()).map(str::to_string);
+    let time = args
+        .get(3)
+        .filter(|v| v.is_number())
+        .map(|v| v.as_number().max(0.0) as u32)
+        .unwrap_or(0);
+    let text = args
+        .get(4)
+        .map(|v| v.is_boolean() && v.as_boolean())
+        .unwrap_or(false);
+    let ok = NATIVE_STREAMS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        match reg.slots.get_mut(&id) {
+            Some(NativeStream::Encoder(enc)) => {
+                enc.set_gzip_header(name.as_deref(), comment.as_deref(), time, text)
+            }
+            _ => false,
+        }
+    });
+    Value::boolean(ok)
+}
+
+pub fn native_stream_get_header(args: Vec<Value>) -> Value {
+    let Some(id) = parse_stream_id(&args) else {
+        return Value::null();
+    };
+    let hdr_opt = NATIVE_STREAMS.with(|reg| {
+        let reg = reg.borrow();
+        match reg.slots.get(&id) {
+            Some(NativeStream::Decoder(dec)) => dec.gzip_header(),
+            _ => None,
+        }
+    });
+    let Some(hdr) = hdr_opt else {
+        return Value::null();
+    };
+    let mut map = get_pooled_map(8);
+    let name_val = hdr
+        .name
+        .as_deref()
+        .map(|s| Value::string(get_or_create_string(s)))
+        .unwrap_or_else(Value::null);
+    let comment_val = hdr
+        .comment
+        .as_deref()
+        .map(|s| Value::string(get_or_create_string(s)))
+        .unwrap_or_else(Value::null);
+    map.insert(MapKey(Value::string(get_or_create_string("name"))), name_val);
+    map.insert(MapKey(Value::string(get_or_create_string("comment"))), comment_val);
+    map.insert(
+        MapKey(Value::string(get_or_create_string("time"))),
+        Value::number(hdr.time as f64),
+    );
+    map.insert(
+        MapKey(Value::string(get_or_create_string("text"))),
+        Value::boolean(hdr.text),
+    );
+    map.insert(
+        MapKey(Value::string(get_or_create_string("os"))),
+        Value::number(hdr.os as f64),
+    );
+    map.insert(
+        MapKey(Value::string(get_or_create_string("xflags"))),
+        Value::number(hdr.xflags as f64),
+    );
+    map.insert(
+        MapKey(Value::string(get_or_create_string("hcrc"))),
+        Value::boolean(hdr.hcrc),
+    );
+    Value::object(gc_allocate(GcData::Object(map)))
 }
 
 #[cfg(feature = "tls")]
@@ -515,6 +866,22 @@ fn resolve_compress_fn(name: &str) -> Option<fn(Vec<Value>) -> Value> {
         "Eronom_nativeBrotliDecompressText" => native_decompress_brotli_text,
         "Eronom_nativeCrc32" => native_checksum_crc32,
         "Eronom_nativeAdler32" => native_checksum_adler32,
+        "Eronom_nativeZlibVersion" => native_zlib_version,
+        "Eronom_nativeZlibCompressWithDict" => native_compress_zlib_with_dict,
+        "Eronom_nativeZlibDecompressWithDict" => native_decompress_zlib_with_dict,
+        "Eronom_nativeZlibDecompressTextWithDict" => native_decompress_zlib_text_with_dict,
+        "Eronom_nativeDeflateCompressWithDict" => native_compress_deflate_with_dict,
+        "Eronom_nativeDeflateDecompressWithDict" => native_decompress_deflate_with_dict,
+        "Eronom_nativeDeflateDecompressTextWithDict" => native_decompress_deflate_text_with_dict,
+        "Eronom_nativeStreamCreate" => native_stream_create,
+        "Eronom_nativeStreamPush" => native_stream_push,
+        "Eronom_nativeStreamPushText" => native_stream_push_text,
+        "Eronom_nativeStreamFinish" => native_stream_finish,
+        "Eronom_nativeStreamFinishText" => native_stream_finish_text,
+        "Eronom_nativeStreamReset" => native_stream_reset,
+        "Eronom_nativeStreamClose" => native_stream_close,
+        "Eronom_nativeStreamSetHeader" => native_stream_set_header,
+        "Eronom_nativeStreamGetHeader" => native_stream_get_header,
         _ => return None,
     };
     Some(f)
