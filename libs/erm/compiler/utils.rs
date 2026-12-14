@@ -1454,6 +1454,61 @@ fn extract_object_prop_expr<'a>(obj_literal: &'a str, prop_name: &str) -> Option
     None
 }
 
+pub(crate) fn extract_idb_default_value_from_args(args_str: &str) -> &str {
+    let args = split_top_level_js_args(args_str);
+    if args.len() >= 4 && !args[3].is_empty() {
+        return args[3];
+    }
+    if let Some(first) = args.first() {
+        if let Some(def_expr) = extract_object_prop_expr(first, "defaultValue") {
+            return def_expr;
+        }
+    }
+    "null"
+}
+
+pub(crate) fn extract_idb_query_binding_and_init(stmt: &str) -> Option<(String, String)> {
+    let eq_pos = stmt.find('=')?;
+    let lhs = stmt[..eq_pos].trim();
+    let rhs = stmt[eq_pos + 1..].trim();
+    let q_idx = rhs.find("useIndexedDBQuery(")?;
+    let args_start = q_idx + "useIndexedDBQuery(".len();
+    let mut scan = JsScanState::new();
+    let mut args_end = None;
+    for (off, c) in rhs[args_start..].char_indices() {
+        let at_root = scan.depth_paren == 0
+            && scan.depth_brace == 0
+            && scan.depth_bracket == 0
+            && !scan.in_single
+            && !scan.in_double
+            && !scan.in_backtick;
+        if at_root && c == ')' {
+            args_end = Some(args_start + off);
+            break;
+        }
+        scan.step_is_top_level(c);
+    }
+    let open_b = lhs.find('[')?;
+    let close_b = lhs[open_b + 1..].find(']')?;
+    let first_ident = lhs[open_b + 1..open_b + 1 + close_b]
+        .split(',')
+        .next()?
+        .trim();
+    if first_ident.is_empty() || !first_ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let inner_args = args_end.map(|end| &rhs[args_start..end]).unwrap_or("");
+    let args = split_top_level_js_args(inner_args);
+    let mut init_expr = "[]".to_string();
+    for arg in args.iter().rev() {
+        if let Some(val) = extract_object_prop_expr(arg, "initialValue") {
+            init_expr = val.to_string();
+            break;
+        }
+    }
+    Some((first_ident.to_string(), init_expr))
+}
+
 pub fn extract_state_variable_init(content: &str, var_name: &str) -> Option<String> {
     for decl in scan_state_decls(content) {
         if decl.var_name != var_name {
@@ -1489,16 +1544,7 @@ pub fn extract_state_variable_init(content: &str, var_name: &str) -> Option<Stri
                         if is_fetch {
                             return Some(format!("await useFetch({})", init_raw));
                         } else if is_indexeddb {
-                            let args = split_top_level_js_args(init_raw);
-                            if args.len() >= 4 && !args[3].is_empty() {
-                                return Some(args[3].to_string());
-                            }
-                            if let Some(first) = args.first() {
-                                if let Some(def_expr) = extract_object_prop_expr(first, "defaultValue") {
-                                    return Some(def_expr.to_string());
-                                }
-                            }
-                            return Some("null".to_string());
+                            return Some(extract_idb_default_value_from_args(init_raw).to_string());
                         } else {
                             return Some(init_raw.to_string());
                         }

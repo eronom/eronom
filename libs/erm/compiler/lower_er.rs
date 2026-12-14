@@ -9,8 +9,9 @@ use super::template_js::ScriptStyleRanges;
 use super::transform::{preprocess_erm_template, strip_template_comments};
 use super::tree::{TreeProcessOptions, process_component_tree_with_options};
 use super::utils::{
-    extract_state_variable_init, find_matching_close_brace, parse_import_default, parse_import_named,
-    read_file_or_vfs, scan_state_decls, strip_leading_export,
+    extract_idb_query_binding_and_init, extract_state_variable_init, find_matching_close_brace,
+    parse_import_default, parse_import_named, read_file_or_vfs, scan_state_decls,
+    strip_leading_export,
 };
 
 #[derive(Debug, Clone)]
@@ -272,6 +273,16 @@ fn is_client_only_stmt(line: &str) -> bool {
         "erm.set(",
         "erm.update(",
         "useState(",
+        "useIndexedDB(",
+        "useIndexedDBQuery(",
+        "createIndexedDBStore(",
+        "openDB(",
+        "deleteDB(",
+        "listDatabases(",
+        "keyRange.",
+        "idb.",
+        "indexedDB.",
+        "IDBKeyRange.",
     ];
     CLIENT_MARKERS.iter().any(|m| t.contains(m))
 }
@@ -324,6 +335,12 @@ fn collect_server_script_lines(
             }
             if brace_depth == 0 {
                 if is_client_only_stmt(trimmed) {
+                    if trimmed.contains("useIndexedDBQuery(") {
+                        if let Some((var_name, init_expr)) = extract_idb_query_binding_and_init(trimmed) {
+                            let clean_init = sanitize_expr_for_er(&init_expr);
+                            lines.push(format!("let {} = {}", var_name, clean_init));
+                        }
+                    }
                     skipping_client_decl = trimmed.contains('{') || trimmed.contains('[') || trimmed.contains('(');
                     if skipping_client_decl {
                         brace_depth = delta_depth(trimmed).max(0) as usize;
@@ -407,6 +424,16 @@ fn has_client_reactivity_usage(scripts: &[String], state_vars: &[String]) -> boo
         "bindMenu(",
         "bindSelect(",
         "erm.init(",
+        "useIndexedDB(",
+        "useIndexedDBQuery(",
+        "createIndexedDBStore(",
+        "openDB(",
+        "deleteDB(",
+        "listDatabases(",
+        "keyRange.",
+        "idb.",
+        "indexedDB.",
+        "IDBKeyRange.",
     ];
     scripts.iter().any(|s| CLIENT_PATTERNS.iter().any(|pat| s.contains(pat)))
 }
