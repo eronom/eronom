@@ -14,6 +14,117 @@ import {
 } from './runtime.js';
 
 const MEM_DATABASES = new Map();
+const STORE_LISTENERS = new Map();
+const TAB_CHANNELS = new Map();
+const TAB_CLIENT_ID = 'erm-tab-' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+let HOOK_SEQ = 0;
+
+function storeChannelKey(dbName, storeName) {
+  return dbName + '\0' + storeName;
+}
+
+function subscribeStore(dbName, storeName, listener) {
+  const key = storeChannelKey(dbName, storeName);
+  let set = STORE_LISTENERS.get(key);
+  if (!set) {
+    set = new Set();
+    STORE_LISTENERS.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = STORE_LISTENERS.get(key);
+    if (current) {
+      current.delete(listener);
+      if (current.size === 0) STORE_LISTENERS.delete(key);
+    }
+  };
+}
+
+function dispatchLocalStoreListeners(dbName, storeNames, key, sourceOrigin, remote) {
+  const list = Array.isArray(storeNames) ? storeNames : [storeNames];
+  for (let i = 0; i < list.length; i++) {
+    const storeName = list[i];
+    const listeners = STORE_LISTENERS.get(storeChannelKey(dbName, storeName));
+    if (!listeners || listeners.size === 0) continue;
+    const evt = { dbName, storeName, key, sourceOrigin, remote: Boolean(remote) };
+    listeners.forEach((fn) => {
+      try {
+        fn(evt);
+      } catch (err) {
+        console.error('[ERM IndexedDB] Store listener error:', err);
+      }
+    });
+  }
+}
+
+function attachTabChannel(dbName) {
+  if (!BROWSER || typeof BroadcastChannel === 'undefined') {
+    return () => {};
+  }
+  let entry = TAB_CHANNELS.get(dbName);
+  if (!entry) {
+    const ch = new BroadcastChannel('eronom:idb:' + dbName);
+    entry = { channel: ch, refs: 0 };
+    ch.onmessage = (event) => {
+      const msg = event && event.data;
+      if (!msg || msg.senderId === TAB_CLIENT_ID || msg.dbName !== dbName) return;
+      dispatchLocalStoreListeners(dbName, msg.storeNames || [], msg.key, msg.senderId, true);
+    };
+    TAB_CHANNELS.set(dbName, entry);
+  }
+  entry.refs += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = TAB_CHANNELS.get(dbName);
+    if (!current) return;
+    current.refs -= 1;
+    if (current.refs <= 0) {
+      try {
+        current.channel.close();
+      } catch (_err) {
+        // Ignore channel close errors
+      }
+      TAB_CHANNELS.delete(dbName);
+    }
+  };
+}
+
+function emitStoreChange(dbName, storeNames, key, sourceOrigin, syncTabs) {
+  const list = Array.isArray(storeNames) ? storeNames : [storeNames];
+  dispatchLocalStoreListeners(dbName, list, key, sourceOrigin, false);
+  if (syncTabs && BROWSER && typeof BroadcastChannel !== 'undefined') {
+    const existing = TAB_CHANNELS.get(dbName);
+    if (existing) {
+      try {
+        existing.channel.postMessage({
+          dbName,
+          storeNames: list,
+          key,
+          senderId: TAB_CLIENT_ID,
+          ts: Date.now(),
+        });
+      } catch (_err) {
+        // Ignore non-cloneable key payloads
+      }
+    } else {
+      try {
+        const tempCh = new BroadcastChannel('eronom:idb:' + dbName);
+        tempCh.postMessage({
+          dbName,
+          storeNames: list,
+          key,
+          senderId: TAB_CLIENT_ID,
+          ts: Date.now(),
+        });
+        tempCh.close();
+      } catch (_err) {
+        // Ignore broadcast failure
+      }
+    }
+  }
+}
 
 function hasNativeIndexedDB() {
   if (!BROWSER) return false;
@@ -397,9 +508,10 @@ function wrapNativeTransaction(rawTx, dbWrapper) {
   };
 }
 
-function wrapNativeDatabase(rawDb) {
+function wrapNativeDatabase(rawDb, handlers = {}) {
   let closed = false;
   const origClose = rawDb.close.bind(rawDb);
+  const syncTabs = Boolean(handlers && handlers.syncTabs);
 
   const wrapper = {
     raw: rawDb,
@@ -438,6 +550,16 @@ function wrapNativeDatabase(rawDb) {
       const names = Array.isArray(storeNames) ? storeNames : [storeNames];
       const rawTx = rawDb.transaction(names, mode);
       const txWrapper = wrapNativeTransaction(rawTx, wrapper);
+      const writeOrigin = wrapper._writeOrigin || null;
+      const writeKey = wrapper._writeKey;
+      wrapper._writeOrigin = null;
+      wrapper._writeKey = undefined;
+      if (mode !== 'readonly') {
+        txWrapper.done.then(
+          () => emitStoreChange(rawDb.name, names, writeKey, writeOrigin, syncTabs),
+          () => {},
+        );
+      }
       if (typeof fn !== 'function') {
         return txWrapper;
       }
@@ -888,6 +1010,11 @@ function openMemoryDatabase(name, version, handlers = {}) {
           throw createDomError('NotFoundError', `Object store '${names[i]}' not found`);
         }
       }
+      const syncTabs = Boolean(handlers && handlers.syncTabs);
+      const writeOrigin = wrapper._writeOrigin || null;
+      const writeKey = wrapper._writeKey;
+      wrapper._writeOrigin = null;
+      wrapper._writeKey = undefined;
       const snapshot = mode !== 'readonly' ? snapshotMemoryStores(dbState, names) : null;
       const txState = { mode, aborted: false };
       let resolveDone;
@@ -896,6 +1023,12 @@ function openMemoryDatabase(name, version, handlers = {}) {
         resolveDone = res;
         rejectDone = rej;
       });
+      if (mode !== 'readonly') {
+        donePromise.then(
+          () => emitStoreChange(name, names, writeKey, writeOrigin, syncTabs),
+          () => {},
+        );
+      }
       const txWrapper = {
         raw: null,
         db: wrapper,
@@ -1083,7 +1216,7 @@ export function openDB(name, version = 1, handlers = {}) {
     req.onupgradeneeded = (event) => {
       const rawDb = req.result;
       const rawTx = req.transaction;
-      wrapper = wrapNativeDatabase(rawDb);
+      wrapper = wrapNativeDatabase(rawDb, handlers);
       const txWrapper = wrapNativeTransaction(rawTx, wrapper);
       wrapper._upgradeTx = txWrapper;
 
@@ -1117,7 +1250,7 @@ export function openDB(name, version = 1, handlers = {}) {
 
     req.onsuccess = () => {
       const rawDb = req.result;
-      const db = wrapper || wrapNativeDatabase(rawDb);
+      const db = wrapper || wrapNativeDatabase(rawDb, handlers);
       db._upgradeTx = null;
 
       rawDb.onversionchange = (event) => {
@@ -1188,10 +1321,601 @@ export async function listDatabases() {
   return [];
 }
 
+function normalizeHookArgs(dbOrOpts, storeName, key, defaultValue, options) {
+  if (dbOrOpts && typeof dbOrOpts === 'object' && !Array.isArray(dbOrOpts)) {
+    const cfg = dbOrOpts;
+    return {
+      dbName: cfg.db || cfg.name || 'erm-default',
+      storeName: cfg.store || cfg.storeName || 'kv',
+      key: cfg.key !== undefined ? cfg.key : 'default',
+      defaultValue: cfg.defaultValue !== undefined ? cfg.defaultValue : null,
+      options: cfg,
+    };
+  }
+  return {
+    dbName: dbOrOpts,
+    storeName,
+    key,
+    defaultValue,
+    options: options || {},
+  };
+}
+
+function buildDefaultUpgrade(storeName, userUpgrade, storesSchema) {
+  return (db, oldVersion, newVersion, tx) => {
+    if (storesSchema && typeof storesSchema === 'object') {
+      const names = Object.keys(storesSchema);
+      for (let i = 0; i < names.length; i++) {
+        const sName = names[i];
+        const sCfg = storesSchema[sName] || {};
+        const store = db.ensureStore(sName, {
+          keyPath: sCfg.keyPath !== undefined ? sCfg.keyPath : null,
+          autoIncrement: Boolean(sCfg.autoIncrement),
+        });
+        if (sCfg.indexes && typeof sCfg.indexes === 'object') {
+          const idxNames = Object.keys(sCfg.indexes);
+          for (let j = 0; j < idxNames.length; j++) {
+            const iName = idxNames[j];
+            const iCfg = sCfg.indexes[iName] || {};
+            const kp = iCfg.keyPath !== undefined ? iCfg.keyPath : iName;
+            store.ensureIndex(iName, kp, {
+              unique: Boolean(iCfg.unique),
+              multiEntry: Boolean(iCfg.multiEntry),
+            });
+          }
+        }
+      }
+    }
+    if (typeof userUpgrade === 'function') {
+      userUpgrade(db, oldVersion, newVersion, tx);
+    }
+    if (storeName && !db.objectStoreNames.includes(storeName)) {
+      db.ensureStore(storeName);
+    }
+  };
+}
+
+/**
+ * Create a reactive ERM signal persisted to an IndexedDB key with async hydration,
+ * coalesced writes, write-epoch race protection, and optional BroadcastChannel tab sync.
+ */
+export function useIndexedDB(dbOrOpts, storeName, key, defaultValue, options = {}) {
+  const parsed = normalizeHookArgs(dbOrOpts, storeName, key, defaultValue, options);
+  const opts = parsed.options || {};
+  const dbName = parsed.dbName;
+  const targetStore = parsed.storeName;
+  const targetKey = parsed.key;
+  const version = Number.isInteger(opts.version) && opts.version >= 1 ? opts.version : 1;
+  const debounceMs = typeof opts.debounceMs === 'number' && opts.debounceMs >= 0 ? opts.debounceMs : 0;
+  const syncTabs = Boolean(opts.syncTabs);
+  const fallback = opts.fallback !== undefined ? opts.fallback : (BROWSER ? null : 'memory');
+  const hmrKey = opts.hmrKey || ('__erm_idb:' + dbName + ':' + targetStore + ':' + String(targetKey));
+
+  const state = erm.init(cloneStructured(parsed.defaultValue), hmrKey);
+
+  if (state.__ermIdbMeta) {
+    const meta = state.__ermIdbMeta;
+    meta.updateCallbacks(opts);
+    meta.attachLifecycle();
+    return state;
+  }
+
+  HOOK_SEQ += 1;
+  const hookOrigin = 'erm-hook-' + HOOK_SEQ;
+  const [getReady, setReady] = createSignal(false);
+  const [getLoading, setLoading] = createSignal(true);
+  const [getError, setError] = createSignal(null);
+
+  let writeEpoch = 0;
+  let hydrated = false;
+  let disposed = false;
+  let dbPromise = null;
+  let persistTimer = null;
+  let pendingValue = undefined;
+  let hasPendingWrite = false;
+  let flushWaiters = [];
+  let onLoadCb = opts.onLoad || null;
+  let onErrorCb = opts.onError || null;
+  let onSyncCb = opts.onSync || null;
+  const rawSet = state._set;
+
+  const getOpenDb = () => {
+    if (!dbPromise) {
+      dbPromise = openDB(dbName, version, {
+        upgrade: buildDefaultUpgrade(targetStore, opts.upgrade, opts.stores),
+        fallback,
+        syncTabs,
+        terminated: () => {
+          dbPromise = null;
+        },
+      }).catch((err) => {
+        dbPromise = null;
+        throw err;
+      });
+    }
+    return dbPromise;
+  };
+
+  const resolveWaiters = (err) => {
+    const waiters = flushWaiters;
+    flushWaiters = [];
+    for (let i = 0; i < waiters.length; i++) {
+      if (err) waiters[i].reject(err);
+      else waiters[i].resolve();
+    }
+  };
+
+  const commitPendingWrite = async () => {
+    if (!hasPendingWrite) {
+      resolveWaiters(null);
+      return;
+    }
+    const valToWrite = pendingValue;
+    hasPendingWrite = false;
+    pendingValue = undefined;
+    try {
+      const db = await getOpenDb();
+      const encoded = typeof opts.serialize === 'function'
+        ? opts.serialize(valToWrite)
+        : cloneStructured(valToWrite);
+      db._writeOrigin = hookOrigin;
+      db._writeKey = targetKey;
+      await db.put(targetStore, encoded, targetKey);
+      if (hasPendingWrite) {
+        await commitPendingWrite();
+      } else {
+        resolveWaiters(null);
+      }
+    } catch (err) {
+      setError(err);
+      if (typeof onErrorCb === 'function') onErrorCb(err);
+      resolveWaiters(err);
+    }
+  };
+
+  const schedulePersist = (nextVal) => {
+    pendingValue = cloneStructured(nextVal);
+    hasPendingWrite = true;
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (debounceMs <= 0) {
+      queueMicrotask(() => {
+        if (persistTimer === null && hasPendingWrite) {
+          commitPendingWrite();
+        }
+      });
+    } else {
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        commitPendingWrite();
+      }, debounceMs);
+    }
+  };
+
+  const flush = () => {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!hasPendingWrite) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      flushWaiters.push({ resolve, reject });
+      commitPendingWrite();
+    });
+  };
+
+  const loadFromStore = (isReload = false) => {
+    const readEpoch = writeEpoch;
+    setLoading(true);
+    const p = (async () => {
+      try {
+        const db = await getOpenDb();
+        const stored = await db.get(targetStore, targetKey);
+        if (disposed) return;
+        if (isReload || writeEpoch === readEpoch) {
+          if (stored !== undefined) {
+            const decoded = typeof opts.deserialize === 'function' ? opts.deserialize(stored) : stored;
+            untrack(() => rawSet(decoded));
+            if (typeof onLoadCb === 'function') onLoadCb(decoded);
+          }
+        }
+        hydrated = true;
+        setReady(true);
+        setLoading(false);
+        setError(null);
+      } catch (err) {
+        if (!disposed) {
+          hydrated = true;
+          setError(err);
+          setReady(true);
+          setLoading(false);
+          if (typeof onErrorCb === 'function') onErrorCb(err);
+        }
+      }
+    })();
+    trackPromise(p);
+    return p;
+  };
+
+  const remove = async () => {
+    writeEpoch += 1;
+    hasPendingWrite = false;
+    pendingValue = undefined;
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    rawSet(cloneStructured(parsed.defaultValue));
+    try {
+      const db = await getOpenDb();
+      db._writeOrigin = hookOrigin;
+      db._writeKey = targetKey;
+      await db.delete(targetStore, targetKey);
+    } catch (err) {
+      setError(err);
+      if (typeof onErrorCb === 'function') onErrorCb(err);
+    }
+  };
+
+  state._set = (nextVal) => {
+    writeEpoch += 1;
+    rawSet(nextVal);
+    if (hydrated || opts.persistBeforeHydrate !== false) {
+      schedulePersist(nextVal);
+    }
+  };
+
+  const attachLifecycle = () => {
+    disposed = false;
+    const unsubStore = subscribeStore(dbName, targetStore, (evt) => {
+      if (evt.sourceOrigin === hookOrigin) return;
+      if (evt.key !== undefined && compareIdbKeys(evt.key, targetKey) !== 0) return;
+      loadFromStore(true).then(() => {
+        if (evt.remote && typeof onSyncCb === 'function') {
+          onSyncCb(untrack(() => erm.get(state)));
+        }
+      });
+    });
+    const unsubTab = syncTabs ? attachTabChannel(dbName) : () => {};
+    onCleanup(() => {
+      disposed = true;
+      unsubStore();
+      unsubTab();
+      if (persistTimer !== null) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+        if (hasPendingWrite) {
+          commitPendingWrite();
+        }
+      }
+    });
+  };
+
+  Object.defineProperty(state, 'ready', {
+    get() { return getReady(); },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, 'loading', {
+    get() { return getLoading(); },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, 'error', {
+    get() { return getError(); },
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, 'flush', {
+    value: flush,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, 'reload', {
+    value: () => loadFromStore(true),
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, 'remove', {
+    value: remove,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(state, '__ermIdbMeta', {
+    value: {
+      updateCallbacks(nextOpts) {
+        if (nextOpts) {
+          onLoadCb = nextOpts.onLoad || null;
+          onErrorCb = nextOpts.onError || null;
+          onSyncCb = nextOpts.onSync || null;
+        }
+      },
+      attachLifecycle,
+      get hydrated() { return hydrated; },
+    },
+    enumerable: false,
+    configurable: true,
+  });
+
+  attachLifecycle();
+  loadFromStore(false);
+
+  return state;
+}
+
+/**
+ * Reactive IndexedDB collection/index query resource matching ERM createResource tuple semantics.
+ */
+export function useIndexedDBQuery(dbOrName, storeName, options = {}) {
+  let dbName = dbOrName;
+  let targetStore = storeName;
+  let opts = options || {};
+  if (dbOrName && typeof dbOrName === 'object' && !Array.isArray(dbOrName)) {
+    opts = storeName && typeof storeName === 'object' ? storeName : opts;
+    dbName = dbOrName.name || dbOrName.db || 'erm-default';
+    targetStore = opts.store || opts.storeName || targetStore;
+    if (!opts.upgrade && typeof dbOrName._buildUpgrade === 'function') {
+      opts = { ...opts, upgrade: dbOrName._buildUpgrade, version: dbOrName.version || opts.version };
+    }
+  }
+
+  const initial = opts.initialValue !== undefined ? cloneStructured(opts.initialValue) : [];
+  const [rows, setRows] = createSignal(initial);
+  const [loading, setLoading] = createSignal(true);
+  const [error, setError] = createSignal(undefined);
+
+  const version = Number.isInteger(opts.version) && opts.version >= 1 ? opts.version : 1;
+  const syncTabs = Boolean(opts.syncTabs);
+  const fallback = opts.fallback !== undefined ? opts.fallback : (BROWSER ? null : 'memory');
+
+  let activeReqId = 0;
+  let disposed = false;
+  let dbPromise = null;
+
+  const getOpenDb = () => {
+    if (!dbPromise) {
+      dbPromise = openDB(dbName, version, {
+        upgrade: buildDefaultUpgrade(targetStore, opts.upgrade, opts.stores),
+        fallback,
+        syncTabs,
+        terminated: () => {
+          dbPromise = null;
+        },
+      }).catch((err) => {
+        dbPromise = null;
+        throw err;
+      });
+    }
+    return dbPromise;
+  };
+
+  const refetch = () => {
+    const reqId = ++activeReqId;
+    setLoading(true);
+    setError(undefined);
+
+    const resolvedRange = typeof opts.range === 'function' ? opts.range() : opts.range;
+    const resolvedIndex = typeof opts.index === 'function' ? opts.index() : opts.index;
+    const resolvedDirection = typeof opts.direction === 'function' ? opts.direction() : (opts.direction || 'next');
+    const resolvedLimit = typeof opts.limit === 'function' ? opts.limit() : opts.limit;
+
+    const p = (async () => {
+      try {
+        const db = await getOpenDb();
+        let data;
+        if (resolvedIndex) {
+          if (resolvedDirection === 'next' && typeof opts.filter !== 'function') {
+            data = await db.getAllFromIndex(targetStore, resolvedIndex, resolvedRange, resolvedLimit);
+          } else {
+            data = await db.iterateIndex(targetStore, resolvedIndex, {
+              range: resolvedRange,
+              direction: resolvedDirection,
+              limit: resolvedLimit !== undefined ? resolvedLimit : Infinity,
+            });
+          }
+        } else if (resolvedDirection === 'next' && typeof opts.filter !== 'function') {
+          data = await db.getAll(targetStore, resolvedRange, resolvedLimit);
+        } else {
+          data = await db.iterate(targetStore, {
+            range: resolvedRange,
+            direction: resolvedDirection,
+            limit: resolvedLimit !== undefined ? resolvedLimit : Infinity,
+          });
+        }
+        if (disposed || reqId !== activeReqId) return;
+        let out = Array.isArray(data) ? data : [];
+        if (typeof opts.filter === 'function') {
+          out = out.filter(opts.filter);
+        }
+        if (typeof opts.map === 'function') {
+          out = out.map(opts.map);
+        }
+        batch(() => {
+          setRows(out);
+          setLoading(false);
+        });
+      } catch (err) {
+        if (!disposed && reqId === activeReqId) {
+          batch(() => {
+            setError(err);
+            setLoading(false);
+          });
+        }
+      }
+    })();
+    trackPromise(p);
+    return p;
+  };
+
+  if (typeof opts.deps === 'function') {
+    createEffect(() => {
+      opts.deps();
+      refetch();
+    });
+  } else {
+    refetch();
+  }
+
+  const unsubStore = subscribeStore(dbName, targetStore, () => {
+    refetch();
+  });
+  const unsubTab = syncTabs ? attachTabChannel(dbName) : () => {};
+
+  onCleanup(() => {
+    disposed = true;
+    unsubStore();
+    unsubTab();
+  });
+
+  return [rows, {
+    loading,
+    error,
+    refetch,
+    mutate: (val) => setRows(val),
+  }];
+}
+
+/**
+ * Declarative IndexedDB schema store factory with automatic upgrades and version migrations.
+ */
+export function createIndexedDBStore(config) {
+  if (!config || !config.name) {
+    throw createDomError('TypeError', 'createIndexedDBStore({ name, ... }) requires a database name');
+  }
+  const dbName = config.name;
+  const version = Number.isInteger(config.version) && config.version >= 1 ? config.version : 1;
+  const syncTabs = Boolean(config.syncTabs);
+  const fallback = config.fallback !== undefined ? config.fallback : (BROWSER ? null : 'memory');
+
+  const buildUpgrade = (db, oldVersion, newVersion, tx) => {
+    if (config.stores && typeof config.stores === 'object') {
+      const storeNames = Object.keys(config.stores);
+      for (let i = 0; i < storeNames.length; i++) {
+        const sName = storeNames[i];
+        const sCfg = config.stores[sName] || {};
+        const store = db.ensureStore(sName, {
+          keyPath: sCfg.keyPath !== undefined ? sCfg.keyPath : null,
+          autoIncrement: Boolean(sCfg.autoIncrement),
+        });
+        if (sCfg.indexes && typeof sCfg.indexes === 'object') {
+          const idxNames = Object.keys(sCfg.indexes);
+          for (let j = 0; j < idxNames.length; j++) {
+            const iName = idxNames[j];
+            const iCfg = sCfg.indexes[iName] || {};
+            const kp = iCfg.keyPath !== undefined ? iCfg.keyPath : iName;
+            store.ensureIndex(iName, kp, {
+              unique: Boolean(iCfg.unique),
+              multiEntry: Boolean(iCfg.multiEntry),
+            });
+          }
+        }
+      }
+    }
+    if (config.versions && typeof config.versions === 'object') {
+      for (let v = oldVersion + 1; v <= newVersion; v++) {
+        const migrate = config.versions[v];
+        if (typeof migrate === 'function') {
+          migrate(db, tx);
+        }
+      }
+    }
+    if (typeof config.upgrade === 'function') {
+      config.upgrade(db, oldVersion, newVersion, tx);
+    }
+  };
+
+  let cachedPromise = null;
+
+  const open = () => {
+    if (!cachedPromise) {
+      cachedPromise = openDB(dbName, version, {
+        upgrade: buildUpgrade,
+        syncTabs,
+        fallback,
+        blocked: config.blocked,
+        blocking: config.blocking,
+        terminated: () => {
+          cachedPromise = null;
+          if (typeof config.terminated === 'function') config.terminated();
+        },
+      }).catch((err) => {
+        cachedPromise = null;
+        throw err;
+      });
+    }
+    return cachedPromise;
+  };
+
+  const close = async () => {
+    if (!cachedPromise) return;
+    const p = cachedPromise;
+    cachedPromise = null;
+    const db = await p;
+    db.close();
+  };
+
+  const deleteDatabase = async () => {
+    await close();
+    return deleteDB(dbName, { fallback, blocked: config.blocked });
+  };
+
+  const store = (storeName) => ({
+    get: (k) => open().then((db) => db.get(storeName, k)),
+    getKey: (q) => open().then((db) => db.getKey(storeName, q)),
+    getAll: (q, count) => open().then((db) => db.getAll(storeName, q, count)),
+    getAllKeys: (q, count) => open().then((db) => db.getAllKeys(storeName, q, count)),
+    count: (q) => open().then((db) => db.count(storeName, q)),
+    put: (val, k) => open().then((db) => db.put(storeName, val, k)),
+    add: (val, k) => open().then((db) => db.add(storeName, val, k)),
+    putMany: (vals, keys) => open().then((db) => db.putMany(storeName, vals, keys)),
+    delete: (q) => open().then((db) => db.delete(storeName, q)),
+    deleteMany: (keys) => open().then((db) => db.deleteMany(storeName, keys)),
+    clear: () => open().then((db) => db.clear(storeName)),
+    getFromIndex: (idx, q) => open().then((db) => db.getFromIndex(storeName, idx, q)),
+    getAllFromIndex: (idx, q, count) => open().then((db) => db.getAllFromIndex(storeName, idx, q, count)),
+    keysFromIndex: (idx, q, count) => open().then((db) => db.keysFromIndex(storeName, idx, q, count)),
+    countFromIndex: (idx, q) => open().then((db) => db.countFromIndex(storeName, idx, q)),
+    iterate: (opts) => open().then((db) => db.iterate(storeName, opts)),
+    iterateIndex: (idx, opts) => open().then((db) => db.iterateIndex(storeName, idx, opts)),
+  });
+
+  return {
+    name: dbName,
+    version,
+    _buildUpgrade: buildUpgrade,
+    open,
+    close,
+    deleteDatabase,
+    transaction: (storeNames, mode, fn) => open().then((db) => db.transaction(storeNames, mode, fn)),
+    store,
+    useKey: (storeName, k, defaultVal, opts = {}) =>
+      useIndexedDB(dbName, storeName, k, defaultVal, {
+        version,
+        upgrade: buildUpgrade,
+        syncTabs,
+        fallback,
+        ...opts,
+      }),
+    useQuery: (storeName, opts = {}) =>
+      useIndexedDBQuery(dbName, storeName, {
+        version,
+        upgrade: buildUpgrade,
+        syncTabs,
+        fallback,
+        ...opts,
+      }),
+  };
+}
+
 export const idb = {
   isIndexedDBSupported,
   openDB,
   deleteDB,
   listDatabases,
   keyRange,
+  useIndexedDB,
+  useIndexedDBQuery,
+  createIndexedDBStore,
 };
