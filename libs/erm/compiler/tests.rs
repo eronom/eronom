@@ -2437,6 +2437,25 @@ fn test_ssr_and_ppr_lower_client_reactive_for_and_if_hydration() {
     );
 }
 
+#[test]
+fn test_minified_runtime_spa_router_rewrites_zero_whitespace_imports() {
+    let runtime_src = include_str!("../../init/modules/erm/runtime.js");
+    let stripped = super::minify::strip_hmr_for_prod(runtime_src);
+    let minified = super::minify::minify_js(&stripped);
+    assert!(
+        minified.contains(r#"/\bfrom\s*(['"])(\/[^'"]+)\1/g"#),
+        "Minified runtime must preserve zero-whitespace `from'/assets/...'` SPA import rewriting"
+    );
+    assert!(
+        minified.contains(r#"/\bimport\s*(['"])(\/[^'"]+)\1/g"#),
+        "Minified runtime must preserve zero-whitespace `import'/assets/...'` SPA import rewriting"
+    );
+    assert!(
+        minified.contains("delete el.__erm_rendered"),
+        "SPA navigate() must clear cached directive render markers on reconciled anchors"
+    );
+}
+
 
 
 

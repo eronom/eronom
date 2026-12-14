@@ -1482,13 +1482,20 @@ async function navigate(path, push = true) {
     // Clean up previous dynamically injected page scripts
     document.querySelectorAll('head script.__erm_script').forEach(s => s.remove());
 
+    // Reset cached directive state on reconciled anchors so new page scripts re-render cleanly
+    document.querySelectorAll('[id^="erm-if-"], [id^="erm-for-"]').forEach(el => {
+      delete el.__erm_last_html;
+      delete el.__erm_last_items;
+      delete el.__erm_rendered;
+    });
+
     // Execute new page scripts
     for (const item of scriptData) {
       if (item.type === 'module') {
         const origin = location.origin;
         const moduleCode = item.text
-          .replace(/\bfrom\s+(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
-          .replace(/\bimport\s+(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
+          .replace(/\bfrom\s*(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
+          .replace(/\bimport\s*(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
           .replace(/\bimport\s*\(\s*(['"])(\/[^'"]+)\1\s*\)/g, `import("${origin}$2")`);
         const blob = new Blob([moduleCode], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
@@ -1709,8 +1716,8 @@ export async function applyErmHmr(targetPath, timestamp) {
       if (item.type === 'module') {
         const origin = location.origin;
         const moduleCode = item.text
-          .replace(/\bfrom\s+(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
-          .replace(/\bimport\s+(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
+          .replace(/\bfrom\s*(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
+          .replace(/\bimport\s*(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
           .replace(/\bimport\s*\(\s*(['"])(\/[^'"]+)\1\s*\)/g, `import("${origin}$2")`);
         const blob = new Blob([moduleCode], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
