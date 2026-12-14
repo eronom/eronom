@@ -2312,6 +2312,52 @@ fn test_child_component_with_indexeddb_not_elided() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn test_slotted_component_preserves_for_and_if_anchor_ids() {
+    let page_src = r#"
+    <script>
+        import Stack from '@eds/Stack.erm';
+        import Card from '@eds/Card.erm';
+        let items = useState(["one"]);
+        let showExtra = useState(true);
+    </script>
+    <Stack>
+        <Card>
+            <ul>
+                @for item in items {
+                    <li>{item}</li>
+                } @empty {
+                    <li>empty</li>
+                }
+            </ul>
+            @if (showExtra) {
+                <p>Shown</p>
+            } @else {
+                <p>Hidden</p>
+            }
+        </Card>
+    </Stack>
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", page_src, false, &params).unwrap();
+    assert!(
+        html.contains("id=\"erm-for-0\"") && html.contains("renderFor(\"erm-for-0\""),
+        "Slotted @for HTML anchor id and renderFor target must match:\n{}",
+        html
+    );
+    assert!(
+        html.contains("id=\"erm-if-0\"") && html.contains("renderIf(\"erm-if-0\""),
+        "Slotted @if HTML anchor id and renderIf target must match:\n{}",
+        html
+    );
+    assert!(
+        !html.contains("-erm-for-0") && !html.contains("-erm-if-0"),
+        "Slotted outer block anchors must not receive mismatched slot prefixes:\n{}",
+        html
+    );
+}
+
+
 
 
 

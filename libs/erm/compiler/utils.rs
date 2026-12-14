@@ -1099,14 +1099,25 @@ fn is_compiler_generated_id(id: &str) -> bool {
 
 /// Prefix only compiler-generated ERM IDs (`erm-bind-`, `erm-evt-`, `erm-attr-`, `erm-if-`, `erm-for-`, `erm-prov-`, `erm-suspense-`)
 /// inside slotted child content so user-authored DOM IDs remain directly addressable by the parent.
+/// Parent `@if`/`@for` anchor IDs (`erm-if-*`/`erm-for-*`) whose scripts live in outer `block_logic`
+/// are kept intact unless referenced inside `scripts`, preserving DOM/script anchor matching.
 pub fn scope_generated_ids(html: &mut String, scripts: &mut [String], prefix: &str) {
+    let has_script_ref = |id: &str| {
+        let dq = format!("\"{}\"", id);
+        let sq = format!("'{}'", id);
+        scripts.iter().any(|s| s.contains(&dq) || s.contains(&sq))
+    };
+    let should_scope = |id: &str| {
+        is_compiler_generated_id(id)
+            && ((!id.starts_with("erm-if-") && !id.starts_with("erm-for-")) || has_script_ref(id))
+    };
     let ids: Vec<String> = extract_attr_values(html, "id")
         .into_iter()
-        .filter(|id| is_compiler_generated_id(id))
+        .filter(|id| should_scope(id))
         .collect();
     let bind_ids: Vec<String> = extract_attr_values(html, "data-erm-bind-id")
         .into_iter()
-        .filter(|id| is_compiler_generated_id(id))
+        .filter(|id| should_scope(id))
         .collect();
     rewrite_attr_and_script_refs(html, scripts, "id", &ids, &[], prefix, prefix, "");
     rewrite_attr_and_script_refs(html, scripts, "data-erm-bind-id", &bind_ids, &ids, prefix, prefix, "");
