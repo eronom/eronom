@@ -2128,6 +2128,190 @@ fn test_prune_unused_eds_css_and_prod_output_treeshakes_css() {
     assert!(!prod_html.contains(".eds-p-3xl{"), "Unused EDS utility should not ship in prod:\n{}", prod_html);
 }
 
+#[test]
+fn test_indexeddb_js_minifies_and_conditional_auto_imports() {
+    let idb_src = include_str!("../../init/modules/erm/indexeddb.js");
+    let min_idb = super::minify::minify_js(idb_src);
+    assert!(min_idb.len() > 2000 && !min_idb.contains("// Eronom"));
+    assert!(min_idb.contains("export function openDB("));
+    assert!(min_idb.contains("export function useIndexedDB("));
+    assert!(min_idb.contains("export function useIndexedDBQuery("));
+    assert!(min_idb.contains("export function createIndexedDBStore("));
+    assert!(min_idb.contains("export const keyRange="));
+
+    let params = std::collections::HashMap::new();
+
+    // Pages without IndexedDB (even containing "sidebar") must not auto-import indexeddb.js
+    let non_idb_page = r#"
+    <script>
+        const sidebar = useState(true);
+    </script>
+    <div class="sidebar">{sidebar}</div>
+    "#;
+    let non_idb_html = process_erm_component(".", non_idb_page, false, &params).unwrap();
+    assert!(
+        !non_idb_html.contains("/modules/erm/indexeddb.js"),
+        "Pages without IndexedDB APIs must not import indexeddb.js:\n{}",
+        non_idb_html
+    );
+
+    // Pages using useIndexedDB, openDB, keyRange, or explicit import auto-import only used exports
+    let idb_page = r#"
+    <script>
+        import { openDB, keyRange } from 'erm/indexeddb';
+        const notes = useIndexedDB("app-db", "notes", "drafts", ["initial"]);
+        async function loadFiltered() {
+            const db = await openDB("app-db", 1, {});
+            return await db.getAll("notes", keyRange.lowerBound("a"));
+        }
+    </script>
+    <p>{notes}</p>
+    <button onClick={loadFiltered}>Load</button>
+    "#;
+    let idb_html = process_erm_component(".", idb_page, false, &params).unwrap();
+    assert!(
+        idb_html.contains("from '/modules/erm/indexeddb.js'"),
+        "Expected auto-import from /modules/erm/indexeddb.js:\n{}",
+        idb_html
+    );
+    assert!(idb_html.contains("useIndexedDB"), "Missing useIndexedDB import:\n{}", idb_html);
+    assert!(idb_html.contains("openDB"), "Missing openDB import:\n{}", idb_html);
+    assert!(idb_html.contains("keyRange"), "Missing keyRange import:\n{}", idb_html);
+    assert!(
+        !idb_html.contains("erm.get(openDB)"),
+        "Explicit client module import must not rewrite openDB as a reactive state var:\n{}",
+        idb_html
+    );
+    assert!(
+        !idb_html.contains("await useIndexedDB("),
+        "useIndexedDB must not be rewritten with await:\n{}",
+        idb_html
+    );
+    assert!(
+        idb_html.contains("[\"initial\"]") || idb_html.contains("[ \"initial\" ]"),
+        "Expected SSR initial defaultValue pre-population:\n{}",
+        idb_html
+    );
+}
+
+#[test]
+fn test_indexeddb_bare_hook_and_ssr_ppr_lowering() {
+    let bad_markup = "<p>useIndexedDB(\"db\", \"store\", \"k\", 0)</p>";
+    let params = std::collections::HashMap::new();
+    assert!(
+        process_erm_component(".", bad_markup, false, &params).is_err(),
+        "Bare useIndexedDB call in markup should be rejected"
+    );
+
+    let ssr_src = r#"
+    <script>
+        const theme = useIndexedDB("app", "prefs", "theme", "light");
+        const [items, itemsMeta] = useIndexedDBQuery("app", "todos", { initialValue: ["T1"] });
+        async function saveAll() {
+            const db = await openDB("app", 1, {});
+            await db.put("prefs", "dark", "theme");
+        }
+    </script>
+    <main>
+        <span>{theme}</span>
+        <ul>@for item in items {<li>{item}</li>}</ul>
+        <button onClick={saveAll}>Save</button>
+    </main>
+    "#;
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        ".",
+        ssr_src,
+        "render_page_idb",
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(!lowered.is_pure_static);
+    assert!(lowered.uses_client_runtime);
+    let (server_prelude, _) = lowered
+        .er_source
+        .split_once("let __erm_buf = []")
+        .expect("lowered .er builder should contain __erm_buf");
+    assert!(
+        !server_prelude.contains("openDB(")
+            && !server_prelude.contains("useIndexedDB(")
+            && !server_prelude.contains("useIndexedDBQuery("),
+        "Lowered server prelude must exclude client IndexedDB calls:\n{}",
+        server_prelude
+    );
+    assert!(
+        server_prelude.contains("let theme = \"light\""),
+        "Lowered server prelude must preserve useIndexedDB SSR default:\n{}",
+        server_prelude
+    );
+    assert!(
+        server_prelude.contains("let items = [\"T1\"]"),
+        "Lowered server prelude must preserve useIndexedDBQuery initialValue:\n{}",
+        server_prelude
+    );
+    assert!(
+        lowered.er_source.contains("/modules/erm/indexeddb.js"),
+        "Lowered client HTML wrapper must retain /modules/erm/indexeddb.js import:\n{}",
+        lowered.er_source
+    );
+
+    let ppr_src = r#"
+    <script>
+        const count = useIndexedDB("app", "prefs", "count", 7);
+    </script>
+    <header>Static Banner</header>
+    <Loading fallback={<p>Loading...</p>}>
+        <span>Count: {count}</span>
+    </Loading>
+    "#;
+    let ppr = compile_erm_to_ppr_page(".", ppr_src, "render_ppr_idb", false, true).unwrap();
+    assert!(ppr.uses_client_runtime);
+    let shell = ppr.shell_html.expect("PPR shell html");
+    assert!(shell.contains("/modules/erm/indexeddb.js"), "PPR shell should retain indexeddb import:\n{}", shell);
+}
+
+#[test]
+fn test_child_component_with_indexeddb_not_elided() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("eronom_idb_comp_{}", unique));
+    std::fs::create_dir_all(tmp.join("components")).unwrap();
+
+    std::fs::write(
+        tmp.join("components/DraftBox.erm"),
+        r#"
+        <script>
+            const draft = useIndexedDB("app-db", "drafts", "hero", "Hello Draft");
+        </script>
+        <div class="draft-box">{draft}</div>
+        "#,
+    )
+    .unwrap();
+    let page_src = r#"
+    <script>
+        import DraftBox from './components/DraftBox.erm';
+    </script>
+    <section>
+        <DraftBox />
+    </section>
+    "#;
+    let page_file = tmp.join("index.erm");
+    std::fs::write(&page_file, page_src).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(page_file.to_str().unwrap(), page_src, false, &params).unwrap();
+    assert!(
+        html.contains("/modules/erm/indexeddb.js"),
+        "Child component using useIndexedDB must prevent static elision and propagate module import:\n{}",
+        html
+    );
+    assert!(html.contains("useIndexedDB"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 
 
 

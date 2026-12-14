@@ -352,4 +352,34 @@ mod tests {
         assert!(!comp_stmts.is_empty());
         assert!(visited_exports.get(Path::new(comp_key)).map_or(false, |e| e.contains("gzip")));
     }
+
+    #[test]
+    fn test_virtual_erm_indexeddb_client_module_resolution() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("eronom_idb_res_{}", unique));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let valid_file = tmp.join("valid.er");
+        std::fs::write(
+            &valid_file,
+            "import { openDB, keyRange, useIndexedDB } from \"erm/indexeddb\"\nlet x = openDB(\"app\", 1, {})\n",
+        )
+        .unwrap();
+        let stmts = parse_and_resolve_imports(&valid_file).expect("valid client import should resolve");
+        assert!(matches!(&stmts[0], Stmt::Import(names, p) if names.len() == 3 && p == "erm/indexeddb"));
+
+        let invalid_file = tmp.join("invalid.er");
+        std::fs::write(
+            &invalid_file,
+            "import { nonexistentExport } from \"erm/indexeddb\"\n",
+        )
+        .unwrap();
+        let err = parse_and_resolve_imports(&invalid_file).expect_err("unknown export must fail");
+        assert!(err.contains("nonexistentExport"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

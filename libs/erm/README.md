@@ -44,7 +44,12 @@ libs/erm/
 - Ships accessibility helpers (`bindDialog`, `bindPopover`, `bindMenu`, `bindAccordion`, `bindTabs`, `bindSelect`, `trapFocus`, `rovingFocus`, `registerLayer`, `announce`) only on pages and production bundles that invoke interactive widget primitives.
 - Provides coordinated Escape/outside-dismiss layer stacks, focus trapping and trigger restoration, RTL-aware roving focus, typeahead navigation, and live-region announcements.
 
-### 3. Multi-Mode Rendering Engine (`server/render.rs`)
+### 3. Modular Browser IndexedDB Persistence (`/modules/erm/indexeddb.js`)
+- Conditionally auto-imported only on `.erm` pages that reference IndexedDB helpers (`openDB`, `deleteDB`, `listDatabases`, `keyRange`, `useIndexedDB`, `useIndexedDBQuery`, `createIndexedDBStore`, `isIndexedDBSupported`, `idb`).
+- Excludes client IndexedDB calls during SSR/PPR server lowering while preserving `defaultValue` / `initialValue` defaults for initial HTML rendering.
+- Supports `eronom check` and `eronom transpile` client `.er` scripts via the virtual `"erm/indexeddb"` import specifier.
+
+### 4. Multi-Mode Rendering Engine (`server/render.rs`)
 - **SSR (Server-Side Rendering)**: Dynamically renders pages on incoming requests with live server data.
 - **SSG (Static Site Generation)**: Pre-renders pages at build time into standalone static HTML and CSS.
 - **PPR (Partial Prerendering)**: Emits static layout shells immediately and streams dynamic reactive blocks asynchronously.

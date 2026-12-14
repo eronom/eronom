@@ -352,3 +352,31 @@ fn test_packed_struct_layout_offsets_and_alignment() {
     assert_eq!(layout.fields[2].offset, 8);
     assert_eq!(layout.fields[3].offset, 16);
 }
+
+#[test]
+fn test_erm_indexeddb_client_import_typechecking_and_server_isolation() {
+    let valid_client = r#"
+        import { openDB, keyRange, useIndexedDB, deleteDB } from "erm/indexeddb"
+
+        async fn bootstrap() {
+            const db = await openDB("notes-db", 1, {})
+            const items = await db.getAll("notes", keyRange.lowerBound("a", false), 20)
+            const state = useIndexedDB("notes-db", "prefs", "theme", "light")
+            await db.close()
+            await deleteDB("temp-db", {})
+            return items
+        }
+    "#;
+    if let Err(e) = parse_and_check(valid_client) {
+        panic!("Valid client IndexedDB script failed typecheck: {}", e);
+    }
+
+    // Without importing erm/indexeddb, server scripts still reject undeclared browser identifiers
+    let server_typo = r#"
+        fn bad() {
+            return indexedDB
+        }
+    "#;
+    let err = parse_and_check(server_typo).expect_err("Expected E0201 outside client import");
+    assert!(err.contains("E0201"));
+}

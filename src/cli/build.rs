@@ -1716,4 +1716,63 @@ myapp.get("/", untouched);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_build_project_bundles_indexeddb_and_precompresses_sidecars() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("eronom_idb_build_{}", unique));
+        fs::create_dir_all(temp_dir.join("app/pages")).unwrap();
+
+        fs::write(
+            temp_dir.join("app/pages/index.erm"),
+            "<h1>Static Home</h1>\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("app/pages/notes.erm"),
+            "<script>\nconst notes = useIndexedDB(\"app\", \"notes\", \"list\", [\"hello\"]);\nasync function addNote() { const db = await openDB(\"app\", 1, {}); await db.put(\"notes\", [\"hello\"], \"list\"); }\n</script>\n<p>{notes}</p>\n<button onClick={addNote}>Save</button>\n",
+        )
+        .unwrap();
+
+        build_project(temp_dir.to_str().unwrap(), BuildMode::Ssg).unwrap();
+        let build_dir = temp_dir.join("build");
+        let manifest_str = fs::read_to_string(build_dir.join("manifest.json")).unwrap();
+        let manifest = parse_manifest(&manifest_str).unwrap();
+
+        let runtime_hashed = manifest
+            .get("/modules/erm/runtime.js")
+            .expect("Missing /modules/erm/runtime.js in manifest");
+        let idb_hashed = manifest
+            .get("/modules/erm/indexeddb.js")
+            .expect("Missing /modules/erm/indexeddb.js in manifest");
+        assert!(idb_hashed.starts_with("/assets/indexeddb-"));
+
+        let idb_asset_path = build_dir.join(idb_hashed.trim_start_matches('/'));
+        assert!(idb_asset_path.is_file(), "Hashed indexeddb asset missing");
+        let idb_code = fs::read_to_string(&idb_asset_path).unwrap();
+        let runtime_fname = runtime_hashed.trim_start_matches("/assets/");
+        assert!(idb_code.contains(runtime_fname), "Hashed indexeddb asset should import hashed runtime");
+        assert!(build_dir.join("modules/erm/indexeddb.js").is_file());
+
+        // Verify .br, .gz, .zst precompressed sidecars exist and roundtrip cleanly
+        let br_path = build_dir.join(format!("{}.br", idb_hashed.trim_start_matches('/')));
+        let gz_path = build_dir.join(format!("{}.gz", idb_hashed.trim_start_matches('/')));
+        let zst_path = build_dir.join(format!("{}.zst", idb_hashed.trim_start_matches('/')));
+        assert!(br_path.is_file() && gz_path.is_file() && zst_path.is_file());
+        let gz_decoded = eronom_net::deflate::gzip_decompress(&fs::read(&gz_path).unwrap(), 8 * 1024 * 1024).unwrap();
+        assert_eq!(gz_decoded, idb_code.as_bytes());
+        let zst_decoded = eronom_net::zstd::decompress(&fs::read(&zst_path).unwrap(), 8 * 1024 * 1024).unwrap();
+        assert_eq!(zst_decoded, idb_code.as_bytes());
+
+        // Static page emits zero scripts; IndexedDB page references hashed indexeddb asset
+        let static_html = fs::read_to_string(build_dir.join("app/pages/index.html")).unwrap();
+        assert!(!static_html.contains("<script"));
+        let notes_html = fs::read_to_string(build_dir.join("app/pages/notes.html")).unwrap();
+        assert!(notes_html.contains(idb_hashed), "Expected hashed indexeddb module in notes.html");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

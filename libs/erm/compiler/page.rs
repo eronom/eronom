@@ -575,6 +575,51 @@ fn is_js_ident_byte_for_scan(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+fn is_js_lhs_declared(script: &str, ident: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !script.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0 || !is_js_ident_byte_for_scan(bytes[i - 1]);
+        let kw_len = if prev_ok {
+            if script[i..].starts_with("const") {
+                5
+            } else if script[i..].starts_with("function") {
+                8
+            } else if script[i..].starts_with("let") || script[i..].starts_with("var") {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if kw_len > 0 {
+            let after_kw = i + kw_len;
+            let mut j = after_kw;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > after_kw && script[j..].starts_with(ident) {
+                let after_ident = j + ident.len();
+                let next_b = bytes.get(after_ident).copied();
+                if matches!(next_b, None | Some(b'=') | Some(b';') | Some(b':') | Some(b'('))
+                    || next_b.is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+            }
+            i = after_kw;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn script_references_ident(haystack: &str, ident: &str) -> bool {
     let bytes = haystack.as_bytes();
     let mut from = 0usize;
@@ -774,7 +819,7 @@ pub(crate) fn build_client_script_assets(
             .copied()
             .filter(|sym| {
                 script_references_ident(&raw_body_joined, sym)
-                    && !super::utils::is_js_var_declared(&raw_body_joined, sym)
+                    && !is_js_lhs_declared(&raw_body_joined, sym)
             })
             .collect();
 

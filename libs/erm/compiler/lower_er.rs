@@ -325,42 +325,58 @@ fn collect_server_script_lines(
             }
         }
 
-        // Preserve pure top-level helper declarations (e.g. static arrays/objects/functions)
+        // Preserve pure top-level helper declarations (e.g. static arrays/objects/functions),
+        // dropping multi-line blocks that contain client-only APIs.
         let mut brace_depth = 0usize;
-        let mut skipping_client_decl = false;
+        let mut pending_block: Vec<String> = Vec::new();
+        let mut block_is_client = false;
+        let mut query_stmt_buf = String::new();
+
         for raw_line in body.lines() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if brace_depth == 0 {
-                if is_client_only_stmt(trimmed) {
-                    if trimmed.contains("useIndexedDBQuery(") {
-                        if let Some((var_name, init_expr)) = extract_idb_query_binding_and_init(trimmed) {
-                            let clean_init = sanitize_expr_for_er(&init_expr);
-                            lines.push(format!("let {} = {}", var_name, clean_init));
-                        }
-                    }
-                    skipping_client_decl = trimmed.contains('{') || trimmed.contains('[') || trimmed.contains('(');
-                    if skipping_client_decl {
-                        brace_depth = delta_depth(trimmed).max(0) as usize;
-                    }
-                    continue;
-                }
-                skipping_client_decl = false;
-                let line_clean = replace_unquoted_keyword_calls(strip_leading_export(trimmed).as_ref());
-                lines.push(line_clean);
-                brace_depth = delta_depth(trimmed).max(0) as usize;
-            } else {
-                let next_depth = (brace_depth as isize) + delta_depth(trimmed);
-                brace_depth = next_depth.max(0) as usize;
-                if !skipping_client_decl {
-                    lines.push(replace_unquoted_keyword_calls(raw_line));
-                }
-                if brace_depth == 0 {
-                    skipping_client_decl = false;
-                }
+            let starts_client_fn = brace_depth == 0
+                && (trimmed.starts_with("async function ") || trimmed.starts_with("async fn "));
+            if starts_client_fn || is_client_only_stmt(trimmed) {
+                block_is_client = true;
             }
+            if trimmed.contains("useIndexedDBQuery(") || !query_stmt_buf.is_empty() {
+                if !query_stmt_buf.is_empty() {
+                    query_stmt_buf.push('\n');
+                }
+                query_stmt_buf.push_str(trimmed);
+            }
+
+            let cleaned_line = if brace_depth == 0 {
+                replace_unquoted_keyword_calls(strip_leading_export(trimmed).as_ref())
+            } else {
+                replace_unquoted_keyword_calls(raw_line)
+            };
+            pending_block.push(cleaned_line);
+
+            let next_depth = (brace_depth as isize) + delta_depth(trimmed);
+            brace_depth = next_depth.max(0) as usize;
+
+            if brace_depth == 0 {
+                if !query_stmt_buf.is_empty() {
+                    if let Some((var_name, init_expr)) = extract_idb_query_binding_and_init(&query_stmt_buf) {
+                        let clean_init = sanitize_expr_for_er(&init_expr);
+                        lines.push(format!("let {} = {}", var_name, clean_init));
+                    }
+                    query_stmt_buf.clear();
+                }
+                if !block_is_client {
+                    lines.extend(pending_block.drain(..));
+                } else {
+                    pending_block.clear();
+                }
+                block_is_client = false;
+            }
+        }
+        if !pending_block.is_empty() && !block_is_client {
+            lines.extend(pending_block);
         }
 
         search = h_end + c_rel + "</script>".len();

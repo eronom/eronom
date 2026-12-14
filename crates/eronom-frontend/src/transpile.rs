@@ -1027,4 +1027,22 @@ mod tests {
         assert!(js.contains("let count = 5;"));
         assert!(js.contains("(count = 10);"));
     }
+
+    #[test]
+    fn test_transpile_erm_indexeddb_import_and_async_usage() {
+        let src = r#"
+            import { openDB, keyRange, useIndexedDB } from "erm/indexeddb";
+
+            async fn loadItems() {
+                const db = await openDB("app-db", 1, {});
+                const rows = await db.getAllFromIndex("todos", "byDate", keyRange.bound(1, 10, false, false));
+                return rows;
+            }
+        "#;
+        let js = parse_and_transpile(src);
+        assert!(js.contains("import { openDB, keyRange, useIndexedDB } from \"/modules/erm/indexeddb.js\";"));
+        assert!(js.contains("async function loadItems()"));
+        assert!(js.contains("await openDB(\"app-db\", 1"));
+        assert!(js.contains("keyRange.bound(1, 10, false, false)"));
+    }
 }

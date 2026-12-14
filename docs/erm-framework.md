@@ -161,7 +161,20 @@ eronom build --ppr
 
 ---
 
-## 6. Live Hot Module Reloading (HMR)
+## 6. Client-Side IndexedDB Persistence (`/modules/erm/indexeddb.js`)
+
+ERM provides an optional browser IndexedDB module (`/modules/erm/indexeddb.js`) that is bundled and auto-imported only on pages that use IndexedDB primitives (keeping static and non-DB pages completely script-free):
+
+- **`openDB(name, version, handlers)` / `deleteDB(name)` / `listDatabases()`**: Promise-based wrappers with idempotent `db.ensureStore(name, opts)` / `store.ensureIndex(name, keyPath, opts)` schema upgrade helpers, automatic `onversionchange` connection closing, batch `putMany`/`deleteMany`, cursor `iterate`/`iterateIndex`, and optional `{ fallback: "memory" }` support when browser storage is unavailable.
+- **`keyRange`**: SSR-safe wrapper around `IDBKeyRange` (`only`, `lowerBound`, `upperBound`, `bound`).
+- **`useIndexedDB(dbName, storeName, key, defaultValue, options)`**: Reactive `erm.init`-compatible state signal that renders `defaultValue` synchronously during SSR and first paint, hydrates asynchronously from IndexedDB with write-epoch race protection, coalesces writes, and supports `{ syncTabs: true }` cross-tab updates.
+- **`useIndexedDBQuery(dbOrName, storeName, options)`**: Reactive `[rows, { loading, error, refetch, mutate }]` query resource supporting secondary indexes, ranges, cursor directions, and automatic local/cross-tab invalidation.
+- **`createIndexedDBStore(config)`**: Declarative schema & versioned migration helper for shared client store modules.
+- **Transpiled Client Scripts**: `.er` scripts can import `{ openDB, keyRange, useIndexedDB, ... } from "erm/indexeddb"` for `eronom check` static typechecking and `eronom transpile` JS output.
+
+---
+
+## 7. Live Hot Module Reloading (HMR)
 
 During local development with `eronom dev`:
 1. The ERM development server serves your application and establishes an internal WebSocket connection with the browser client.
