@@ -571,6 +571,27 @@ pub(crate) fn format_style_assets_with_usage(
     style_assets
 }
 
+fn is_js_ident_byte_for_scan(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn script_references_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(ident) {
+        let start = from + rel;
+        let end = start + ident.len();
+        let prev_ok = start == 0
+            || (!is_js_ident_byte_for_scan(bytes[start - 1]) && bytes[start - 1] != b'.');
+        let next_ok = end >= bytes.len() || !is_js_ident_byte_for_scan(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 pub(crate) fn build_client_script_assets(
     scripts: &[String],
     state_vars: &[String],
@@ -690,7 +711,7 @@ pub(crate) fn build_client_script_assets(
         }
         scripts_to_inject.extend(scripts.iter().cloned());
 
-        let (runtime_path, a11y_path) = if is_prod {
+        let (runtime_path, a11y_path, indexeddb_path) = if is_prod {
             let manifest = ASSET_MANIFEST.lock().unwrap();
             (
                 manifest.get("/modules/erm/runtime.js")
@@ -699,11 +720,15 @@ pub(crate) fn build_client_script_assets(
                 manifest.get("/modules/erm/a11y.js")
                     .cloned()
                     .unwrap_or_else(|| "/modules/erm/a11y.js".to_string()),
+                manifest.get("/modules/erm/indexeddb.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/indexeddb.js".to_string()),
             )
         } else {
             (
                 "/modules/erm/runtime.js".to_string(),
                 "/modules/erm/a11y.js".to_string(),
+                "/modules/erm/indexeddb.js".to_string(),
             )
         };
 
@@ -722,6 +747,18 @@ pub(crate) fn build_client_script_assets(
             "bindSelect",
         ];
 
+        const INDEXEDDB_EXPORTS: &[&str] = &[
+            "isIndexedDBSupported",
+            "keyRange",
+            "openDB",
+            "deleteDB",
+            "listDatabases",
+            "useIndexedDB",
+            "useIndexedDBQuery",
+            "createIndexedDBStore",
+            "idb",
+        ];
+
         let mut raw_body_joined = String::new();
         for s in &scripts_to_inject {
             raw_body_joined.push_str(s);
@@ -732,6 +769,14 @@ pub(crate) fn build_client_script_assets(
             .copied()
             .filter(|sym| raw_body_joined.contains(sym))
             .collect();
+        let used_indexeddb: Vec<&str> = INDEXEDDB_EXPORTS
+            .iter()
+            .copied()
+            .filter(|sym| {
+                script_references_ident(&raw_body_joined, sym)
+                    && !super::utils::is_js_var_declared(&raw_body_joined, sym)
+            })
+            .collect();
 
         let mut script_body = String::new();
         script_body.push_str(&format!("import {{\n  createSignal, createEffect, createMemo, createRoot, createRenderEffect,\n  onMount, onCleanup, batch, untrack,\n  useState, useEffect, useStyle, useProps, useFetch, unwrap, useParams, setParams, effect,\n  bindText, bindEvent, bindAttr, bindSpread, bindProvider, renderFor, renderIf, registerEvent, escapeHtml,\n  Show, For, setCurrentPageDispose, mount, createRouter, navigate, setContext, getContext, createResource, template, child, sibling, ifBlock, eachBlock, createHmrProxy,\n  erm\n}} from '{}';\n", runtime_path));
@@ -740,6 +785,13 @@ pub(crate) fn build_client_script_assets(
                 "import {{ {} }} from '{}';\n",
                 used_a11y.join(", "),
                 a11y_path
+            ));
+        }
+        if !used_indexeddb.is_empty() {
+            script_body.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                used_indexeddb.join(", "),
+                indexeddb_path
             ));
         }
         script_body.push_str("createRoot(async (dispose) => {\n");

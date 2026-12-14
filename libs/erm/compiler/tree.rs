@@ -175,6 +175,9 @@ pub fn process_component_tree_with_options(
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
                 if let Some((names_str, comp_path)) = parse_import_named(line_trimmed) {
+                    if is_erm_builtin_module_import(comp_path) {
+                        continue;
+                    }
                     let comp_path_val = comp_path.to_string();
                     for name in names_str.split(',') {
                         let name = name.trim().to_string();
@@ -292,15 +295,19 @@ pub fn process_component_tree_with_options(
             let content_start = script_tag.find('>').unwrap_or(0) + 1;
             let script_content = script_tag[content_start..script_tag.len() - 9].trim();
 
-            // Find state vars (useState, erm.init, and useFetch) in script
+            // Find state vars (useState, erm.init, useFetch, and useIndexedDB) in script
             find_state_variables(script_content, "useState(", &mut state_vars);
             find_state_variables(script_content, "erm.init(", &mut state_vars);
             find_state_variables(script_content, "useFetch(", &mut state_vars);
+            find_state_variables(script_content, "useIndexedDB(", &mut state_vars);
 
             // Also check imported variables that are lowercased (state imports)
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
                 if let Some((names_str, comp_path_s)) = parse_import_named(line_trimmed) {
+                    if is_erm_builtin_module_import(comp_path_s) {
+                        continue;
+                    }
                     let comp_path_val = comp_path_s.to_string();
                     for name in names_str.split(',') {
                         let name = name.trim().to_string();

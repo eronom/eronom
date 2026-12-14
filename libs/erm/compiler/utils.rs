@@ -48,7 +48,22 @@ pub fn match_attr_brace(s: &str) -> Option<&str> {
 pub struct StateDecl<'a> {
     pub var_name: &'a str,
     pub is_fetch: bool,
+    pub is_indexeddb: bool,
     pub open_paren_end: usize,
+}
+
+pub fn is_erm_builtin_module_import(path: &str) -> bool {
+    matches!(
+        path.trim(),
+        "erm/runtime"
+            | "/modules/erm/runtime.js"
+            | "erm/a11y"
+            | "/modules/erm/a11y.js"
+            | "erm/indexeddb"
+            | "/modules/erm/indexeddb.js"
+            | "erm/hmr"
+            | "/modules/erm/hmr.js"
+    )
 }
 
 pub fn scan_state_decls(script: &str) -> Vec<StateDecl<'_>> {
@@ -102,10 +117,12 @@ pub fn scan_state_decls(script: &str) -> Vec<StateDecl<'_>> {
                 rhs = after_await;
             }
         }
-        let (fn_len, is_fetch) = if script[rhs..].starts_with("useFetch") {
-            (8, true)
+        let (fn_len, is_fetch, is_indexeddb) = if script[rhs..].starts_with("useFetch") {
+            (8, true, false)
+        } else if script[rhs..].starts_with("useIndexedDB") {
+            (12, false, true)
         } else if script[rhs..].starts_with("useState") || script[rhs..].starts_with("erm.init") {
-            (8, false)
+            (8, false, false)
         } else {
             i = name_end;
             continue;
@@ -115,6 +132,7 @@ pub fn scan_state_decls(script: &str) -> Vec<StateDecl<'_>> {
             out.push(StateDecl {
                 var_name,
                 is_fetch,
+                is_indexeddb,
                 open_paren_end: paren_pos + 1,
             });
             i = paren_pos + 1;
@@ -1333,12 +1351,116 @@ pub fn find_state_variables(script_content: &str, init_fn: &str, state_vars: &mu
     }
 }
 
+struct JsScanState {
+    depth_paren: usize,
+    depth_brace: usize,
+    depth_bracket: usize,
+    in_single: bool,
+    in_double: bool,
+    in_backtick: bool,
+    escaped: bool,
+}
+
+impl JsScanState {
+    fn new() -> Self {
+        Self {
+            depth_paren: 0,
+            depth_brace: 0,
+            depth_bracket: 0,
+            in_single: false,
+            in_double: false,
+            in_backtick: false,
+            escaped: false,
+        }
+    }
+
+    fn step_is_top_level(&mut self, c: char) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return false;
+        }
+        if c == '\\' && (self.in_single || self.in_double || self.in_backtick) {
+            self.escaped = true;
+            return false;
+        }
+        if !self.in_double && !self.in_backtick && c == '\'' {
+            self.in_single = !self.in_single;
+            return false;
+        }
+        if !self.in_single && !self.in_backtick && c == '"' {
+            self.in_double = !self.in_double;
+            return false;
+        }
+        if !self.in_single && !self.in_double && c == '`' {
+            self.in_backtick = !self.in_backtick;
+            return false;
+        }
+        if self.in_single || self.in_double || self.in_backtick {
+            return false;
+        }
+        let was_top = self.depth_paren == 0 && self.depth_brace == 0 && self.depth_bracket == 0;
+        match c {
+            '(' => self.depth_paren += 1,
+            ')' => self.depth_paren = self.depth_paren.saturating_sub(1),
+            '{' => self.depth_brace += 1,
+            '}' => self.depth_brace = self.depth_brace.saturating_sub(1),
+            '[' => self.depth_bracket += 1,
+            ']' => self.depth_bracket = self.depth_bracket.saturating_sub(1),
+            _ => return was_top,
+        }
+        false
+    }
+}
+
+fn split_top_level_js_args(args_str: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut scan = JsScanState::new();
+    let mut start = 0usize;
+
+    for (idx, c) in args_str.char_indices() {
+        if scan.step_is_top_level(c) && c == ',' {
+            parts.push(args_str[start..idx].trim());
+            start = idx + 1;
+        }
+    }
+    let tail = args_str[start..].trim();
+    if !tail.is_empty() || !parts.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_object_prop_expr<'a>(obj_literal: &'a str, prop_name: &str) -> Option<&'a str> {
+    let trimmed = obj_literal.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    for entry in split_top_level_js_args(inner) {
+        let mut scan = JsScanState::new();
+        for (idx, c) in entry.char_indices() {
+            if scan.step_is_top_level(c) && c == ':' {
+                let raw_key = entry[..idx].trim().trim_matches('"').trim_matches('\'');
+                if raw_key == prop_name {
+                    let val = entry[idx + 1..].trim();
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_state_variable_init(content: &str, var_name: &str) -> Option<String> {
     for decl in scan_state_decls(content) {
         if decl.var_name != var_name {
             continue;
         }
         let is_fetch = decl.is_fetch;
+        let is_indexeddb = decl.is_indexeddb;
         let start = decl.open_paren_end;
         let mut depth = 1;
         let mut in_single = false;
@@ -1366,11 +1488,22 @@ pub fn extract_state_variable_init(content: &str, var_name: &str) -> Option<Stri
                         let init_raw = content[start..start + idx].trim();
                         if is_fetch {
                             return Some(format!("await useFetch({})", init_raw));
+                        } else if is_indexeddb {
+                            let args = split_top_level_js_args(init_raw);
+                            if args.len() >= 4 && !args[3].is_empty() {
+                                return Some(args[3].to_string());
+                            }
+                            if let Some(first) = args.first() {
+                                if let Some(def_expr) = extract_object_prop_expr(first, "defaultValue") {
+                                    return Some(def_expr.to_string());
+                                }
+                            }
+                            return Some("null".to_string());
                         } else {
                             return Some(init_raw.to_string());
                         }
                     }
-                } else if !is_fetch && c == ',' && depth == 1 {
+                } else if !is_fetch && !is_indexeddb && c == ',' && depth == 1 {
                     let init_raw = content[start..start + idx].trim();
                     return Some(init_raw.to_string());
                 }

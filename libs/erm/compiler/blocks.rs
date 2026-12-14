@@ -1020,7 +1020,11 @@ pub fn validate_template_directives(content: &str, file_path: &str) -> anyhow::R
                 || content[i..].starts_with("useEffect(")
                 || content[i..].starts_with("useStyle(")
                 || content[i..].starts_with("useProps(")
-                || content[i..].starts_with("useFetch(");
+                || content[i..].starts_with("useFetch(")
+                || content[i..].starts_with("useIndexedDB(")
+                || content[i..].starts_with("useIndexedDBQuery(")
+                || content[i..].starts_with("openDB(")
+                || content[i..].starts_with("createIndexedDBStore(");
             if is_hook_call {
                 let prev_ok = if i == 0 {
                     true
