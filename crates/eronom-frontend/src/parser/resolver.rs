@@ -18,6 +18,32 @@ pub fn get_imported_file_paths(path: &Path) -> Result<HashSet<PathBuf>, String> 
     Ok(visited)
 }
 
+const ERM_INDEXEDDB_EXPORTS: &[&str] = &[
+    "isIndexedDBSupported",
+    "keyRange",
+    "openDB",
+    "deleteDB",
+    "listDatabases",
+    "useIndexedDB",
+    "useIndexedDBQuery",
+    "createIndexedDBStore",
+    "idb",
+];
+
+pub fn is_erm_client_module(import_path: &str) -> bool {
+    matches!(
+        import_path.replace('\\', "/").as_str(),
+        "erm/indexeddb" | "/modules/erm/indexeddb.js"
+    )
+}
+
+fn erm_client_module_exports(import_path: &str) -> Option<&'static [&'static str]> {
+    match import_path.replace('\\', "/").as_str() {
+        "erm/indexeddb" | "/modules/erm/indexeddb.js" => Some(ERM_INDEXEDDB_EXPORTS),
+        _ => None,
+    }
+}
+
 fn embedded_std_module(import_path: &str) -> Option<(&'static str, &'static str)> {
     let normalized = import_path.replace('\\', "/");
     let stripped = normalized.strip_prefix("std/")?;
@@ -180,6 +206,18 @@ fn parse_and_resolve_module_content(
     for stmt in stmts {
         match stmt {
             Stmt::Import(names, import_path) => {
+                if let Some(allowed_exports) = erm_client_module_exports(&import_path) {
+                    for name in &names {
+                        if !allowed_exports.contains(&name.as_str()) {
+                            return Err(format!(
+                                "Name '{}' is not exported by client module '{}'",
+                                name, import_path
+                            ));
+                        }
+                    }
+                    resolved_stmts.push(Stmt::Import(names, import_path));
+                    continue;
+                }
                 let is_std_import = import_path.starts_with("std/") || import_path == "std" || import_path.starts_with("std\\");
                 let mut resolved_path = if is_std_import {
                     if let Some(std_root) = find_std_dir(search_base) {

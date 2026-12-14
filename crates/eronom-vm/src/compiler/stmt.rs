@@ -306,7 +306,13 @@ impl Compiler {
                 }
                 self.current_chunk().write_instruction(OpCode::Return, reg as u8, 0, 0, 0);
             }
-            Stmt::Import(_, _) => {
+            Stmt::Import(_, path) => {
+                if path.starts_with("erm/") || path.starts_with("/modules/erm/") {
+                    return Err(format!(
+                        "Browser client module '{}' cannot be executed directly on the server VM; use it inside an .erm component or compile to JavaScript with `eronom transpile`",
+                        path
+                    ));
+                }
                 return Err("Import statement should be resolved before compilation".to_string());
             }
             Stmt::Export(inner) => {

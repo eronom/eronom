@@ -82,6 +82,11 @@ impl TypeChecker {
                         self.env.define_var(name.clone(), type_ann.clone().unwrap_or(fn_ty));
                     }
                 }
+                Stmt::Import(names, path) => {
+                    if crate::frontend::parser::is_erm_client_module(path) {
+                        self.env.register_erm_indexeddb_types(names);
+                    }
+                }
                 _ => {}
             }
         }
@@ -288,6 +293,11 @@ impl TypeChecker {
                     self.check_stmt(body);
                     self.env.current_return_type = prev_ret;
                     self.env.pop_scope();
+                }
+            }
+            Stmt::Import(names, path) => {
+                if crate::frontend::parser::is_erm_client_module(path) {
+                    self.env.register_erm_indexeddb_types(names);
                 }
             }
             _ => {}

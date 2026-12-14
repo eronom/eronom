@@ -218,16 +218,22 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
         }
         Stmt::Import(names, path) => {
             emit_indent(out, indent);
-            let js_path = if path.ends_with(".er") {
+            let js_path = if crate::frontend::parser::is_erm_client_module(path) {
+                "/modules/erm/indexeddb.js".to_string()
+            } else if path.ends_with(".er") {
                 format!("{}.js", &path[..path.len() - 3])
             } else {
                 path.clone()
             };
-            out.push_str(&format!(
-                "import {{ {} }} from \"{}\";\n",
-                names.join(", "),
-                js_path
-            ));
+            if names.is_empty() {
+                out.push_str(&format!("import \"{}\";\n", js_path));
+            } else {
+                out.push_str(&format!(
+                    "import {{ {} }} from \"{}\";\n",
+                    names.join(", "),
+                    js_path
+                ));
+            }
         }
         Stmt::Export(inner) => {
             emit_indent(out, indent);

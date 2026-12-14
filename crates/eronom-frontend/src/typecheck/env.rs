@@ -490,6 +490,261 @@ impl TypeEnv {
         env
     }
 
+    pub fn register_erm_indexeddb_types(&mut self, imported_names: &[String]) {
+        let any_ty = TypeNode::Primitive(PrimitiveType::Any);
+        let bool_ty = TypeNode::Primitive(PrimitiveType::Bool);
+        let num_ty = TypeNode::Primitive(PrimitiveType::Number);
+        let str_ty = TypeNode::Primitive(PrimitiveType::String);
+        let void_ty = TypeNode::Primitive(PrimitiveType::Void);
+        let str_arr_ty = TypeNode::Array(Box::new(str_ty.clone()));
+        let any_arr_ty = TypeNode::Array(Box::new(any_ty.clone()));
+
+        let key_range_ty = TypeNode::Named("ErmKeyRange".to_string(), vec![]);
+        let index_ty = TypeNode::Named("ErmIndex".to_string(), vec![]);
+        let store_ty = TypeNode::Named("ErmObjectStore".to_string(), vec![]);
+        let tx_ty = TypeNode::Named("ErmTransaction".to_string(), vec![]);
+        let db_ty = TypeNode::Named("ErmDatabase".to_string(), vec![]);
+
+        let key_range_obj = TypeNode::Object(vec![
+            crate::frontend::ast::PropertySignature {
+                name: "only".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![any_ty.clone()],
+                    return_type: Box::new(key_range_ty.clone()),
+                },
+                optional: false,
+            },
+            crate::frontend::ast::PropertySignature {
+                name: "lowerBound".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![any_ty.clone(), bool_ty.clone()],
+                    return_type: Box::new(key_range_ty.clone()),
+                },
+                optional: false,
+            },
+            crate::frontend::ast::PropertySignature {
+                name: "upperBound".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![any_ty.clone(), bool_ty.clone()],
+                    return_type: Box::new(key_range_ty.clone()),
+                },
+                optional: false,
+            },
+            crate::frontend::ast::PropertySignature {
+                name: "bound".to_string(),
+                ty: TypeNode::Function {
+                    params: vec![any_ty.clone(), any_ty.clone(), bool_ty.clone(), bool_ty.clone()],
+                    return_type: Box::new(key_range_ty.clone()),
+                },
+                optional: false,
+            },
+        ]);
+
+        self.define_struct(
+            "ErmKeyRange".to_string(),
+            vec![
+                ("lower".to_string(), any_ty.clone()),
+                ("upper".to_string(), any_ty.clone()),
+                ("lowerOpen".to_string(), bool_ty.clone()),
+                ("upperOpen".to_string(), bool_ty.clone()),
+            ],
+        );
+
+        self.define_struct(
+            "ErmIndex".to_string(),
+            vec![
+                ("raw".to_string(), any_ty.clone()),
+                ("name".to_string(), str_ty.clone()),
+                ("keyPath".to_string(), any_ty.clone()),
+                ("unique".to_string(), bool_ty.clone()),
+                ("multiEntry".to_string(), bool_ty.clone()),
+            ],
+        );
+        for (m, ret) in [
+            ("get", any_ty.clone()),
+            ("getKey", any_ty.clone()),
+            ("getAll", any_arr_ty.clone()),
+            ("getAllKeys", any_arr_ty.clone()),
+            ("count", num_ty.clone()),
+            ("iterate", any_arr_ty.clone()),
+        ] {
+            self.define_struct_method(
+                "ErmIndex",
+                m.to_string(),
+                TypeNode::Function {
+                    params: vec![any_ty.clone(), num_ty.clone()],
+                    return_type: Box::new(ret),
+                },
+            );
+        }
+
+        self.define_struct(
+            "ErmObjectStore".to_string(),
+            vec![
+                ("raw".to_string(), any_ty.clone()),
+                ("name".to_string(), str_ty.clone()),
+                ("keyPath".to_string(), any_ty.clone()),
+                ("autoIncrement".to_string(), bool_ty.clone()),
+                ("indexNames".to_string(), str_arr_ty.clone()),
+            ],
+        );
+        for (m, params, ret) in [
+            ("ensureIndex", vec![str_ty.clone(), any_ty.clone(), any_ty.clone()], index_ty.clone()),
+            ("deleteIndex", vec![str_ty.clone()], void_ty.clone()),
+            ("index", vec![str_ty.clone()], index_ty.clone()),
+            ("get", vec![any_ty.clone()], any_ty.clone()),
+            ("getKey", vec![any_ty.clone()], any_ty.clone()),
+            ("getAll", vec![any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("getAllKeys", vec![any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("count", vec![any_ty.clone()], num_ty.clone()),
+            ("put", vec![any_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("add", vec![any_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("delete", vec![any_ty.clone()], void_ty.clone()),
+            ("clear", vec![], void_ty.clone()),
+            ("iterate", vec![any_ty.clone()], any_arr_ty.clone()),
+        ] {
+            self.define_struct_method(
+                "ErmObjectStore",
+                m.to_string(),
+                TypeNode::Function {
+                    params,
+                    return_type: Box::new(ret),
+                },
+            );
+        }
+
+        self.define_struct(
+            "ErmTransaction".to_string(),
+            vec![
+                ("raw".to_string(), any_ty.clone()),
+                ("db".to_string(), db_ty.clone()),
+                ("mode".to_string(), str_ty.clone()),
+                ("objectStoreNames".to_string(), str_arr_ty.clone()),
+                ("done".to_string(), any_ty.clone()),
+            ],
+        );
+        self.define_struct_method(
+            "ErmTransaction",
+            "store".to_string(),
+            TypeNode::Function {
+                params: vec![str_ty.clone()],
+                return_type: Box::new(store_ty.clone()),
+            },
+        );
+        self.define_struct_method(
+            "ErmTransaction",
+            "abort".to_string(),
+            TypeNode::Function {
+                params: vec![],
+                return_type: Box::new(void_ty.clone()),
+            },
+        );
+
+        self.define_struct(
+            "ErmDatabase".to_string(),
+            vec![
+                ("raw".to_string(), any_ty.clone()),
+                ("name".to_string(), str_ty.clone()),
+                ("version".to_string(), num_ty.clone()),
+                ("isClosed".to_string(), bool_ty.clone()),
+                ("objectStoreNames".to_string(), str_arr_ty),
+            ],
+        );
+        for (m, params, ret) in [
+            ("close", vec![], void_ty.clone()),
+            ("ensureStore", vec![str_ty.clone(), any_ty.clone()], store_ty),
+            ("deleteStore", vec![str_ty.clone()], void_ty.clone()),
+            ("transaction", vec![any_ty.clone(), str_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("get", vec![str_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("getKey", vec![str_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("getAll", vec![str_ty.clone(), any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("getAllKeys", vec![str_ty.clone(), any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("count", vec![str_ty.clone(), any_ty.clone()], num_ty.clone()),
+            ("put", vec![str_ty.clone(), any_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("add", vec![str_ty.clone(), any_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("putMany", vec![str_ty.clone(), any_arr_ty.clone(), any_arr_ty.clone()], any_arr_ty.clone()),
+            ("delete", vec![str_ty.clone(), any_ty.clone()], void_ty.clone()),
+            ("deleteMany", vec![str_ty.clone(), any_arr_ty.clone()], void_ty.clone()),
+            ("clear", vec![str_ty.clone()], void_ty.clone()),
+            ("getFromIndex", vec![str_ty.clone(), str_ty.clone(), any_ty.clone()], any_ty.clone()),
+            ("getAllFromIndex", vec![str_ty.clone(), str_ty.clone(), any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("keysFromIndex", vec![str_ty.clone(), str_ty.clone(), any_ty.clone(), num_ty.clone()], any_arr_ty.clone()),
+            ("countFromIndex", vec![str_ty.clone(), str_ty.clone(), any_ty.clone()], num_ty.clone()),
+            ("iterate", vec![str_ty.clone(), any_ty.clone()], any_arr_ty.clone()),
+            ("iterateIndex", vec![str_ty.clone(), str_ty.clone(), any_ty.clone()], any_arr_ty.clone()),
+        ] {
+            self.define_struct_method(
+                "ErmDatabase",
+                m.to_string(),
+                TypeNode::Function {
+                    params,
+                    return_type: Box::new(ret),
+                },
+            );
+        }
+        let _ = tx_ty;
+
+        let is_supported_ty = TypeNode::Function {
+            params: vec![],
+            return_type: Box::new(bool_ty),
+        };
+        let open_db_ty = TypeNode::Function {
+            params: vec![str_ty.clone(), num_ty, any_ty.clone()],
+            return_type: Box::new(db_ty),
+        };
+        let delete_db_ty = TypeNode::Function {
+            params: vec![str_ty.clone(), any_ty.clone()],
+            return_type: Box::new(void_ty),
+        };
+        let list_dbs_ty = TypeNode::Function {
+            params: vec![],
+            return_type: Box::new(any_arr_ty.clone()),
+        };
+        let use_idb_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), str_ty.clone(), any_ty.clone(), any_ty.clone(), any_ty.clone()],
+            return_type: Box::new(any_ty.clone()),
+        };
+        let use_query_ty = TypeNode::Function {
+            params: vec![any_ty.clone(), str_ty, any_ty.clone()],
+            return_type: Box::new(any_arr_ty),
+        };
+        let create_store_ty = TypeNode::Function {
+            params: vec![any_ty.clone()],
+            return_type: Box::new(any_ty.clone()),
+        };
+
+        let idb_namespace_ty = TypeNode::Object(vec![
+            crate::frontend::ast::PropertySignature { name: "isIndexedDBSupported".to_string(), ty: is_supported_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "keyRange".to_string(), ty: key_range_obj.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "openDB".to_string(), ty: open_db_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "deleteDB".to_string(), ty: delete_db_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "listDatabases".to_string(), ty: list_dbs_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "useIndexedDB".to_string(), ty: use_idb_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "useIndexedDBQuery".to_string(), ty: use_query_ty.clone(), optional: false },
+            crate::frontend::ast::PropertySignature { name: "createIndexedDBStore".to_string(), ty: create_store_ty.clone(), optional: false },
+        ]);
+
+        // Expose browser globals in client scripts importing erm/indexeddb
+        self.define_var("indexedDB".to_string(), any_ty);
+        self.define_var("IDBKeyRange".to_string(), key_range_obj.clone());
+
+        for name in imported_names {
+            let ty = match name.as_str() {
+                "isIndexedDBSupported" => is_supported_ty.clone(),
+                "keyRange" => key_range_obj.clone(),
+                "openDB" => open_db_ty.clone(),
+                "deleteDB" => delete_db_ty.clone(),
+                "listDatabases" => list_dbs_ty.clone(),
+                "useIndexedDB" => use_idb_ty.clone(),
+                "useIndexedDBQuery" => use_query_ty.clone(),
+                "createIndexedDBStore" => create_store_ty.clone(),
+                "idb" => idb_namespace_ty.clone(),
+                _ => continue,
+            };
+            self.define_var(name.clone(), ty);
+        }
+    }
+
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.const_scopes.push(HashSet::new());
