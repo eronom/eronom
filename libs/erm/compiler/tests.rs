@@ -2357,6 +2357,86 @@ fn test_slotted_component_preserves_for_and_if_anchor_ids() {
     );
 }
 
+#[test]
+fn test_ssr_and_ppr_lower_client_reactive_for_and_if_hydration() {
+    let page_src = r#"
+    <script>
+        import Stack from '@eds/Stack.erm';
+        import Card from '@eds/Card.erm';
+        let visible = useState(true);
+        let notes = useIndexedDB("test-db", "kv", "notes", ["First note"]);
+    </script>
+    <Stack>
+        <Card>
+            @if (visible) {
+                <p>Visible banner</p>
+            } @else {
+                <p>Hidden banner</p>
+            }
+            <ul>
+                @for note, idx in notes {
+                    <li>#{idx + 1}: {note}</li>
+                } @empty {
+                    <li>No notes</li>
+                }
+            </ul>
+        </Card>
+    </Stack>
+    "#;
+
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "notes.erm",
+        page_src,
+        "render_page_notes",
+        false,
+        true,
+    )
+    .expect("SSR lowering failed");
+
+    assert!(
+        lowered.er_source.contains("id=\\\"erm-if-0\\\"")
+            && lowered.er_source.contains("renderIf(\\\"erm-if-0\\\"")
+            && lowered.er_source.contains("renderFor(\\\"erm-for-0\\\"")
+            && lowered.er_source.contains("id=\\\"erm-for-0\\\""),
+        "SSR lowered output must include matching erm-if-0/erm-for-0 DOM spans and client renderIf/renderFor:\n{}",
+        lowered.er_source
+    );
+
+    let ppr = super::lower_er::compile_erm_to_ppr_page(
+        "notes.erm",
+        page_src,
+        "render_page_notes",
+        true,
+        true,
+    )
+    .expect("PPR lowering failed");
+    assert!(ppr.requires_full_ssr);
+    let ppr_er = ppr.er_source.expect("PPR er_source");
+    assert!(
+        ppr_er.contains("renderFor(\\\"erm-for-0\\\"")
+            && ppr_er.contains("id=\\\"erm-for-0\\\"")
+            && ppr_er.contains("renderIf(\\\"erm-if-0\\\"")
+            && ppr_er.contains("id=\\\"erm-if-0\\\""),
+        "PPR lowered output must include matching erm-if-0/erm-for-0 DOM spans and client renderIf/renderFor:\n{}",
+        ppr_er
+    );
+
+    let check_script = format!(
+        "{}\nexport let __test_result = [render_page_notes({{}})]\n",
+        lowered.er_source
+    );
+    let res = eval_er_test_string_array(&check_script, "idb_ssr_hydrate");
+    let rendered = &res[0];
+    assert!(
+        rendered.contains("<span id=\"erm-for-0\" style=\"display:contents;\">")
+            && rendered.contains("#1: First note")
+            && rendered.contains("<span id=\"erm-if-0\" style=\"display:contents;\">")
+            && rendered.contains("Visible banner"),
+        "Executed SSR builder must render hydrated spans around SSR content:\n{}",
+        rendered
+    );
+}
+
 
 
 

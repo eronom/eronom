@@ -5,13 +5,14 @@ use super::page::{
     apply_prod_manifest_and_env, build_client_script_assets, discover_layout_and_loading_paths,
     format_style_assets_with_usage, wrap_html_document_shell,
 };
-use super::template_js::ScriptStyleRanges;
+use super::reactivity::expr_uses_any_state;
+use super::template_js::{ScriptStyleRanges, compile_template_to_js};
 use super::transform::{preprocess_erm_template, strip_template_comments};
 use super::tree::{TreeProcessOptions, process_component_tree_with_options};
 use super::utils::{
     extract_idb_query_binding_and_init, extract_state_variable_init, find_matching_close_brace,
     parse_import_default, parse_import_named, read_file_or_vfs, scan_state_decls,
-    strip_leading_export,
+    strip_leading_export, wrap_unquoted_braces,
 };
 
 #[derive(Debug, Clone)]
@@ -1028,6 +1029,129 @@ fn split_ppr_template_holes(html: &str) -> Vec<PprTemplateSegment> {
     segments
 }
 
+/// Wraps client-reactive `@for` and `@if` directives in SSR/PPR templates with stable DOM anchor
+/// spans and emits matching `renderFor`/`renderIf` registrations into `scripts`, while keeping the
+/// inner server directives intact for `.er` HTML lowering.
+fn hydrate_client_directives_in_er_html(
+    html: &str,
+    scripts: &mut Vec<String>,
+    state_vars: &[String],
+) -> String {
+    if state_vars.is_empty() {
+        return html.to_string();
+    }
+    let ranges = ScriptStyleRanges::new(html);
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut i = 0usize;
+    let mut for_counter = 0usize;
+    let mut if_counter = 0usize;
+
+    while i < html.len() {
+        if let Some(skip_to) = ranges.get_skip_pos(i) {
+            out.push_str(&html[i..skip_to]);
+            i = skip_to;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            let end = html[i + 4..]
+                .find("-->")
+                .map(|off| i + 4 + off + 3)
+                .unwrap_or(html.len());
+            out.push_str(&html[i..end]);
+            i = end;
+            continue;
+        }
+        if let Some((header, body_start)) = try_parse_for_header(html, i) {
+            if let Some(parsed) = parse_for_block_at(html, &header, body_start) {
+                if expr_uses_any_state(&parsed.collection_expr, state_vars) {
+                    let anchor_id = format!("erm-for-{}", for_counter);
+                    for_counter += 1;
+                    let collection_expr =
+                        crate::frontend::transpile_expr_reactivity(&parsed.collection_expr, state_vars)
+                            .unwrap_or_else(|| parsed.collection_expr.clone());
+                    let js_params = match parsed.index_var.as_deref() {
+                        Some(idx) if !idx.is_empty() => format!("{}, {}", parsed.item_var, idx),
+                        _ => parsed.item_var.clone(),
+                    };
+                    let body = wrap_unquoted_braces(&parsed.body);
+                    let compiled_body = compile_template_to_js(&body, state_vars);
+                    let logic = if let Some(ref raw_empty) = parsed.empty_body {
+                        let empty_body = wrap_unquoted_braces(raw_empty);
+                        let compiled_empty = compile_template_to_js(&empty_body, state_vars);
+                        format!(
+                            r#"renderFor("{}", () => ({}), ({}) => {}, () => {});"#,
+                            anchor_id, collection_expr, js_params, compiled_body, compiled_empty
+                        )
+                    } else {
+                        format!(
+                            r#"renderFor("{}", () => ({}), ({}) => {});"#,
+                            anchor_id, collection_expr, js_params, compiled_body
+                        )
+                    };
+                    if !scripts.contains(&logic) {
+                        scripts.push(logic);
+                    }
+                    out.push_str(&format!("<span id=\"{}\" style=\"display:contents;\">", anchor_id));
+                    out.push_str(&html[i..parsed.end_idx]);
+                    out.push_str("</span>");
+                    i = parsed.end_idx;
+                    continue;
+                }
+            }
+        }
+        if let Some((cond, body_start)) = try_parse_if_header(html, i) {
+            let parsed = parse_if_block_at(html, cond, body_start);
+            let is_client_if = parsed.branches.iter().any(|(cond_opt, _)| {
+                cond_opt
+                    .as_deref()
+                    .map_or(false, |c| expr_uses_any_state(c, state_vars))
+            });
+            if is_client_if {
+                let anchor_id = format!("erm-if-{}", if_counter);
+                if_counter += 1;
+                let mut branches_js = String::new();
+                for (cond_opt, raw_body) in parsed.branches {
+                    let cond_raw = cond_opt.unwrap_or_else(|| "true".to_string());
+                    let cond_expr = crate::frontend::transpile_expr_reactivity(&cond_raw, state_vars)
+                        .unwrap_or(cond_raw);
+                    let body = wrap_unquoted_braces(&raw_body);
+                    let compiled_body = compile_template_to_js(&body, state_vars);
+                    if branches_js.is_empty() {
+                        branches_js.push_str(&format!(
+                            "if ({}) {{ __erm_new = {}; }}",
+                            cond_expr, compiled_body
+                        ));
+                    } else if cond_expr == "true" {
+                        branches_js.push_str(&format!(" else {{ __erm_new = {}; }}", compiled_body));
+                    } else {
+                        branches_js.push_str(&format!(
+                            " else if ({}) {{ __erm_new = {}; }}",
+                            cond_expr, compiled_body
+                        ));
+                    }
+                }
+                let logic = format!(
+                    r#"renderIf("{}", () => {{ let __erm_new = ""; {}; return __erm_new; }});"#,
+                    anchor_id, branches_js
+                );
+                if !scripts.contains(&logic) {
+                    scripts.push(logic);
+                }
+                out.push_str(&format!("<span id=\"{}\" style=\"display:contents;\">", anchor_id));
+                out.push_str(&html[i..parsed.end_idx]);
+                out.push_str("</span>");
+                i = parsed.end_idx;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn prepare_erm_for_er_lowering(
     file_path: &str,
     content: &str,
@@ -1217,6 +1341,12 @@ fn prepare_erm_for_er_lowering(
             }
         }
     }
+
+    result.html = hydrate_client_directives_in_er_html(
+        &result.html,
+        &mut result.scripts,
+        &result.state_vars,
+    );
 
     let uses_client_runtime = has_client_reactivity_usage(&result.scripts, &result.state_vars);
     let script_assets = if uses_client_runtime {

@@ -4,7 +4,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn expr_uses_any_state(expr: &str, states: &[String]) -> bool {
+pub(crate) fn expr_uses_any_state(expr: &str, states: &[String]) -> bool {
     if states.is_empty() {
         return false;
     }
