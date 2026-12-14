@@ -820,6 +820,7 @@ pub fn process_static_assets(
                 && !rel_path.starts_with("server/")
                 && rel_path != Path::new("modules/erm/runtime.js")
                 && rel_path != Path::new("modules/erm/a11y.js")
+                && rel_path != Path::new("modules/erm/indexeddb.js")
                 && rel_path != Path::new("modules/erm/hmr.js")
             {
                 if let Ok(js_content) = fs::read_to_string(&path) {
@@ -996,6 +997,37 @@ fn parse_manifest(manifest_str: &str) -> Option<std::collections::HashMap<String
     None
 }
 
+fn bundle_erm_submodule(
+    base_path: &Path,
+    modules_erm: &Path,
+    assets_dir: &Path,
+    manifest: &mut std::collections::HashMap<String, String>,
+    stem: &str,
+    embedded_src: &str,
+    hashed_runtime_name: &str,
+) -> anyhow::Result<()> {
+    let fname = format!("{}.js", stem);
+    let disk_path = base_path.join("modules").join("erm").join(&fname);
+    let src = if disk_path.exists() {
+        fs::read_to_string(&disk_path).unwrap_or_default()
+    } else {
+        embedded_src.to_string()
+    };
+    let minified_local = compiler::minify_js(&src);
+    fs::write(modules_erm.join(&fname), &minified_local)?;
+
+    let hashed_src = src
+        .replace("'./runtime.js'", &format!("'./{}'", hashed_runtime_name))
+        .replace("\"./runtime.js\"", &format!("\"./{}\"", hashed_runtime_name));
+    let minified_hashed = compiler::minify_js(&hashed_src);
+    let hash = compiler::compute_asset_hash(minified_hashed.as_bytes());
+    let hashed_name = format!("{}-{}.js", stem, hash);
+    fs::write(assets_dir.join(&hashed_name), &minified_hashed)?;
+
+    manifest.insert(format!("/modules/erm/{}", fname), format!("/assets/{}", hashed_name));
+    Ok(())
+}
+
 pub fn build_project(dir: &str, mode: BuildMode) -> anyhow::Result<()> {
     build_project_with_options(dir, mode, BuildRuntime::Default, None)?;
     Ok(())
@@ -1063,24 +1095,25 @@ pub fn build_project_with_options(
 
     manifest.insert("/modules/erm/runtime.js".to_string(), format!("/assets/{}", hashed_runtime_name));
 
-    // Bundle and minify modular ARIA primitives (a11y.js), rewriting relative runtime import to hashed filename
-    let a11y_src = if base_path.join("modules/erm/a11y.js").exists() {
-        fs::read_to_string(base_path.join("modules/erm/a11y.js")).unwrap_or_default()
-    } else {
-        include_str!("../../libs/init/modules/erm/a11y.js").to_string()
-    };
-    let a11y_minified_local = compiler::minify_js(&a11y_src);
-    fs::write(modules_erm.join("a11y.js"), &a11y_minified_local)?;
-
-    let a11y_hashed_src = a11y_src
-        .replace("'./runtime.js'", &format!("'./{}'", hashed_runtime_name))
-        .replace("\"./runtime.js\"", &format!("\"./{}\"", hashed_runtime_name));
-    let a11y_minified_hashed = compiler::minify_js(&a11y_hashed_src);
-    let a11y_hash = compiler::compute_asset_hash(a11y_minified_hashed.as_bytes());
-    let hashed_a11y_name = format!("a11y-{}.js", a11y_hash);
-    fs::write(assets_dir.join(&hashed_a11y_name), &a11y_minified_hashed)?;
-
-    manifest.insert("/modules/erm/a11y.js".to_string(), format!("/assets/{}", hashed_a11y_name));
+    // Bundle and minify modular ERM submodules (a11y.js, indexeddb.js), rewriting relative runtime imports
+    bundle_erm_submodule(
+        &base_path,
+        &modules_erm,
+        &assets_dir,
+        &mut manifest,
+        "a11y",
+        include_str!("../../libs/init/modules/erm/a11y.js"),
+        &hashed_runtime_name,
+    )?;
+    bundle_erm_submodule(
+        &base_path,
+        &modules_erm,
+        &assets_dir,
+        &mut manifest,
+        "indexeddb",
+        include_str!("../../libs/init/modules/erm/indexeddb.js"),
+        &hashed_runtime_name,
+    )?;
 
     // Pass 1: Process and bundle all static assets (CSS, JS, images)
     process_static_assets(&base_path, &base_path, &build_dir, skip_dir, &mut manifest)?;

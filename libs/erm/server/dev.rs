@@ -158,6 +158,40 @@ pub fn start_server(dir: &str, is_prod: bool, port: u16) -> anyhow::Result<()> {
 
 pub use crate::vm::er_http::utils::{is_port_in_use, find_available_port};
 
+fn preload_erm_submodule(
+    cache: &mut HashMap<String, CachedAsset>,
+    root: &std::path::Path,
+    stem: &str,
+    embedded_src: &str,
+    runtime_hash: &str,
+) {
+    let rel_disk = format!("modules/erm/{}.js", stem);
+    let content = if root.join(&rel_disk).exists() {
+        fs::read_to_string(root.join(&rel_disk)).unwrap_or_default()
+    } else {
+        embedded_src.to_string()
+    };
+    let hashed_imports = content
+        .replace("'./runtime.js'", &format!("'./runtime-{}.js'", runtime_hash))
+        .replace("\"./runtime.js\"", &format!("\"./runtime-{}.js\"", runtime_hash));
+    let minified_dev = crate::compiler::minify_js(&content);
+    let minified_hashed = crate::compiler::minify_js(&hashed_imports);
+    let hash = crate::compiler::compute_asset_hash(minified_hashed.as_bytes());
+    let etag = format!("\"{}\"", hash);
+    cache.insert(format!("/modules/erm/{}.js", stem), CachedAsset {
+        content: std::sync::Arc::new(minified_dev.into_bytes()),
+        content_type: "application/javascript; charset=utf-8",
+        etag: etag.clone(),
+        is_immutable: false,
+    });
+    cache.insert(format!("/assets/{}-{}.js", stem, hash), CachedAsset {
+        content: std::sync::Arc::new(minified_hashed.into_bytes()),
+        content_type: "application/javascript; charset=utf-8",
+        etag,
+        is_immutable: true,
+    });
+}
+
 pub fn preload_static_assets(root: &std::path::Path) {
     let mut cache = STATIC_ASSET_CACHE.lock().unwrap();
     let mut manifest = ASSET_MANIFEST.lock().unwrap();
@@ -216,29 +250,20 @@ pub fn preload_static_assets(root: &std::path::Path) {
         is_immutable: true,
     });
 
-    // Preload a11y.js from disk or embedded template
-    let a11y_content = if root.join("modules/erm/a11y.js").exists() {
-        fs::read_to_string(root.join("modules/erm/a11y.js")).unwrap_or_default()
-    } else {
-        include_str!("../../init/modules/erm/a11y.js").to_string()
-    };
-    let a11y_hashed_imports = a11y_content.replace("'./runtime.js'", &format!("'./runtime-{}.js'", runtime_hash));
-    let minified_a11y_dev = crate::compiler::minify_js(&a11y_content);
-    let minified_a11y_hashed = crate::compiler::minify_js(&a11y_hashed_imports);
-    let a11y_hash = crate::compiler::compute_asset_hash(minified_a11y_hashed.as_bytes());
-    let a11y_etag = format!("\"{}\"", a11y_hash);
-    cache.insert("/modules/erm/a11y.js".to_string(), CachedAsset {
-        content: std::sync::Arc::new(minified_a11y_dev.into_bytes()),
-        content_type: "application/javascript; charset=utf-8",
-        etag: a11y_etag.clone(),
-        is_immutable: false,
-    });
-    cache.insert(format!("/assets/a11y-{}.js", a11y_hash), CachedAsset {
-        content: std::sync::Arc::new(minified_a11y_hashed.into_bytes()),
-        content_type: "application/javascript; charset=utf-8",
-        etag: a11y_etag,
-        is_immutable: true,
-    });
+    preload_erm_submodule(
+        &mut cache,
+        root,
+        "a11y",
+        include_str!("../../init/modules/erm/a11y.js"),
+        &runtime_hash,
+    );
+    preload_erm_submodule(
+        &mut cache,
+        root,
+        "indexeddb",
+        include_str!("../../init/modules/erm/indexeddb.js"),
+        &runtime_hash,
+    );
 
     fn walk_assets(base: &std::path::Path, dir: &std::path::Path, cache: &mut HashMap<String, CachedAsset>) {
         if let Ok(entries) = fs::read_dir(dir) {

@@ -235,43 +235,32 @@ pub fn handle_dev_request(res: *mut c_void, method: &str, raw_target: &str, head
         }
     }
 
-    if target == "/modules/erm/hmr.js" {
-        let content: std::borrow::Cow<'static, [u8]> = if base_path.join("modules/erm/hmr.js").exists() {
-            fs::read(base_path.join("modules/erm/hmr.js"))?.into()
-        } else if base_path.join("core/hmr.js").exists() {
-            fs::read(base_path.join("core/hmr.js"))?.into()
-        } else {
-            include_bytes!("../../init/modules/erm/hmr.js").as_slice().into()
-        };
+    for (route, fname, embedded) in [
+        ("/modules/erm/hmr.js", "hmr.js", include_bytes!("../../init/modules/erm/hmr.js").as_slice()),
+        ("/modules/erm/runtime.js", "runtime.js", include_bytes!("../../init/modules/erm/runtime.js").as_slice()),
+        ("/modules/erm/a11y.js", "a11y.js", include_bytes!("../../init/modules/erm/a11y.js").as_slice()),
+        ("/modules/erm/indexeddb.js", "indexeddb.js", include_bytes!("../../init/modules/erm/indexeddb.js").as_slice()),
+    ] {
+        if target == route {
+            let mod_path = base_path.join("modules/erm").join(fname);
+            let core_path = base_path.join("core").join(fname);
+            let content: std::borrow::Cow<'static, [u8]> = if mod_path.exists() {
+                fs::read(mod_path)?.into()
+            } else if core_path.exists() {
+                fs::read(core_path)?.into()
+            } else {
+                embedded.into()
+            };
 
-        send_response_with_headers(res, "200 OK", "application/javascript; charset=utf-8", &[("Cache-Control", "no-cache")], &content);
-        return Ok(());
-    }
-
-    if target == "/modules/erm/runtime.js" {
-        let content: std::borrow::Cow<'static, [u8]> = if base_path.join("modules/erm/runtime.js").exists() {
-            fs::read(base_path.join("modules/erm/runtime.js"))?.into()
-        } else if base_path.join("core/runtime.js").exists() {
-            fs::read(base_path.join("core/runtime.js"))?.into()
-        } else {
-            include_bytes!("../../init/modules/erm/runtime.js").as_slice().into()
-        };
-
-        send_response_with_headers(res, "200 OK", "application/javascript; charset=utf-8", &[("Cache-Control", "no-cache")], &content);
-        return Ok(());
-    }
-
-    if target == "/modules/erm/a11y.js" {
-        let content: std::borrow::Cow<'static, [u8]> = if base_path.join("modules/erm/a11y.js").exists() {
-            fs::read(base_path.join("modules/erm/a11y.js"))?.into()
-        } else if base_path.join("core/a11y.js").exists() {
-            fs::read(base_path.join("core/a11y.js"))?.into()
-        } else {
-            include_bytes!("../../init/modules/erm/a11y.js").as_slice().into()
-        };
-
-        send_response_with_headers(res, "200 OK", "application/javascript; charset=utf-8", &[("Cache-Control", "no-cache")], &content);
-        return Ok(());
+            send_response_with_headers(
+                res,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                &[("Cache-Control", "no-cache")],
+                &content,
+            );
+            return Ok(());
+        }
     }
 
     let app_dir = if base_path.join("app").exists() {
