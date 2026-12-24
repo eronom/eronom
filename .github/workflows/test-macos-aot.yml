@@ -1,37 +1,13 @@
 name: Verify macOS Cranelift AOT
 
 on:
+  release:
+    types:
+      - published
   push:
-    branches:
-      - main
-      - feat/**
-      - fix/**
-      - perf/**
-    paths:
-      - ".github/workflows/test-macos-aot.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "src/jit/**"
-      - "src/cli/**"
-      - "src/toolchain/**"
-      - "crates/eronom-core/**"
-      - "crates/eronom-cranelift/**"
-      - "crates/eronom-gc-stub/**"
-      - "crates/eronom-net/**"
-      - "std/**"
-  pull_request:
-    paths:
-      - ".github/workflows/test-macos-aot.yml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "src/jit/**"
-      - "src/cli/**"
-      - "src/toolchain/**"
-      - "crates/eronom-core/**"
-      - "crates/eronom-cranelift/**"
-      - "crates/eronom-gc-stub/**"
-      - "crates/eronom-net/**"
-      - "std/**"
+    tags:
+      - "v*.*.*"
+      - "v*.*.*-*"
   workflow_dispatch:
 
 concurrency:
