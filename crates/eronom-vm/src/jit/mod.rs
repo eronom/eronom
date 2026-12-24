@@ -1,3 +1,4 @@
+pub mod background;
 pub mod feedback;
 pub mod helpers;
 pub mod loop_opt;

@@ -76,8 +76,14 @@ impl VM {
                     None
                 } else if let Some(ptr) = raw_func.jit_ptr.get() {
                     Some(ptr)
-                } else if self.jit_threshold == 0 || raw_func.has_loop || count >= self.jit_threshold || self.frames.len() <= 1 {
+                } else if self.jit_threshold == 0
+                    || raw_func.has_loop
+                    || self.frames.len() <= 1
+                    || crate::jit::background::sync_jit_forced()
+                {
                     super::types::JIT_COMPILE_HOOK.map(|compile| compile(self, raw_fn_ptr))
+                } else if count >= self.jit_threshold {
+                    crate::jit::background::poll_or_enqueue(raw_fn_ptr)
                 } else {
                     None
                 };

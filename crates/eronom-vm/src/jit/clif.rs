@@ -25,8 +25,11 @@ use crate::vm::value::{
     TAG_NUMBER_MASK, TAG_OBJECT, TAG_RAW_PTR, TAG_TRUE,
 };
 use crate::vm::value::Value;
+use crate::jit::background::{
+    bump_jit_epoch, clear_pending_compiles, CompileSnapshot,
+};
 use crate::jit::feedback::{
-    alloc_call_ic_slot, alloc_global_ic_cell, alloc_prop_ic_slot, clear_all_feedback_slots,
+    clear_all_feedback_slots,
     CALL_IC_ENTRY_ARITY_OFFSET, CALL_IC_ENTRY_CALLEE_OFFSET, CALL_IC_ENTRY_CONSTS_OFFSET,
     CALL_IC_ENTRY_FLAGS_OFFSET, CALL_IC_ENTRY_JIT_OFFSET, CALL_IC_ENTRY_STRIDE,
     CALL_IC_LEN_OFFSET, CALL_IC_WAYS_OFFSET,
@@ -35,7 +38,7 @@ use crate::jit::feedback::{
     PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
 };
 use crate::jit::loop_opt::{
-    analyze_unboxed_loops, LoopRegKind, UnboxedLoopPlan, SAFE_I64_MAX, SAFE_I64_MIN,
+    analyze_unboxed_loops_raw, LoopRegKind, UnboxedLoopPlan, SAFE_I64_MAX, SAFE_I64_MIN,
 };
 
 pub type JitFn = unsafe extern "C" fn(
@@ -95,6 +98,11 @@ impl CraneliftJitEngine {
     }
 
     pub fn compile_function(&mut self, func: &Function, func_obj: Option<*mut GcObject>) -> anyhow::Result<*const c_void> {
+        let snap = CompileSnapshot::from_live(func, func_obj);
+        self.compile_snapshot(&snap)
+    }
+
+    pub fn compile_snapshot(&mut self, snap: &CompileSnapshot) -> anyhow::Result<*const c_void> {
         let id = self.func_counter;
         self.func_counter += 1;
         let func_name = format!("clif_jit_fn_{}", id);
@@ -110,8 +118,8 @@ impl CraneliftJitEngine {
         let jit_sig_ref_sig = sig.clone();
         self.ctx.func.signature = sig;
 
-        let num_regs = calculate_num_regs(func);
-        let is_resume_target = calculate_resume_targets(func);
+        let num_regs = calculate_num_regs_raw(&snap.code, snap.arity);
+        let is_resume_target = calculate_resume_targets_raw(&snap.code);
 
         let array_offsets = self.array_offsets;
         {
@@ -165,7 +173,7 @@ impl CraneliftJitEngine {
             builder.def_var(frame_slots_var, frame_slots_param);
             builder.ins().stack_store(types::I64, frame_slots_param, caller_slots_slot, 0);
 
-            let has_handlers = !func.chunk.handlers.is_empty();
+            let has_handlers = !snap.handlers.is_empty();
             let reg_vars_for_err: std::cell::RefCell<Vec<cranelift_frontend::Variable>> =
                 std::cell::RefCell::new(Vec::new());
             let mut reg_vars = Vec::with_capacity(num_regs);
@@ -199,14 +207,14 @@ impl CraneliftJitEngine {
                 b.switch_to_block(ok_blk);
             };
 
-            let spills_upvalues = func.chunk.code.iter().any(|inst| {
+            let spills_upvalues = snap.code.iter().any(|inst| {
                 matches!(inst.op, OpCode::Closure | OpCode::CloseUpvalue)
             });
 
             // Load arguments into initial registers from frame_slots
             let null_const = builder.ins().iconst(types::I64, TAG_NULL as i64);
             for i in 0..num_regs {
-                if i < func.arity {
+                if i < snap.arity {
                     let offset = (i * 8) as i32;
                     let arg_val = builder.ins().load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), frame_slots_param, offset);
                     builder.def_var(reg_vars[i], arg_val);
@@ -216,7 +224,7 @@ impl CraneliftJitEngine {
             }
 
             // Analyze innermost pure numeric loops for header-guarded unboxed `i64` lowering.
-            let unboxed_loops = analyze_unboxed_loops(func);
+            let unboxed_loops = analyze_unboxed_loops_raw(&snap.code, &snap.constants_bits, &snap.handlers);
             let mut loop_preheaders: HashMap<usize, Block> = HashMap::new();
             let mut loop_by_header: HashMap<usize, &UnboxedLoopPlan> = HashMap::new();
             for plan in &unboxed_loops {
@@ -229,7 +237,7 @@ impl CraneliftJitEngine {
             let mut block_map: HashMap<usize, Block> = HashMap::new();
             block_map.insert(0, builder.create_block());
 
-            for (pc, inst) in func.chunk.code.iter().enumerate() {
+            for (pc, inst) in snap.code.iter().enumerate() {
                 match inst.op {
                     OpCode::Jump => {
                         let target = (pc as i32 + 1 + inst.operand as i32) as usize;
@@ -283,7 +291,7 @@ impl CraneliftJitEngine {
 
             let mut terminated = true;
 
-            for (pc, inst) in func.chunk.code.iter().enumerate() {
+            for (pc, inst) in snap.code.iter().enumerate() {
                 if let Some(&block) = block_map.get(&pc) {
                     if !terminated {
                         let fallthrough = loop_preheaders
@@ -305,11 +313,11 @@ impl CraneliftJitEngine {
                 let rb = inst.rb as usize;
                 let rc = inst.rc as usize;
                 let operand = inst.operand as usize;
-                let in_try_handler = has_handlers && func.chunk.find_handler(pc).is_some();
+                let in_try_handler = has_handlers && snap.find_handler(pc).is_some();
 
                 match inst.op {
                     OpCode::LoadConst => {
-                        let v = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let v = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         builder.def_var(reg_vars[ra], v);
                     }
                     OpCode::LoadNull => {
@@ -771,29 +779,19 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::DefineGlobal => {
-                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         let va = builder.use_var(reg_vars[ra]);
                         call_helper(&mut builder, "er_jit_define_global", &[vm_val, name_val, va]);
                     }
                     OpCode::GetGlobal => {
-                        let is_self_fn_get = if let Some(ref fn_name) = func.name {
-                            if let Some(c_val) = func.chunk.constants.get(operand as usize) {
-                                c_val.as_str() == Some(fn_name.as_str()) && func_obj.is_some()
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-
-                        if is_self_fn_get {
-                            let f_obj = func_obj.unwrap();
+                        if snap.self_fn_get_pcs.contains(&pc) {
+                            let f_obj = snap.self_func_obj_addr.unwrap() as *mut GcObject;
                             let self_val = Value::function(f_obj).0 as i64;
                             let self_const = builder.ins().iconst(types::I64, self_val);
                             builder.def_var(reg_vars[ra], self_const);
                         } else {
-                            let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
-                            let cell_ptr_addr = alloc_global_ic_cell() as usize as i64;
+                            let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
+                            let cell_ptr_addr = snap.global_ic_addrs[&pc] as i64;
                             let cell_ptr = builder.ins().iconst(types::I64, cell_ptr_addr);
                             let vm_ver = builder.ins().load(
                                 types::I64,
@@ -829,7 +827,7 @@ impl CraneliftJitEngine {
                         }
                     }
                     OpCode::SetGlobal => {
-                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         let va = builder.use_var(reg_vars[ra]);
                         let err = call_helper(&mut builder, "er_jit_set_global", &[vm_val, va, name_val]);
                         let zero = builder.ins().iconst(types::I64, 0);
@@ -882,9 +880,9 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::GetProperty => {
-                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         let obj = builder.use_var(reg_vars[rb]);
-                        let slot_ptr_addr = alloc_prop_ic_slot() as usize as i64;
+                        let slot_ptr_addr = snap.prop_ic_addrs[&pc] as i64;
                         let slot_ptr = builder.ins().iconst(types::I64, slot_ptr_addr);
 
                         let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
@@ -967,10 +965,10 @@ impl CraneliftJitEngine {
                         builder.switch_to_block(merge_blk);
                     }
                     OpCode::SetProperty => {
-                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         let obj = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
-                        let slot_ptr_addr = alloc_prop_ic_slot() as usize as i64;
+                        let slot_ptr_addr = snap.prop_ic_addrs[&pc] as i64;
                         let slot_ptr = builder.ins().iconst(types::I64, slot_ptr_addr);
 
                         let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
@@ -1180,9 +1178,9 @@ impl CraneliftJitEngine {
                         builder.switch_to_block(merge_blk);
                     }
                     OpCode::DefineStruct => {
-                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
-                        let fields_val = builder.ins().iconst(types::I64, func.chunk.constants[ra].0 as i64);
-                        let methods_val = builder.ins().iconst(types::I64, func.chunk.constants[rb].0 as i64);
+                        let name_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
+                        let fields_val = builder.ins().iconst(types::I64, snap.constants_bits[ra] as i64);
+                        let methods_val = builder.ins().iconst(types::I64, snap.constants_bits[rb] as i64);
                         call_helper(&mut builder, "er_jit_define_struct", &[vm_val, name_val, fields_val, methods_val]);
                     }
                     OpCode::GetUpvalue => {
@@ -1201,7 +1199,7 @@ impl CraneliftJitEngine {
                             let v = builder.use_var(reg_vars[i]);
                             builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
-                        let raw_fn_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let raw_fn_val = builder.ins().iconst(types::I64, snap.constants_bits[operand] as i64);
                         let res = call_helper(&mut builder, "er_jit_make_closure", &[vm_val, raw_fn_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
@@ -1373,11 +1371,11 @@ impl CraneliftJitEngine {
                             builder.switch_to_block(check_self_block);
                         }
 
-                        let is_self_recurse_candidate = operand == func.arity && !func.is_async && !has_handlers && func_obj.is_some();
+                        let is_self_recurse_candidate = operand == snap.arity && !snap.is_async && !has_handlers && snap.self_func_obj_addr.is_some();
                         let not_self_call_block = builder.create_block();
 
                         if is_self_recurse_candidate {
-                            let f_obj = func_obj.unwrap();
+                            let f_obj = snap.self_func_obj_addr.unwrap() as *mut GcObject;
                             let self_val = Value::function(f_obj).0 as i64;
                             let func_obj_addr = f_obj as usize as i64;
 
@@ -1449,7 +1447,7 @@ impl CraneliftJitEngine {
                         }
 
                         builder.switch_to_block(not_self_call_block);
-                        let call_ic_addr = alloc_call_ic_slot() as usize as i64;
+                        let call_ic_addr = snap.call_ic_addrs[&pc] as i64;
                         let call_ic_ptr = builder.ins().iconst(types::I64, call_ic_addr);
 
                         let fn_tag_c = builder.ins().iconst(types::I64, TAG_FUNCTION as i64);
@@ -1702,7 +1700,7 @@ impl CraneliftJitEngine {
                         check_vm_err(&mut builder, pc);
                     }
                     OpCode::RawLoad => {
-                        let meta = func.chunk.raw_ops[operand];
+                        let meta = snap.raw_ops[operand];
                         let base = builder.use_var(reg_vars[rb]);
                         let idx = if meta.has_index {
                             builder.use_var(reg_vars[rc])
@@ -1856,7 +1854,7 @@ impl CraneliftJitEngine {
                         }
                     }
                     OpCode::RawStore => {
-                        let meta = func.chunk.raw_ops[operand];
+                        let meta = snap.raw_ops[operand];
                         let base = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
                         let idx = if meta.has_index {
@@ -2144,7 +2142,7 @@ impl CraneliftJitEngine {
                 let boxed_exit_blk = block_map[&plan.exit_target];
                 emit_unboxed_loop(
                     &mut builder,
-                    func,
+                    &snap.code,
                     plan,
                     preheader_blk,
                     boxed_header_blk,
@@ -2174,7 +2172,7 @@ type MemFlags = cranelift_codegen::ir::MemFlagsData;
 #[allow(clippy::too_many_arguments)]
 fn emit_unboxed_loop(
     builder: &mut FunctionBuilder,
-    func: &Function,
+    code: &[crate::vm::bytecode::Instruction],
     plan: &UnboxedLoopPlan,
     preheader_blk: Block,
     boxed_header_blk: Block,
@@ -2286,7 +2284,7 @@ fn emit_unboxed_loop(
     let mut ublocks: HashMap<usize, Block> = HashMap::new();
     ublocks.insert(plan.header, builder.create_block());
     for pc in plan.header..=plan.latch {
-        let op = func.chunk.code[pc];
+        let op = code[pc];
         if op.op == OpCode::Jump {
             let t = (pc as i32 + 1 + op.operand as i32) as usize;
             if t >= plan.header && t <= plan.latch {
@@ -2359,7 +2357,7 @@ fn emit_unboxed_loop(
         if terminated {
             continue;
         }
-        let inst = func.chunk.code[pc];
+        let inst = code[pc];
         let ra = inst.ra as usize;
         let rb = inst.rb as usize;
         let rc = inst.rc as usize;
@@ -2752,9 +2750,9 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
     }
 }
 
-fn calculate_num_regs(func: &Function) -> usize {
+fn calculate_num_regs_raw(code: &[crate::vm::bytecode::Instruction], arity: usize) -> usize {
     let mut max_reg = 0;
-    for inst in &func.chunk.code {
+    for inst in code {
         max_reg = max_reg.max(inst.ra as usize).max(inst.rb as usize).max(inst.rc as usize);
         if inst.op == OpCode::Call || inst.op == OpCode::MakeArray {
             max_reg = max_reg.max(inst.rb as usize + inst.operand as usize);
@@ -2762,12 +2760,12 @@ fn calculate_num_regs(func: &Function) -> usize {
             max_reg = max_reg.max(inst.rb as usize + (inst.operand as usize * 2));
         }
     }
-    (max_reg + 1).max(func.arity).max(1)
+    (max_reg + 1).max(arity).max(1)
 }
 
-fn calculate_resume_targets(func: &Function) -> Vec<bool> {
-    let mut targets = vec![false; func.chunk.code.len()];
-    for (pc, inst) in func.chunk.code.iter().enumerate() {
+fn calculate_resume_targets_raw(code: &[crate::vm::bytecode::Instruction]) -> Vec<bool> {
+    let mut targets = vec![false; code.len()];
+    for (pc, inst) in code.iter().enumerate() {
         if matches!(inst.op, OpCode::Call | OpCode::Await) {
             if pc + 1 < targets.len() {
                 targets[pc + 1] = true;
@@ -2862,6 +2860,8 @@ pub fn clif_compile_function(_vm: &mut VM, func_obj: *mut GcObject) -> *const c_
 }
 
 pub fn clif_reset_jit_state() {
+    bump_jit_epoch();
+    clear_pending_compiles();
     clear_all_feedback_slots();
     CLIF_JIT_CACHE.with(|cache| cache.borrow_mut().clear());
     CLIF_JIT_ENGINE.with(|cell| {

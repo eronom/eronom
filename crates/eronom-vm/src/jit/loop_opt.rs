@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::vm::bytecode::{Function, OpCode};
+use crate::vm::bytecode::{ExceptionHandler, Function, Instruction, OpCode};
 use crate::vm::value::TAG_NUMBER_MASK;
 
 pub const SAFE_I64_MAX: i64 = 1i64 << 53;
@@ -74,8 +74,15 @@ fn unify_kind(
 }
 
 pub fn analyze_unboxed_loops(func: &Function) -> Vec<UnboxedLoopPlan> {
-    let code = &func.chunk.code;
-    let constants = &func.chunk.constants;
+    let const_bits: Vec<u64> = func.chunk.constants.iter().map(|v| v.0).collect();
+    analyze_unboxed_loops_raw(&func.chunk.code, &const_bits, &func.chunk.handlers)
+}
+
+pub fn analyze_unboxed_loops_raw(
+    code: &[Instruction],
+    constants_bits: &[u64],
+    handlers: &[ExceptionHandler],
+) -> Vec<UnboxedLoopPlan> {
     let mut plans: Vec<UnboxedLoopPlan> = Vec::new();
     let mut occupied: Vec<(usize, usize)> = Vec::new();
 
@@ -101,8 +108,12 @@ pub fn analyze_unboxed_loops(func: &Function) -> Vec<UnboxedLoopPlan> {
             continue;
         }
         // Skip loops covered by exception handlers so unwinding remains trivial.
-        if !func.chunk.handlers.is_empty()
-            && (header..=latch).any(|pc| func.chunk.find_handler(pc).is_some())
+        if !handlers.is_empty()
+            && (header..=latch).any(|pc| {
+                handlers
+                    .iter()
+                    .any(|h| pc >= h.try_start && pc < h.try_end)
+            })
         {
             continue;
         }
@@ -146,11 +157,11 @@ pub fn analyze_unboxed_loops(func: &Function) -> Vec<UnboxedLoopPlan> {
             let rc = op.rc as usize;
             match op.op {
                 OpCode::LoadConst => {
-                    let Some(c) = constants.get(op.operand as usize) else {
+                    let Some(&c_bits) = constants_bits.get(op.operand as usize) else {
                         valid = false;
                         break;
                     };
-                    let Some(i) = exact_safe_i64(c.0) else {
+                    let Some(i) = exact_safe_i64(c_bits) else {
                         valid = false;
                         break;
                     };

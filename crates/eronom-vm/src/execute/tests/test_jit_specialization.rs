@@ -530,3 +530,68 @@ fn test_jit_unboxed_loop_and_deopt_parity() {
         );
     }
 }
+
+#[test]
+fn test_jit_background_worker_compiles_and_resets_cleanly() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    crate::jit::reset_jit_state();
+
+    let temp_dir = std::env::current_dir().unwrap().join("target").join(format!(
+        "test_jit_bg_{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let main_path = temp_dir.join("main.er");
+    std::fs::write(
+        &main_path,
+        r#"
+            fn hot_add(a, b) {
+                return a * 3 + b
+            }
+            let acc = 0
+            for i in 0..40 {
+                acc = acc + hot_add(i, 5)
+            }
+        "#,
+    )
+    .unwrap();
+    let stmts = parse_and_resolve_imports(&main_path).unwrap();
+    let function = Compiler::new().compile(&stmts).unwrap();
+    let mut vm = VM::new();
+    vm.use_jit = true;
+    vm.jit_threshold = 5;
+    let func_ptr = crate::vm::gc::gc_allocate(GcData::Function(Box::new(function)));
+    let hot_fn_obj = unsafe {
+        match &(*func_ptr).data {
+            GcData::Function(f) => f
+                .chunk
+                .constants
+                .iter()
+                .find(|v| v.is_function())
+                .map(|v| v.as_gc_ptr())
+                .expect("hot_add constant"),
+            _ => unreachable!(),
+        }
+    };
+    vm.run_function_ptr(func_ptr).unwrap();
+    assert_eq!(vm.get_global("acc").unwrap().as_number(), 2540.0);
+
+    // Give the background worker time to complete and confirm polling installs jit_ptr.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut installed = false;
+    while std::time::Instant::now() < deadline {
+        if crate::jit::background::poll_or_enqueue(hot_fn_obj).is_some() {
+            installed = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(installed, "expected background worker to publish jit_ptr");
+
+    // Epoch bump clears pending jobs safely without crashing.
+    let epoch_before = crate::jit::background::current_jit_epoch();
+    crate::jit::reset_jit_state();
+    assert!(crate::jit::background::current_jit_epoch() > epoch_before);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
