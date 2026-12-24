@@ -43,12 +43,29 @@ pub fn native_ws_send(args: Vec<Value>) -> Value {
     };
     
     let (bytes, is_binary) = extract_bytes_from_value(message_val, is_binary_arg);
-    
+    let compress = if let Some(v) = args.get(2) {
+        if v.is_boolean() {
+            v.as_boolean()
+        } else if v.is_number() {
+            v.as_number() != 0.0
+        } else {
+            bytes.len() >= 256
+        }
+    } else {
+        bytes.len() >= 256
+    };
+
     ACTIVE_WEBSOCKET.with(|active| {
         let ptr = active.get();
         if !ptr.is_null() {
             unsafe {
-                er_ws_send(ptr, bytes.as_ptr() as *const c_char, bytes.len(), if is_binary { 1 } else { 0 });
+                er_ws_send_with_compress(
+                    ptr,
+                    bytes.as_ptr() as *const c_char,
+                    bytes.len(),
+                    if is_binary { 1 } else { 0 },
+                    if compress { 1 } else { 0 },
+                );
             }
         } else {
             eprintln!("[WS] Error: ACTIVE_WEBSOCKET is null when calling send()");
@@ -167,18 +184,30 @@ pub fn native_ws_publish(args: Vec<Value>) -> Value {
         false
     };
     let (bytes, is_binary) = extract_bytes_from_value(args[1], is_binary_arg);
+    let compress = if let Some(v) = args.get(3) {
+        if v.is_boolean() {
+            v.as_boolean()
+        } else if v.is_number() {
+            v.as_number() != 0.0
+        } else {
+            bytes.len() >= 256
+        }
+    } else {
+        bytes.len() >= 256
+    };
     let mut result = false;
     ACTIVE_WEBSOCKET.with(|active| {
         let ptr = active.get();
         if !ptr.is_null() {
             unsafe {
-                result = er_ws_publish(
+                result = er_ws_publish_with_compress(
                     ptr,
                     topic_str.as_ptr() as *const c_char,
                     topic_str.len(),
                     bytes.as_ptr() as *const c_char,
                     bytes.len(),
                     if is_binary { 1 } else { 0 },
+                    if compress { 1 } else { 0 },
                 );
             }
         } else {
@@ -482,7 +511,10 @@ pub extern "C" fn er_ws_on_message_instance(
             Value::string(get_or_create_string(""))
         } else if is_binary != 0 {
             let slice = std::slice::from_raw_parts(message_ptr as *const u8, message_len);
-            let byte_vals: Vec<Value> = slice.iter().map(|&b| Value::number(b as f64)).collect();
+            let mut byte_vals = crate::vm::gc::gc_vec_with_capacity(slice.len());
+            for &b in slice {
+                byte_vals.push(Value::number(b as f64));
+            }
             let arr_ptr = gc_allocate(GcData::Array(byte_vals));
             Value::array(arr_ptr)
         } else {

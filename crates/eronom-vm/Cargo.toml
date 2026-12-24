@@ -2,17 +2,17 @@
 name = "eronom-vm"
 version = "0.9.4"
 edition = "2024"
+rust-version = "1.100.0"
 
 [dependencies]
 eronom-core = { path = "../eronom-core" }
 eronom-frontend = { path = "../eronom-frontend" }
 eronom-net = { path = "../eronom-net" }
+eronom-toml = { path = "../eronom-toml" }
 anyhow = "1.0.102"
 fnv = "1.0.7"
-regex = "1"
-toml = "0.8.19"
 target-lexicon = "0.13.5"
-cranelift-codegen = { version = "0.135.5", features = ["all-arch", "std"] }
-cranelift-frontend = "0.135.5"
-cranelift-module = "0.135.5"
-cranelift-jit = "0.135.5"
+cranelift-codegen = { path = "../../deps/cranelift/codegen", features = ["host-arch", "std"] }
+cranelift-frontend = { path = "../../deps/cranelift/frontend" }
+cranelift-module = { path = "../../deps/cranelift/module" }
+cranelift-jit = { path = "../../deps/cranelift/jit" }

@@ -267,7 +267,9 @@ pub fn find_listen_port_in_stmt(stmt: &Stmt) -> Option<i32> {
                 None
             }
         }
-        Stmt::Export(inner) => find_listen_port_in_stmt(inner),
+        Stmt::Export(inner) | Stmt::RawBlock(inner, _) | Stmt::Defer(inner, _) | Stmt::ErrDefer(inner, _) => {
+            find_listen_port_in_stmt(inner)
+        }
         _ => None,
     }
 }

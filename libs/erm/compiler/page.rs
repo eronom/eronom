@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use crate::eval::{self, ErmEval};
 use super::utils::*;
@@ -30,23 +30,9 @@ fn is_valid_js_identifier(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, params: &HashMap<String, String>) -> anyhow::Result<String> {
-    let cleaned = super::transform::strip_template_comments(content);
-    let content = &cleaned;
-    let preprocessed = preprocess_erm_template(content)?;
-    validate_template_directives(&preprocessed, file_path)?;
-    let content = &preprocessed;
-    
-    let path = std::path::Path::new(file_path);
-    let base_dir = if path.is_file() {
-        path.parent().unwrap().to_str().unwrap()
-    } else {
-        file_path
-    };
-
-    let mut visited = HashMap::new();
-    let mut state_var_sources = HashMap::new();
-    
+pub(crate) fn discover_layout_and_loading_paths(
+    base_dir: &str,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
     // Automatic Layout support: search for layout.erm in current and parent directories.
     let mut layout_path = None;
     let mut curr = std::path::PathBuf::from(base_dir);
@@ -111,6 +97,28 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             loading_path = Some(fallback_app_loading);
         }
     }
+
+    (layout_path, loading_path)
+}
+
+pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, params: &HashMap<String, String>) -> anyhow::Result<String> {
+    let cleaned = super::transform::strip_template_comments(content);
+    let content = &cleaned;
+    let preprocessed = preprocess_erm_template(content)?;
+    validate_template_directives(&preprocessed, file_path)?;
+    let content = &preprocessed;
+    
+    let path = std::path::Path::new(file_path);
+    let base_dir = if path.is_file() {
+        path.parent().unwrap().to_str().unwrap()
+    } else {
+        file_path
+    };
+
+    let mut visited = HashMap::new();
+    let mut state_var_sources = HashMap::new();
+
+    let (layout_path, loading_path) = discover_layout_and_loading_paths(base_dir);
 
     let mut if_counter = 0;
     let mut for_counter = 0;
@@ -274,20 +282,285 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
 
     res_html = evaluate_braces_in_html(&res_html, &mut ev, &result.state_vars);
 
-    // Inject Eronom Design System styles if enabled
-    if crate::compiler::css::is_eds_enabled(std::path::Path::new(base_dir)) {
-        let eds_css = crate::compiler::eds::generate_root_css(Some(std::path::Path::new(base_dir)));
-        if !result.styles.iter().any(|s| s.contains("Eronom Design System (EDS)")) {
-            result.styles.insert(0, eds_css);
+    let script_assets = build_client_script_assets(
+        &result.scripts,
+        &result.state_vars,
+        &state_var_sources,
+        params,
+        is_prod,
+    );
+    let output = apply_prod_manifest_and_env(res_html.replace("__erm_anchor_id_prefix__", ""), is_prod);
+    let mut styles = result.styles;
+    let usage_haystack = format!("{}\n{}", output, script_assets);
+    let style_assets = format_style_assets_with_usage(&mut styles, base_dir, is_prod, Some(&usage_haystack));
+    Ok(wrap_html_document_shell(output, &style_assets, &script_assets, is_prod))
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn collect_eds_tokens(haystack: &str) -> (HashSet<String>, Vec<String>) {
+    let mut exact = HashSet::new();
+    let mut prefixes = Vec::new();
+    let bytes = haystack.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = haystack[idx..].find("eds-") {
+        let start = idx + rel;
+        let prev_ok = start == 0 || !is_css_ident_byte(bytes[start - 1]);
+        if !prev_ok {
+            idx = start + 4;
+            continue;
+        }
+        let mut end = start + 4;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        let token = &haystack[start..end];
+        let next_b = bytes.get(end).copied();
+        if token.ends_with('-')
+            && matches!(next_b, Some(b'{') | Some(b'$') | Some(b'\'') | Some(b'"') | Some(b'`'))
+        {
+            if !prefixes.iter().any(|p| p == token) {
+                prefixes.push(token.to_string());
+            }
+        } else if token.len() > 4 {
+            exact.insert(token.to_string());
+        }
+        idx = end;
+    }
+
+    (exact, prefixes)
+}
+
+fn collect_eds_var_refs(haystack: &str) -> HashSet<String> {
+    let mut vars = HashSet::new();
+    let bytes = haystack.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = haystack[idx..].find("--eds-") {
+        let start = idx + rel;
+        let prev_ok = start == 0 || !is_css_ident_byte(bytes[start - 1]);
+        if !prev_ok {
+            idx = start + 6;
+            continue;
+        }
+        let mut end = start + 6;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start + 6 {
+            vars.insert(haystack[start..end].to_string());
+        }
+        idx = end;
+    }
+
+    vars
+}
+
+fn split_css_blocks(css: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < len {
+            let b = bytes[i];
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+            } else if b == b'"' && !in_single {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                if i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' && depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let block = css[start..i].trim();
+        if !block.is_empty() {
+            blocks.push(block);
         }
     }
 
+    blocks
+}
+
+fn extract_selector_eds_classes(selector: &str) -> Vec<&str> {
+    let mut classes = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut idx = 0usize;
+
+    while let Some(rel) = selector[idx..].find(".eds-") {
+        let start = idx + rel + 1;
+        let mut end = start + 4;
+        while end < bytes.len() && is_css_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if end > start + 4 {
+            classes.push(&selector[start..end]);
+        }
+        idx = end;
+    }
+
+    classes
+}
+
+pub(crate) fn prune_unused_eds_css(eds_css: &str, non_eds_context: &str) -> String {
+    let (exact_classes, dynamic_prefixes) = collect_eds_tokens(non_eds_context);
+    let blocks = split_css_blocks(eds_css);
+
+    let mut root_blocks = Vec::new();
+    let mut kept_rules = Vec::new();
+
+    for block in blocks {
+        let Some(brace_pos) = block.find('{') else {
+            continue;
+        };
+        let selector = block[..brace_pos].trim();
+        if selector.starts_with(":root") {
+            root_blocks.push(block);
+            continue;
+        }
+
+        let sel_classes = extract_selector_eds_classes(selector);
+        let keep = if sel_classes.is_empty() {
+            true
+        } else {
+            sel_classes.iter().any(|cls| {
+                exact_classes.contains(*cls)
+                    || dynamic_prefixes.iter().any(|prefix| cls.starts_with(prefix.as_str()))
+            })
+        };
+        if keep {
+            kept_rules.push(block);
+        }
+    }
+
+    let mut var_scan = String::with_capacity(non_eds_context.len() + kept_rules.len() * 48);
+    var_scan.push_str(non_eds_context);
+    for rule in &kept_rules {
+        var_scan.push('\n');
+        var_scan.push_str(rule);
+    }
+    let used_vars = collect_eds_var_refs(&var_scan);
+
+    let mut out = String::new();
+    for root_block in root_blocks {
+        if let (Some(open), Some(close)) = (root_block.find('{'), root_block.rfind('}')) {
+            let body = &root_block[open + 1..close];
+            let mut kept_decls = Vec::new();
+            for raw_decl in body.split(';') {
+                let decl = raw_decl.trim();
+                if decl.is_empty() {
+                    continue;
+                }
+                if decl.starts_with("--eds-") {
+                    if let Some(colon) = decl.find(':') {
+                        let var_name = decl[..colon].trim();
+                        if used_vars.contains(var_name) {
+                            kept_decls.push(decl);
+                        }
+                    }
+                } else {
+                    kept_decls.push(decl);
+                }
+            }
+            if !kept_decls.is_empty() {
+                out.push_str(":root { ");
+                out.push_str(&kept_decls.join("; "));
+                out.push_str("; }\n");
+            }
+        }
+    }
+
+    for rule in kept_rules {
+        out.push_str(rule);
+        out.push('\n');
+    }
+
+    out
+}
+
+pub(crate) fn format_style_assets_with_usage(
+    styles: &mut Vec<String>,
+    base_dir: &str,
+    is_prod: bool,
+    usage_haystack: Option<&str>,
+) -> String {
+    // Inject Eronom Design System styles if enabled
+    if crate::compiler::css::is_eds_enabled(std::path::Path::new(base_dir)) {
+        let eds_css = crate::compiler::eds::generate_root_css(Some(std::path::Path::new(base_dir)));
+        if !styles.iter().any(|s| s.contains("Eronom Design System (EDS)")) {
+            styles.insert(0, eds_css);
+        }
+    }
+
+    let non_eds_context = if is_prod {
+        usage_haystack.map(|haystack| {
+            let mut combined = String::from(haystack);
+            for s in styles.iter() {
+                if !s.contains("Eronom Design System (EDS)") {
+                    combined.push('\n');
+                    combined.push_str(s);
+                }
+            }
+            combined
+        })
+    } else {
+        None
+    };
+
     let mut style_assets = String::new();
-    if !result.styles.is_empty() {
+    if !styles.is_empty() {
         style_assets.push_str("\n<style id=\"__erm_scoped_styles\">\n");
-        for s in &result.styles {
+        for s in styles.iter() {
             if is_prod {
-                style_assets.push_str(&crate::compiler::minify_css(s));
+                let effective = if s.contains("Eronom Design System (EDS)") {
+                    if let Some(ref ctx) = non_eds_context {
+                        std::borrow::Cow::Owned(prune_unused_eds_css(s, ctx))
+                    } else {
+                        std::borrow::Cow::Borrowed(s.as_str())
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(s.as_str())
+                };
+                style_assets.push_str(&crate::compiler::minify_css(&effective));
             } else {
                 style_assets.push_str(s);
             }
@@ -295,7 +568,82 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         }
         style_assets.push_str("</style>\n");
     }
+    style_assets
+}
 
+fn is_js_ident_byte_for_scan(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_lhs_declared(script: &str, ident: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !script.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i == 0 || !is_js_ident_byte_for_scan(bytes[i - 1]);
+        let kw_len = if prev_ok {
+            if script[i..].starts_with("const") {
+                5
+            } else if script[i..].starts_with("function") {
+                8
+            } else if script[i..].starts_with("let") || script[i..].starts_with("var") {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if kw_len > 0 {
+            let after_kw = i + kw_len;
+            let mut j = after_kw;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > after_kw && script[j..].starts_with(ident) {
+                let after_ident = j + ident.len();
+                let next_b = bytes.get(after_ident).copied();
+                if matches!(next_b, None | Some(b'=') | Some(b';') | Some(b':') | Some(b'('))
+                    || next_b.is_some_and(|b| b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+            }
+            i = after_kw;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn script_references_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(ident) {
+        let start = from + rel;
+        let end = start + ident.len();
+        let prev_ok = start == 0
+            || (!is_js_ident_byte_for_scan(bytes[start - 1]) && bytes[start - 1] != b'.');
+        let next_ok = end >= bytes.len() || !is_js_ident_byte_for_scan(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+pub(crate) fn build_client_script_assets(
+    scripts: &[String],
+    state_vars: &[String],
+    state_var_sources: &HashMap<String, String>,
+    params: &HashMap<String, String>,
+    is_prod: bool,
+) -> String {
     let mut params_obj = String::from("{");
     for (k, v) in params {
         let is_json_literal = (v.starts_with('{') && v.ends_with('}'))
@@ -304,7 +652,7 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             || v == "false"
             || v == "null"
             || v.parse::<f64>().is_ok();
-            
+
         if is_json_literal {
             params_obj.push_str(&format!("{}: {},", k, v));
         } else {
@@ -316,97 +664,184 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
     params_obj.push('}');
     let params_js = format!("setParams({});\nlet __params = useParams();", params_obj);
 
-    let combined_scripts = result.scripts.join("\n");
+    let combined_scripts = scripts.join("\n");
     let mut declarations = String::from("let anchorId = \"\";\n");
 
     for (k, _) in params {
         if is_valid_js_identifier(k) {
-            if let Ok(re_decl) = regex::Regex::new(&format!(r#"\b(let|const|var)\s+[^;]*\b{}\b"#, regex::escape(k))) {
-                if !re_decl.is_match(&combined_scripts) && !result.state_vars.contains(k) {
-                    declarations.push_str(&format!("let {} = __params[\"{}\"];\n", k, k));
-                }
+            if !super::utils::is_js_var_declared(&combined_scripts, k) && !state_vars.contains(k) {
+                declarations.push_str(&format!("let {} = __params[\"{}\"];\n", k, k));
             }
         }
     }
 
-    for v in &result.state_vars {
-        if let Ok(re_decl) = regex::Regex::new(&format!(r#"\b(let|const|var)\s+[^;]*\b{}\b"#, regex::escape(v))) {
-            if !re_decl.is_match(&combined_scripts) {
-                let mut fallback_val = match v.as_str() {
-                    "activeTheme" => "'light'".to_string(),
-                    "count" => "0".to_string(),
-                    "timer" => "0".to_string(),
-                    "todos" => "[]".to_string(),
-                    "showExtraContent" => "true".to_string(),
-                    "submitted" => "false".to_string(),
-                    _ => {
-                        if params.contains_key(v) {
-                            format!("__params[\"{}\"]", v)
-                        } else {
-                            "null".to_string()
-                        }
-                    }
-                };
-
-                if let Some(source_file) = state_var_sources.get(v) {
-                    if let Ok(src_content) = std::fs::read_to_string(source_file) {
-                        if let Some(extracted) = extract_state_variable_init(&src_content, v) {
-                            fallback_val = extracted;
-                        }
+    for v in state_vars {
+        if !super::utils::is_js_var_declared(&combined_scripts, v) {
+            let mut fallback_val = match v.as_str() {
+                "activeTheme" => "'light'".to_string(),
+                "count" => "0".to_string(),
+                "timer" => "0".to_string(),
+                "todos" => "[]".to_string(),
+                "showExtraContent" => "true".to_string(),
+                "submitted" => "false".to_string(),
+                _ => {
+                    if params.contains_key(v) {
+                        format!("__params[\"{}\"]", v)
+                    } else {
+                        "null".to_string()
                     }
                 }
-                let scoped_name = if let Some(source_file) = state_var_sources.get(v) {
-                    let rel_path = if let Ok(cwd) = std::env::current_dir() {
-                        if let Ok(rel) = std::path::Path::new(source_file).strip_prefix(&cwd) {
-                            rel.to_string_lossy().into_owned()
-                        } else {
-                            source_file.clone()
-                        }
+            };
+
+            if let Some(source_file) = state_var_sources.get(v) {
+                if let Ok(src_content) = std::fs::read_to_string(source_file) {
+                    if let Some(extracted) = extract_state_variable_init(&src_content, v) {
+                        fallback_val = extracted;
+                    }
+                }
+            }
+            let scoped_name = if let Some(source_file) = state_var_sources.get(v) {
+                let rel_path = if let Ok(cwd) = std::env::current_dir() {
+                    if let Ok(rel) = std::path::Path::new(source_file).strip_prefix(&cwd) {
+                        rel.to_string_lossy().into_owned()
                     } else {
                         source_file.clone()
-                    };
-                    let source_file_id: String = rel_path
-                        .chars()
-                        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-                        .collect();
-                    format!("{}__{}", source_file_id, v)
+                    }
                 } else {
-                    v.clone()
+                    source_file.clone()
                 };
-                declarations.push_str(&format!(
-                    "let {} = erm.init({}, \"{}\");\n",
-                    v, fallback_val, scoped_name
-                ));
-            }
+                let source_file_id: String = rel_path
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("{}__{}", source_file_id, v)
+            } else {
+                v.clone()
+            };
+            declarations.push_str(&format!(
+                "let {} = erm.init({}, \"{}\");\n",
+                v, fallback_val, scoped_name
+            ));
         }
     }
 
-    let mut scripts_to_inject = Vec::new();
-    scripts_to_inject.push(params_js);
-    if !declarations.is_empty() {
-        scripts_to_inject.push(declarations);
-    }
-    scripts_to_inject.extend(result.scripts);
+    let has_runtime_scripts = scripts.iter().any(|s| {
+        s.lines().any(|raw_line| {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                return false;
+            }
+            let no_comment = if let Some(pos) = line.find(" // line:") {
+                line[..pos].trim()
+            } else {
+                line
+            };
+            if no_comment.is_empty() {
+                return false;
+            }
+            !(no_comment.ends_with("= useProps();")
+                || no_comment.ends_with("= useProps()")
+                || no_comment.ends_with("= useParams();")
+                || no_comment.ends_with("= useParams()"))
+        })
+    });
+    let needs_client_runtime = has_runtime_scripts || !state_vars.is_empty();
 
     let mut script_assets = String::new();
-    if !scripts_to_inject.is_empty() || !result.state_vars.is_empty() {
-        let runtime_path = if is_prod {
+    if needs_client_runtime {
+        let mut scripts_to_inject = Vec::new();
+        scripts_to_inject.push(params_js);
+        if !declarations.is_empty() {
+            scripts_to_inject.push(declarations);
+        }
+        scripts_to_inject.extend(scripts.iter().cloned());
+
+        let (runtime_path, a11y_path, indexeddb_path) = if is_prod {
             let manifest = ASSET_MANIFEST.lock().unwrap();
-            manifest.get("/modules/erm/runtime.js")
-                .cloned()
-                .unwrap_or_else(|| "/modules/erm/runtime.js".to_string())
+            (
+                manifest.get("/modules/erm/runtime.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/runtime.js".to_string()),
+                manifest.get("/modules/erm/a11y.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/a11y.js".to_string()),
+                manifest.get("/modules/erm/indexeddb.js")
+                    .cloned()
+                    .unwrap_or_else(|| "/modules/erm/indexeddb.js".to_string()),
+            )
         } else {
-            "/modules/erm/runtime.js".to_string()
+            (
+                "/modules/erm/runtime.js".to_string(),
+                "/modules/erm/a11y.js".to_string(),
+                "/modules/erm/indexeddb.js".to_string(),
+            )
         };
 
+        const A11Y_EXPORTS: &[&str] = &[
+            "resolveTarget",
+            "spreadAttrs",
+            "registerLayer",
+            "trapFocus",
+            "rovingFocus",
+            "announce",
+            "bindDialog",
+            "bindPopover",
+            "bindTabs",
+            "bindAccordion",
+            "bindMenu",
+            "bindSelect",
+        ];
+
+        const INDEXEDDB_EXPORTS: &[&str] = &[
+            "isIndexedDBSupported",
+            "keyRange",
+            "openDB",
+            "deleteDB",
+            "listDatabases",
+            "useIndexedDB",
+            "useIndexedDBQuery",
+            "createIndexedDBStore",
+            "idb",
+        ];
+
+        let mut raw_body_joined = String::new();
+        for s in &scripts_to_inject {
+            raw_body_joined.push_str(s);
+            raw_body_joined.push('\n');
+        }
+        let used_a11y: Vec<&str> = A11Y_EXPORTS
+            .iter()
+            .copied()
+            .filter(|sym| raw_body_joined.contains(sym))
+            .collect();
+        let used_indexeddb: Vec<&str> = INDEXEDDB_EXPORTS
+            .iter()
+            .copied()
+            .filter(|sym| {
+                script_references_ident(&raw_body_joined, sym)
+                    && !is_js_lhs_declared(&raw_body_joined, sym)
+            })
+            .collect();
+
         let mut script_body = String::new();
-        script_body.push_str(&format!("import {{\n  createSignal, createEffect, createMemo, createRoot, createRenderEffect,\n  onMount, onCleanup, batch, untrack,\n  useState, useEffect, useStyle, useProps, useFetch, unwrap, useParams, setParams, effect,\n  bindText, bindEvent, bindAttr, bindProvider, renderFor, renderIf, registerEvent, escapeHtml,\n  Show, For, setCurrentPageDispose, mount, createRouter, navigate, setContext, getContext, createResource, template, child, sibling, ifBlock, eachBlock, createHmrProxy,\n  erm\n}} from '{}';\n", runtime_path));
+        script_body.push_str(&format!("import {{\n  createSignal, createEffect, createMemo, createRoot, createRenderEffect,\n  onMount, onCleanup, batch, untrack,\n  useState, useEffect, useStyle, useProps, useFetch, unwrap, useParams, setParams, effect,\n  bindText, bindEvent, bindAttr, bindSpread, bindProvider, renderFor, renderIf, registerEvent, escapeHtml,\n  Show, For, setCurrentPageDispose, mount, createRouter, navigate, setContext, getContext, createResource, template, child, sibling, ifBlock, eachBlock, createHmrProxy,\n  erm\n}} from '{}';\n", runtime_path));
+        if !used_a11y.is_empty() {
+            script_body.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                used_a11y.join(", "),
+                a11y_path
+            ));
+        }
+        if !used_indexeddb.is_empty() {
+            script_body.push_str(&format!(
+                "import {{ {} }} from '{}';\n",
+                used_indexeddb.join(", "),
+                indexeddb_path
+            ));
+        }
         script_body.push_str("createRoot(async (dispose) => {\n");
         script_body.push_str("  setCurrentPageDispose(dispose);\n");
-        for s in &scripts_to_inject {
-            script_body.push_str(s);
-            script_body.push('\n');
-        }
+        script_body.push_str(&raw_body_joined);
         script_body.push_str("});\n");
 
         if is_prod {
@@ -418,8 +853,10 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
         script_assets.push_str(&script_body);
         script_assets.push_str("\n</script>\n");
     }
+    script_assets
+}
 
-    let mut output = res_html.replace("__erm_anchor_id_prefix__", "");
+pub(crate) fn apply_prod_manifest_and_env(mut output: String, is_prod: bool) -> String {
     if is_prod {
         output = crate::compiler::inline_public_env_vars(&output);
         let manifest = ASSET_MANIFEST.lock().unwrap();
@@ -429,20 +866,28 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
             }
         }
     }
+    output
+}
 
+pub(crate) fn wrap_html_document_shell(
+    mut output: String,
+    style_assets: &str,
+    script_assets: &str,
+    is_prod: bool,
+) -> String {
     if !output.contains("<html") {
         let mut final_res = String::new();
         final_res.push_str("<!DOCTYPE html><html><head>");
         if !is_prod {
             final_res.push_str("<script type=\"module\" src=\"/modules/erm/hmr.js\"></script>\n");
         }
-        final_res.push_str(&style_assets);
+        final_res.push_str(style_assets);
         final_res.push_str("</head><body>\n");
         final_res.push_str(&output);
-        final_res.push_str("\n");
-        final_res.push_str(&script_assets);
+        final_res.push('\n');
+        final_res.push_str(script_assets);
         final_res.push_str("</body></html>");
-        return Ok(final_res);
+        return final_res;
     }
 
     if !is_prod {
@@ -455,16 +900,16 @@ pub fn process_erm_component(file_path: &str, content: &str, is_prod: bool, para
     }
 
     if let Some(pos) = output.find("</head>") {
-        output.insert_str(pos, &style_assets);
+        output.insert_str(pos, style_assets);
     } else {
-        output.insert_str(0, &style_assets);
+        output.insert_str(0, style_assets);
     }
 
     if let Some(pos) = output.find("</body>") {
-        output.insert_str(pos, &script_assets);
+        output.insert_str(pos, script_assets);
     } else {
-        output.push_str(&script_assets);
+        output.push_str(script_assets);
     }
 
-    Ok(output)
+    output
 }

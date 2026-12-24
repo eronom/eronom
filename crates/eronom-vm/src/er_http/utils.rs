@@ -311,6 +311,90 @@ pub fn fallback_render(args: Vec<Value>) -> Value {
     }
 }
 
+pub use eronom_net::http_encoding::{
+    ContentEncoding, accepts_deflate, accepts_gzip, accepts_zstd, is_compressible_mime,
+    make_encoded_etag, negotiate_content_encoding,
+};
+
+pub fn gzip_compress_with_level_if_smaller(body: &[u8], best: bool) -> Option<Vec<u8>> {
+    let level = if best {
+        eronom_net::deflate::DEFLATE_MAX_LEVEL
+    } else {
+        eronom_net::deflate::DEFLATE_FAST_LEVEL
+    };
+    eronom_net::deflate::gzip_compress_if_smaller(body, level)
+}
+
+pub fn gzip_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    gzip_compress_with_level_if_smaller(body, false)
+}
+
+pub fn deflate_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    eronom_net::deflate::zlib_compress_if_smaller(body, eronom_net::deflate::DEFLATE_FAST_LEVEL)
+}
+
+pub fn zstd_compress_if_smaller(body: &[u8]) -> Option<Vec<u8>> {
+    eronom_net::zstd::compress_if_smaller(body, eronom_net::zstd::ZSTD_FAST_LEVEL)
+}
+
+pub fn make_compressed_etag(etag: &str) -> String {
+    make_encoded_etag(etag, ContentEncoding::Gzip)
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::*;
+
+    #[test]
+    fn test_accepts_gzip_parses_header_and_q_values() {
+        assert!(accepts_gzip(Some("gzip, deflate, br")));
+        assert!(accepts_gzip(Some("br;q=1.0, gzip;q=0.8")));
+        assert!(!accepts_gzip(Some("gzip;q=0")));
+        assert!(!accepts_gzip(Some("gzip;q=0.000, br")));
+        assert!(!accepts_gzip(Some("br, deflate")));
+        assert!(!accepts_gzip(None));
+        assert!(accepts_deflate(Some("br, deflate")));
+        assert!(accepts_zstd(Some("br, zstd")));
+        assert!(!accepts_zstd(Some("zstd;q=0, br")));
+    }
+
+    #[test]
+    fn test_is_compressible_mime_and_compression() {
+        assert!(is_compressible_mime("text/html; charset=utf-8"));
+        assert!(is_compressible_mime("application/javascript"));
+        assert!(is_compressible_mime("application/json"));
+        assert!(is_compressible_mime("image/svg+xml"));
+        assert!(!is_compressible_mime("image/png"));
+        assert!(!is_compressible_mime("font/woff2"));
+
+        let small = b"hello world";
+        assert!(gzip_compress_if_smaller(small).is_none());
+        assert!(deflate_compress_if_smaller(small).is_none());
+
+        let large = "hello world! ".repeat(80);
+        let compressed = gzip_compress_if_smaller(large.as_bytes()).expect("should gzip compressible body");
+        assert!(compressed.len() < large.len());
+        assert_eq!(
+            eronom_net::deflate::gzip_decompress(&compressed, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
+
+        let deflated = deflate_compress_if_smaller(large.as_bytes()).expect("should deflate compressible body");
+        assert!(deflated.len() < large.len());
+        assert_eq!(
+            eronom_net::deflate::zlib_decompress(&deflated, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
+
+        let zstded = zstd_compress_if_smaller(large.as_bytes()).expect("should zstd compressible body");
+        assert!(zstded.len() < large.len());
+        assert_eq!(
+            eronom_net::zstd::decompress(&zstded, large.len() + 64).as_deref(),
+            Some(large.as_bytes())
+        );
+    }
+}
+
 pub fn fallback_render_string(args: Vec<Value>) -> Value {
     if args.is_empty() {
         return Value::null();

@@ -11,17 +11,17 @@ pub mod loop_ops_obj;
 pub mod loop_ops_call;
 pub mod loop_jit;
 pub mod loop_impl;
+pub mod raw_mem;
 
 #[cfg(test)]
 pub mod tests;
 
-pub use types::{VM, CallFrame, AsyncResult, EventLoopTask, VmTimer, VmTimerAction, PendingAsync, format_undeclared_var_error};
+pub use types::{VM, CallFrame, AsyncResult, EventLoopSender, EventLoopTask, VmTimer, VmTimerAction, PendingAsync, format_undeclared_var_error};
 pub use fiber::{Fiber, FiberStatus};
 pub use scheduler::FiberScheduler;
 pub use gc_integration::{GC_TIME, GC_COUNT, er_gc_reset_stats, er_gc_print_stats};
 pub use builtins::{get_string_builtin_method_id, get_array_builtin_method_id, get_object_builtin_method_id};
 
-use std::rc::Rc;
 use fnv::FnvHashMap;
 
 use crate::vm::value::Value;
@@ -52,14 +52,16 @@ impl VM {
             frames: Vec::new(),
             stack: Vec::with_capacity(1024),
             globals: FnvHashMap::default(),
+            globals_version: 0,
             error: None,
-            mir_ctx: None,
             use_jit,
             jit_threshold,
             alloc_count_local: 0,
             use_evented_io: true,
             open_upvalues: Vec::new(),
             thrown_value: Value::null(),
+            raw_stack_allocs: Vec::new(),
+            raw_str_pins: FnvHashMap::default(),
             shapes: types::ShapeRegistry::new(),
             event_loop: types::VmEventLoop::new(),
             scheduler: FiberScheduler::new(),
@@ -71,7 +73,12 @@ impl VM {
     }
 
     pub fn register_global(&mut self, name: &str, value: Value) {
-        self.globals.insert(Rc::from(name), value);
+        if let Some(entry) = self.globals.get_mut(name) {
+            *entry = value;
+        } else {
+            self.globals.insert(Box::from(name), value);
+        }
+        self.globals_version = self.globals_version.wrapping_add(1);
     }
 
     pub fn get_global(&self, name: &str) -> Option<&Value> {

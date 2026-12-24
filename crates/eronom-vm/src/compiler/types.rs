@@ -34,6 +34,45 @@ pub fn get_expr_type(
             None
         }
         Expr::StructInst(struct_name, _, _) => Some(struct_name.clone()),
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => Some("usize".to_string()),
+        Expr::AddrOf(inner, _) => {
+            get_expr_type(inner, locals, global_types, structs, interfaces)
+                .map(|t| format!("*{}", t))
+                .or_else(|| Some("*void".to_string()))
+        }
+        Expr::Deref(inner, _) => {
+            get_expr_type(inner, locals, global_types, structs, interfaces)
+                .and_then(|t| t.strip_prefix('*').map(|s| s.to_string()))
+        }
+        Expr::Slice(inner, _, _) => {
+            get_expr_type(inner, locals, global_types, structs, interfaces)
+                .map(|t| {
+                    let elem = t.strip_prefix('*').or_else(|| t.strip_prefix("[]")).unwrap_or(&t);
+                    format!("[]{}", elem)
+                })
+        }
+        Expr::GenericCall(callee, type_args, _) => {
+            if let Expr::Get(obj, method) = &**callee {
+                if let Expr::Variable(ns, _) = &**obj {
+                    if ns == "RawVec" && matches!(method.as_str(), "init" | "withCapacity") {
+                        if let Some(first) = type_args.first() {
+                            return Some(format!("RawVec<{}>", first));
+                        }
+                    }
+                }
+                if matches!(method.as_str(), "alloc" | "zeroed" | "realloc") {
+                    if let Some(first) = type_args.first() {
+                        if get_expr_type(obj, locals, global_types, structs, interfaces).as_deref()
+                            == Some("FixedBuffer")
+                        {
+                            return Some(format!("?*{}", first));
+                        }
+                        return Some(format!("*{}", first));
+                    }
+                }
+            }
+            None
+        }
         Expr::Call(callee, _) => {
             if let Expr::Variable(name, _) = &**callee {
                 if structs.contains_key(name) {
@@ -42,6 +81,45 @@ pub fn get_expr_type(
                 if let Some(ty) = global_types.get(name) {
                     if ty.starts_with("function:") {
                         return Some(ty["function:".len()..].to_string());
+                    }
+                }
+            } else if let Expr::Get(target, method) = &**callee {
+                if let Expr::Variable(ns, _) = &**target {
+                    if ns == "Memory" && matches!(method.as_str(), "alloc" | "zeroed" | "realloc") {
+                        return Some("*void".to_string());
+                    }
+                    if ns == "String" && matches!(method.as_str(), "concat" | "fromSlice") {
+                        return Some("RawStr".to_string());
+                    }
+                    if ns == "Arena" && method == "new" {
+                        return Some("Arena".to_string());
+                    }
+                    if ns == "FixedBuffer" && method == "init" {
+                        return Some("FixedBuffer".to_string());
+                    }
+                    if ns == "DebugAllocator" && matches!(method.as_str(), "leakCount" | "liveBytes") {
+                        return Some("usize".to_string());
+                    }
+                }
+                if method == "asStr" {
+                    return Some("str".to_string());
+                }
+                if method == "alloc" {
+                    if get_expr_type(target, locals, global_types, structs, interfaces).as_deref()
+                        == Some("FixedBuffer")
+                    {
+                        return Some("?*void".to_string());
+                    }
+                    return Some("*void".to_string());
+                }
+                if let Some(target_ty) = get_expr_type(target, locals, global_types, structs, interfaces) {
+                    if let Some(inner) = target_ty.strip_prefix("RawVec<").and_then(|s| s.strip_suffix('>')) {
+                        if method == "pop" {
+                            return Some(inner.to_string());
+                        }
+                        if method == "asSlice" {
+                            return Some(format!("[]{}", inner));
+                        }
                     }
                 }
             }
@@ -115,6 +193,17 @@ pub fn is_type_compatible(
         return true;
     }
 
+    // Nullable pointer ?*T
+    if expected.starts_with("?*") {
+        if act_lower == "null" {
+            return true;
+        }
+        let inner = expected[1..].trim();
+        if is_type_compatible(inner, actual, structs, interfaces, type_aliases) {
+            return true;
+        }
+    }
+
     // Nullable type T?
     if expected.ends_with('?') {
         if act_lower == "null" {
@@ -126,6 +215,19 @@ pub fn is_type_compatible(
         }
     }
 
+    // Pointer types *T (with *void compatibility)
+    if let (Some(exp_elem), Some(act_elem)) = (expected.strip_prefix('*'), actual.strip_prefix('*')) {
+        if exp_elem.eq_ignore_ascii_case("void") || act_elem.eq_ignore_ascii_case("void") {
+            return true;
+        }
+        return is_type_compatible(exp_elem, act_elem, structs, interfaces, type_aliases);
+    }
+
+    // Slice types []T
+    if let (Some(exp_elem), Some(act_elem)) = (expected.strip_prefix("[]"), actual.strip_prefix("[]")) {
+        return is_type_compatible(exp_elem, act_elem, structs, interfaces, type_aliases);
+    }
+
     // Union type A | B
     if expected.contains('|') {
         if expected.split('|').any(|part| is_type_compatible(part.trim(), actual, structs, interfaces, type_aliases)) {
@@ -134,8 +236,42 @@ pub fn is_type_compatible(
     }
 
     // Number types
-    let is_exp_num = matches!(exp_lower.as_str(), "int" | "number" | "float" | "i32" | "i64" | "f32" | "f64");
-    let is_act_num = matches!(act_lower.as_str(), "int" | "number" | "float" | "i32" | "i64" | "f32" | "f64");
+    let is_exp_num = matches!(
+        exp_lower.as_str(),
+        "int"
+            | "number"
+            | "float"
+            | "i8"
+            | "u8"
+            | "i16"
+            | "u16"
+            | "i32"
+            | "u32"
+            | "i64"
+            | "u64"
+            | "isize"
+            | "usize"
+            | "f32"
+            | "f64"
+    );
+    let is_act_num = matches!(
+        act_lower.as_str(),
+        "int"
+            | "number"
+            | "float"
+            | "i8"
+            | "u8"
+            | "i16"
+            | "u16"
+            | "i32"
+            | "u32"
+            | "i64"
+            | "u64"
+            | "isize"
+            | "usize"
+            | "f32"
+            | "f64"
+    );
     if is_exp_num && is_act_num {
         return true;
     }
@@ -147,9 +283,9 @@ pub fn is_type_compatible(
         return true;
     }
 
-    // String types
+    // String types (including RawStr coercion to str)
     let is_exp_str = matches!(exp_lower.as_str(), "str" | "string");
-    let is_act_str = matches!(act_lower.as_str(), "str" | "string");
+    let is_act_str = matches!(act_lower.as_str(), "str" | "string" | "rawstr");
     if is_exp_str && is_act_str {
         return true;
     }
@@ -159,8 +295,16 @@ pub fn is_type_compatible(
         return true;
     }
 
-    // Array types
-    if (expected.ends_with("[]") || exp_lower == "array" || exp_lower.starts_with("array<")) && (actual.ends_with("[]") || act_lower == "array" || act_lower.starts_with("array<")) {
+    // Array types (including stack fixed arrays `[N]T`)
+    if (expected.starts_with('[') && !expected.starts_with("[]") && act_lower == "array")
+        || ((expected.ends_with("[]") || exp_lower == "array" || exp_lower.starts_with("array<"))
+            && (actual.ends_with("[]") || act_lower == "array" || act_lower.starts_with("array<")))
+    {
+        return true;
+    }
+
+    // RawVec<T> generics compatibility
+    if exp_lower.starts_with("rawvec") && act_lower.starts_with("rawvec") {
         return true;
     }
 

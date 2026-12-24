@@ -28,6 +28,8 @@ pub struct ResponseState {
     pub headers: Vec<(String, String)>,
     pub cookies: Vec<String>,
     pub finished: bool,
+    pub stream_started: bool,
+    pub stream_ended: bool,
 }
 
 impl Default for ResponseState {
@@ -43,6 +45,8 @@ impl ResponseState {
             headers: Vec::new(),
             cookies: Vec::new(),
             finished: false,
+            stream_started: false,
+            stream_ended: false,
         }
     }
 
@@ -51,6 +55,11 @@ impl ResponseState {
         self.headers.clear();
         self.cookies.clear();
         self.finished = false;
+        self.stream_started = false;
+        self.stream_ended = false;
+        ACTIVE_STREAM_ENCODER.with(|enc| {
+            *enc.borrow_mut() = None;
+        });
     }
 }
 
@@ -97,6 +106,8 @@ thread_local! {
     pub(crate) static LAST_MTIME: Cell<Option<SystemTime>> = const { Cell::new(None) };
     pub(crate) static LAST_CHECK_TIME: Cell<Option<SystemTime>> = const { Cell::new(None) };
     pub static LISTEN_PORT: Cell<Option<i32>> = const { Cell::new(None) };
+    pub static OVERRIDE_LISTEN_PORT: Cell<Option<i32>> = const { Cell::new(None) };
+    pub static PRODUCTION_MODE: Cell<bool> = const { Cell::new(false) };
     pub static LISTEN_CALLBACK: RefCell<Option<Value>> = const { RefCell::new(None) };
     pub static SERVER_RUNNING: Cell<bool> = const { Cell::new(false) };
 
@@ -109,5 +120,6 @@ thread_local! {
     pub static ACTIVE_REQUEST_RAW_QUERY: RefCell<String> = RefCell::new(String::new());
     pub static ACTIVE_REQUEST_METHOD: RefCell<String> = RefCell::new(String::new());
     pub static ACTIVE_RESPONSE_STATE: RefCell<ResponseState> = RefCell::new(ResponseState::new());
+    pub static ACTIVE_STREAM_ENCODER: RefCell<Option<eronom_net::http_encoding::StreamEncoder>> = const { RefCell::new(None) };
 }
 

@@ -1,4 +1,3 @@
-use std::rc::Rc;
 use fnv::FnvHashMap;
 use crate::vm::value::{Value, MapKey};
 use crate::vm::bytecode::{Function, Instruction};
@@ -9,6 +8,7 @@ pub enum CallOpOutcome {
     ContinueLoop,
     ReturnResult(Value),
     EnterInterpreterFrame,
+    Throw(Value),
 }
 
 impl VM {
@@ -94,7 +94,22 @@ impl VM {
                     });
 
                     let initial_depth = self.frames.len() - 1;
-                    let res = self.execute_loop(initial_depth)?;
+                    let res = match self.execute_loop(initial_depth) {
+                        Ok(val) => val,
+                        Err(err_msg) => {
+                            if !self.thrown_value.is_null() {
+                                let thrown = self.thrown_value;
+                                self.thrown_value = Value::null();
+                                while self.frames.len() > initial_depth {
+                                    let popped_depth = self.frames.len();
+                                    self.free_raw_stack_for_depth(popped_depth);
+                                    self.frames.pop();
+                                }
+                                return Ok(CallOpOutcome::Throw(thrown));
+                            }
+                            return Err(err_msg);
+                        }
+                    };
                     if self.frames.len() <= target_depth {
                         return Ok(CallOpOutcome::ReturnResult(res));
                     }
@@ -258,7 +273,7 @@ impl VM {
         } else if callee.is_object() && matches!(&(*callee.as_gc_ptr()).data, GcData::StructConstructor(_)) {
             let ptr = callee.as_gc_ptr();
             let descriptor = match &(*ptr).data {
-                GcData::StructConstructor(desc) => desc.clone(),
+                GcData::StructConstructor(desc) => *desc,
                 _ => unreachable!(),
             };
             let mut args = Vec::with_capacity(arg_count);
@@ -267,7 +282,7 @@ impl VM {
             }
             let frame = self.frames.last_mut().unwrap();
             frame.ip = ip.offset_from(code_ptr) as usize - 1;
-            let result = crate::vm::alloc::construct_struct_from_args(&descriptor, args)?;
+            let result = crate::vm::alloc::construct_struct_from_args(descriptor, args)?;
             let stack_start = self.stack.as_mut_ptr();
             let slots = stack_start.add(slots_offset);
             *slots.add(dest) = result;
@@ -286,13 +301,9 @@ impl VM {
         let await_value = *frame_slots.add(instruction.rb as usize);
         if await_value.is_promise() {
             let promise_ptr = await_value.as_gc_ptr();
-            let state = match &(*promise_ptr).data {
+            let promise_status = match &(*promise_ptr).data {
                 GcData::Promise(prom) => prom.state.clone(),
                 _ => unreachable!(),
-            };
-            let promise_status = {
-                let lock = state.lock().unwrap();
-                lock.clone()
             };
             match promise_status {
                 crate::vm::gc::PromiseState::Fulfilled(val) => {
@@ -320,8 +331,8 @@ impl VM {
 
                     match &mut (*promise_ptr).data {
                         GcData::Promise(prom) => {
-                            *prom.suspended_stack.lock().unwrap() = suspended_stack;
-                            *prom.suspended_frames.lock().unwrap() = suspended_frames;
+                            prom.suspended_stack = suspended_stack;
+                            prom.suspended_frames = suspended_frames;
                         }
                         _ => unreachable!(),
                     }
@@ -341,7 +352,7 @@ impl VM {
     ) { unsafe {
         let name_val = *constants_ptr.add(instruction.operand as usize);
         let fields_val = *constants_ptr.add(instruction.ra as usize);
-        let name_rc: Rc<str> = Rc::from(name_val.as_str().unwrap_or(""));
+        let name_str = name_val.as_str().unwrap_or("");
         let fields_vec = match &(*fields_val.as_gc_ptr()).data {
             GcData::Array(arr) => arr,
             _ => unreachable!(),
@@ -363,14 +374,15 @@ impl VM {
             }
         }
         
-        let descriptor = std::rc::Rc::new(StructDescriptor::new(
-            name_rc.clone(),
+        let descriptor = crate::vm::shape::alloc_shape_descriptor(StructDescriptor::new(
+            name_str,
             field_indices,
             methods,
         ));
-        self.shapes.structs.insert(name_rc.clone(), descriptor.clone());
+        self.shapes.structs.insert(Box::from(name_str), descriptor);
         let ptr = gc_allocate(GcData::StructConstructor(descriptor));
-        self.globals.insert(name_rc, Value::object(ptr));
+        self.globals.insert(Box::from(name_str), Value::object(ptr));
+        self.globals_version = self.globals_version.wrapping_add(1);
     }}
 
     pub unsafe fn execute_closure_op(
@@ -389,7 +401,7 @@ impl VM {
             GcData::Function(f) => f,
             _ => unreachable!(),
         };
-        let mut upvalue_ptrs = Vec::with_capacity(fn_proto.upvalues.len());
+        let mut upvalue_ptrs = crate::vm::gc::gc_vec_with_capacity(fn_proto.upvalues.len());
         for uv_desc in &fn_proto.upvalues {
             if uv_desc.is_local {
                 let abs_slot = slots_offset + uv_desc.index as usize;

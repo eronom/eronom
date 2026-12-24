@@ -11,6 +11,7 @@ pub mod er_http;
 pub mod router;
 pub mod std_fs;
 pub mod std_path;
+pub mod std_compress;
 pub mod std_crypto;
 pub mod std_json;
 pub mod std_system;
@@ -26,6 +27,7 @@ pub mod vm {
     pub use crate::router;
     pub use crate::std_fs;
     pub use crate::std_path;
+    pub use crate::std_compress;
     pub use crate::std_crypto;
     pub use crate::std_json;
     pub use crate::std_system;
@@ -34,7 +36,7 @@ pub mod vm {
 
 // Re-export key structures to maintain public API compatibility
 pub use eronom_core::value::Value;
-pub use eronom_core::bytecode::{Function, Chunk, OpCode, ArrayMethodType};
+pub use eronom_core::bytecode::{Function, Chunk, OpCode, ArrayMethodType, RawScalarKind, RawOpMeta};
 pub use eronom_core::gc::{
     gc_allocate, gc_free_all, gc_mark_value, gc_mark_object, gc_blacken_object,
     mark_value, mark_object, gc_write_barrier, gc_epoch,

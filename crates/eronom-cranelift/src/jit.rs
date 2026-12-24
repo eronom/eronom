@@ -120,6 +120,24 @@ impl CraneliftJitEngine {
             let arg_count_out_val = params[7];
             let ret_val_out_val = params[8];
 
+            let check_vm_err = |b: &mut FunctionBuilder, err_pc: usize| {
+                let flag = b.ins().load(types::I8, MemFlags::new(), vm_val, 0);
+                let is_err = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+                let err_blk = b.create_block();
+                let ok_blk = b.create_block();
+                b.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
+
+                b.switch_to_block(err_blk);
+                let ip_c = b.ins().iconst(types::I64, err_pc as i64);
+                b.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
+                let null_val = b.ins().iconst(types::I64, TAG_NULL as i64);
+                b.ins().store(MemFlags::new(), null_val, ret_val_out_val, 0);
+                let err_status = b.ins().iconst(types::I64, -1);
+                b.ins().return_(&[err_status]);
+
+                b.switch_to_block(ok_blk);
+            };
+
             let mut reg_vars = Vec::with_capacity(num_regs);
             for _ in 0..num_regs {
                 reg_vars.push(builder.declare_var(types::I64));
@@ -591,7 +609,22 @@ impl CraneliftJitEngine {
                         let name_c = func.chunk.constants[operand];
                         let name_val = builder.ins().iconst(types::I64, name_c.0 as i64);
                         let va = builder.use_var(reg_vars[ra]);
-                        call_helper(&mut builder, "er_jit_set_global", &[vm_val, va, name_val]);
+                        let err = call_helper(&mut builder, "er_jit_set_global", &[vm_val, va, name_val]);
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        let is_err = builder.ins().icmp(IntCC::NotEqual, err, zero);
+                        let err_block = builder.create_block();
+                        let ok_block = builder.create_block();
+                        builder.ins().brif(is_err, err_block, &[], ok_block, &[]);
+
+                        builder.switch_to_block(err_block);
+                        let ip_c = builder.ins().iconst(types::I64, pc as i64);
+                        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), ip_c, ip_out_val, 0);
+                        let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                        builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), null_val, ret_val_out_val, 0);
+                        let err_status = builder.ins().iconst(types::I64, -1);
+                        builder.ins().return_(&[err_status]);
+
+                        builder.switch_to_block(ok_block);
                     }
                     OpCode::MakeArray => {
                         let count = inst.operand as usize;
@@ -653,13 +686,13 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_define_struct", &[vm_val, name_val, fields_val, methods_val]);
                     }
                     OpCode::GetUpvalue => {
-                        let idx_val = builder.ins().iconst(types::I64, rb as i64);
+                        let idx_val = builder.ins().iconst(types::I64, operand as i64);
                         let res = call_helper(&mut builder, "er_jit_get_upvalue", &[vm_val, idx_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::SetUpvalue => {
-                        let idx_val = builder.ins().iconst(types::I64, ra as i64);
-                        let val = builder.use_var(reg_vars[rb]);
+                        let idx_val = builder.ins().iconst(types::I64, operand as i64);
+                        let val = builder.use_var(reg_vars[ra]);
                         call_helper(&mut builder, "er_jit_set_upvalue", &[vm_val, idx_val, val]);
                     }
                     OpCode::Closure => {
@@ -669,7 +702,11 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::CloseUpvalue => {
-                        let slot_val = builder.ins().iconst(types::I64, ra as i64);
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), v, frame_slots_val, (i * 8) as i32);
+                        }
+                        let slot_val = builder.ins().iconst(types::I64, operand as i64);
                         call_helper(&mut builder, "er_jit_close_upvalues", &[vm_val, slot_val]);
                     }
                     OpCode::Jump => {
@@ -892,6 +929,14 @@ impl CraneliftJitEngine {
                         terminated = false;
                     }
                     OpCode::Return => {
+                        if func.chunk.code.iter().any(|inst| {
+                            matches!(inst.op, OpCode::Closure | OpCode::CloseUpvalue)
+                        }) {
+                            for i in 0..num_regs {
+                                let v = builder.use_var(reg_vars[i]);
+                                builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), v, frame_slots_val, (i * 8) as i32);
+                            }
+                        }
                         let ret_val = builder.use_var(reg_vars[ra]);
                         builder.ins().store(cranelift_codegen::ir::MemFlagsData::new(), ret_val, ret_val_out_val, 0);
                         // Return status 1 (YieldReturn)
@@ -918,6 +963,151 @@ impl CraneliftJitEngine {
                         builder.ins().return_(&[ret_status]);
                         terminated = true;
                     }
+                    OpCode::StackAlloc => {
+                        let sz_c = builder.ins().iconst(types::I64, operand as i64);
+                        let al_c = builder.ins().iconst(types::I64, rb as i64);
+                        let res = call_helper(&mut builder, "er_jit_stack_alloc", &[vm_val, sz_c, al_c]);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawAlloc => {
+                        let cnt = builder.use_var(reg_vars[rb]);
+                        let es_c = builder.ins().iconst(types::I64, operand.max(1) as i64);
+                        let zero_c = builder.ins().iconst(types::I64, if (rc & 1) != 0 { 1 } else { 0 });
+                        let res = call_helper(&mut builder, "er_jit_raw_alloc", &[vm_val, cnt, es_c, zero_c]);
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawFree => {
+                        let ptr = builder.use_var(reg_vars[ra]);
+                        call_helper(&mut builder, "er_jit_raw_free", &[vm_val, ptr]);
+                        check_vm_err(&mut builder, pc);
+                    }
+                    OpCode::RawLoad => {
+                        let meta = func.chunk.raw_ops[operand];
+                        let packed = ((meta.kind as u64)
+                            | if meta.has_index { 1u64 << 8 } else { 0 }
+                            | ((meta.elem_size as u64) << 16)) as i64;
+                        let packed_c = builder.ins().iconst(types::I64, packed);
+                        let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                        let base = builder.use_var(reg_vars[rb]);
+                        let idx = if meta.has_index {
+                            builder.use_var(reg_vars[rc])
+                        } else {
+                            builder.ins().iconst(types::I64, TAG_NULL as i64)
+                        };
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_load",
+                            &[vm_val, packed_c, off_c, base, idx],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawStore => {
+                        let meta = func.chunk.raw_ops[operand];
+                        let packed = ((meta.kind as u64)
+                            | if meta.has_index { 1u64 << 8 } else { 0 }
+                            | ((meta.elem_size as u64) << 16)) as i64;
+                        let packed_c = builder.ins().iconst(types::I64, packed);
+                        let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                        let base = builder.use_var(reg_vars[ra]);
+                        let val = builder.use_var(reg_vars[rb]);
+                        let idx = if meta.has_index {
+                            builder.use_var(reg_vars[rc])
+                        } else {
+                            builder.ins().iconst(types::I64, TAG_NULL as i64)
+                        };
+                        call_helper(
+                            &mut builder,
+                            "er_jit_raw_store",
+                            &[vm_val, packed_c, off_c, base, val, idx],
+                        );
+                        check_vm_err(&mut builder, pc);
+                    }
+                    OpCode::RawPtrAdd => {
+                        let base = builder.use_var(reg_vars[rb]);
+                        let idx = builder.use_var(reg_vars[rc]);
+                        let es_c = builder.ins().iconst(types::I64, operand.max(1) as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_ptr_add",
+                            &[vm_val, base, idx, es_c],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawMemCopy => {
+                        let dst = builder.use_var(reg_vars[ra]);
+                        let src = builder.use_var(reg_vars[rb]);
+                        let bytes = builder.use_var(reg_vars[rc]);
+                        let mode = builder.ins().iconst(types::I64, operand as i64);
+                        call_helper(
+                            &mut builder,
+                            "er_jit_raw_memcpy",
+                            &[vm_val, dst, src, bytes, mode],
+                        );
+                        check_vm_err(&mut builder, pc);
+                    }
+                    OpCode::RawRealloc => {
+                        let old_ptr = builder.use_var(reg_vars[rb]);
+                        let count = builder.use_var(reg_vars[rc]);
+                        let es = builder.ins().iconst(types::I64, operand.max(1) as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_realloc",
+                            &[vm_val, old_ptr, count, es],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawStrOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let subop = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_str_op",
+                            &[vm_val, dst_v, a0, a1, subop],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawArenaOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let opnd = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_arena_op",
+                            &[vm_val, dst_v, a0, a1, opnd],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawFixedBufOp => {
+                        let dst_v = builder.use_var(reg_vars[ra]);
+                        let a0 = builder.use_var(reg_vars[rb]);
+                        let a1 = builder.use_var(reg_vars[rc]);
+                        let opnd = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_fb_op",
+                            &[vm_val, dst_v, a0, a1, opnd],
+                        );
+                        check_vm_err(&mut builder, pc);
+                        builder.def_var(reg_vars[ra], res);
+                    }
+                    OpCode::RawDebugOp => {
+                        let subop = builder.ins().iconst(types::I64, operand as i64);
+                        let res = call_helper(
+                            &mut builder,
+                            "er_jit_raw_debug_op",
+                            &[vm_val, subop],
+                        );
+                        builder.def_var(reg_vars[ra], res);
+                    }
                 }
             }
 
@@ -928,10 +1118,7 @@ impl CraneliftJitEngine {
                 builder.ins().return_(&[ret_status]);
             }
 
-            for (_, block) in block_map {
-                builder.seal_block(block);
-            }
-            builder.seal_block(entry_block);
+            builder.seal_all_blocks();
             builder.finalize(self.module.isa().frontend_config());
         }
 
@@ -956,6 +1143,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         "er_jit_bit_and", "er_jit_bit_or", "er_jit_bit_xor", "er_jit_shift_left", "er_jit_shift_right",
         "er_jit_equal", "er_jit_greater", "er_jit_less", "er_jit_define_global", "er_jit_set_global",
         "er_jit_make_array", "er_jit_make_object", "er_jit_get_property", "er_jit_get_index",
+        "er_jit_stack_alloc",
     ];
 
     for name in helpers_3_args {
@@ -985,6 +1173,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         "er_jit_array_len_op", "er_jit_get_global", "er_jit_get_upvalue", "er_jit_set_upvalue",
         "er_jit_make_closure", "er_jit_close_upvalues",
         "er_jit_array_push", "er_jit_write_barrier",
+        "er_jit_raw_free", "er_jit_raw_debug_op",
     ];
 
     for name in helpers_2_args {
@@ -998,6 +1187,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
 
     let helpers_4_args = [
         "er_jit_set_property", "er_jit_set_index", "er_jit_define_struct",
+        "er_jit_raw_alloc", "er_jit_raw_ptr_add", "er_jit_raw_realloc",
     ];
 
     for name in helpers_4_args {
@@ -1009,6 +1199,32 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         sig.returns.push(AbiParam::new(types::I64));
         let fid = module.declare_function(name, Linkage::Import, &sig)?;
         map.insert(name.to_string(), fid);
+    }
+
+    for name in [
+        "er_jit_raw_memcpy",
+        "er_jit_raw_load",
+        "er_jit_raw_str_op",
+        "er_jit_raw_arena_op",
+        "er_jit_raw_fb_op",
+    ] {
+        let mut sig = module.make_signature();
+        for _ in 0..5 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = module.declare_function(name, Linkage::Import, &sig)?;
+        map.insert(name.to_string(), fid);
+    }
+
+    {
+        let mut sig = module.make_signature();
+        for _ in 0..6 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = module.declare_function("er_jit_raw_store", Linkage::Import, &sig)?;
+        map.insert("er_jit_raw_store".to_string(), fid);
     }
 
     Ok(map)
@@ -1059,6 +1275,18 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
         ("er_jit_close_upvalues", helpers::er_jit_close_upvalues as *const u8),
         ("er_jit_await", helpers::er_jit_await as *const u8),
         ("er_jit_write_barrier", helpers::er_jit_write_barrier as *const u8),
+        ("er_jit_stack_alloc", helpers::er_jit_stack_alloc as *const u8),
+        ("er_jit_raw_alloc", helpers::er_jit_raw_alloc as *const u8),
+        ("er_jit_raw_realloc", helpers::er_jit_raw_realloc as *const u8),
+        ("er_jit_raw_free", helpers::er_jit_raw_free as *const u8),
+        ("er_jit_raw_ptr_add", helpers::er_jit_raw_ptr_add as *const u8),
+        ("er_jit_raw_memcpy", helpers::er_jit_raw_memcpy as *const u8),
+        ("er_jit_raw_load", helpers::er_jit_raw_load as *const u8),
+        ("er_jit_raw_store", helpers::er_jit_raw_store as *const u8),
+        ("er_jit_raw_str_op", helpers::er_jit_raw_str_op as *const u8),
+        ("er_jit_raw_arena_op", helpers::er_jit_raw_arena_op as *const u8),
+        ("er_jit_raw_fb_op", helpers::er_jit_raw_fb_op as *const u8),
+        ("er_jit_raw_debug_op", helpers::er_jit_raw_debug_op as *const u8),
     ];
 
     for &(name, ptr) in helpers {
@@ -1141,10 +1369,6 @@ pub fn clif_reset_jit_state() {
     CLIF_JIT_ENGINE.with(|cell| {
         *cell.borrow_mut() = None;
     });
-}
-
-pub unsafe fn clif_cleanup_jit(_ptr: *mut c_void) {
-    clif_reset_jit_state();
 }
 
 #[cfg(test)]

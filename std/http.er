@@ -176,18 +176,21 @@ const matchPath = (pattern, path) => {
   return params
 }
 
+let __aotSharedRoutes = []
+let __aotSharedMiddlewares = []
+let __aotSharedStaticMounts = []
+
 // Script-level Router built on top of native serve()
 export const router = () => {
-  let routes = []
-  let middlewares = []
-  let staticMounts = []
-  let wsConfig = null
-  let serverInstance = null
-
   let nativeR = null
+  let routes = __aotSharedRoutes
+  let middlewares = __aotSharedMiddlewares
+  let staticMounts = __aotSharedStaticMounts
   if (typeof Eronom_nativeRoute == "function") {
     nativeR = Eronom_nativeRoute()
   }
+  let wsConfig = null
+  let serverInstance = null
 
   let addRoute = (method, path, handler) => {
     routes.push({ method: method, path: path, handler: handler })
@@ -341,10 +344,13 @@ export const router = () => {
 
       // 3. Check static mounts
       for (sm in staticMounts) {
-        if (reqPath.startsWith(sm.prefix)) {
+        if (reqPath == sm.prefix || reqPath.startsWith(sm.prefix + "/")) {
           let rel = reqPath.slice(sm.prefix.length)
           if (rel.startsWith("/")) {
             rel = rel.slice(1)
+          }
+          if (rel == "") {
+            rel = "index.html"
           }
           let filePath = sm.dir + "/" + rel
           return c.file(filePath)

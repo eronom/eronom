@@ -103,9 +103,25 @@ pub fn infer_expr_effect(expr: &Expr, fe: &FunctionEffects) -> EffectRung {
         Expr::Binary(left, _, right) | Expr::Logical(left, _, right) => {
             infer_expr_effect(left, fe).combine(infer_expr_effect(right, fe))
         }
-        Expr::Unary(_, inner) | Expr::TypeCast(inner, _, _) | Expr::New(inner) => {
+        Expr::Unary(_, inner) | Expr::TypeCast(inner, _, _) | Expr::New(inner) | Expr::Deref(inner, _) | Expr::AddrOf(inner, _) => {
             infer_expr_effect(inner, fe)
         }
+        Expr::SetDeref(ptr_expr, val, _) => {
+            EffectRung::Impure
+                .combine(infer_expr_effect(ptr_expr, fe))
+                .combine(infer_expr_effect(val, fe))
+        }
+        Expr::Slice(target, start, end) => {
+            let mut r = infer_expr_effect(target, fe);
+            if let Some(s) = start {
+                r = r.combine(infer_expr_effect(s, fe));
+            }
+            if let Some(e) = end {
+                r = r.combine(infer_expr_effect(e, fe));
+            }
+            r
+        }
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => EffectRung::Pure,
         Expr::Prefix(_, inner) | Expr::Postfix(_, inner) => {
             EffectRung::Impure.combine(infer_expr_effect(inner, fe))
         }
@@ -154,7 +170,7 @@ pub fn infer_expr_effect(expr: &Expr, fe: &FunctionEffects) -> EffectRung {
             // Function value definition itself does not execute until called
             EffectRung::Pure
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
             let mut callee_rung = infer_expr_effect(callee, fe);
             match callee.as_ref() {
                 Expr::Variable(name, _) => {
@@ -257,6 +273,9 @@ pub fn infer_stmt_effect(stmt: &Stmt, fe: &FunctionEffects) -> EffectRung {
         }
         Stmt::Concurrent(body) => EffectRung::Suspends.combine(infer_stmt_effect(body, fe)),
         Stmt::Sync(body) => infer_stmt_effect(body, fe),
+        Stmt::RawBlock(body, _) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
+            infer_stmt_effect(body, fe)
+        }
     }
 }
 
@@ -288,7 +307,7 @@ pub fn infer_effects(stmts: &[Stmt]) -> FunctionEffects {
                     collect_functions(inner, fn_bodies, method_bodies);
                 }
             }
-            Stmt::Sync(inner) | Stmt::Concurrent(inner) => {
+            Stmt::Sync(inner) | Stmt::Concurrent(inner) | Stmt::RawBlock(inner, _) | Stmt::Defer(inner, _) | Stmt::ErrDefer(inner, _) => {
                 collect_functions(inner, fn_bodies, method_bodies);
             }
             _ => {}

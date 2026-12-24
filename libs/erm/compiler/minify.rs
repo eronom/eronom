@@ -206,29 +206,138 @@ pub fn minify_js(js: &str) -> String {
 
 pub fn inline_public_env_vars(code: &str) -> String {
     // Replaces references to (?:process\.)?env\.(ER_PUBLIC_[A-Za-z0-9_]+) and bare ER_PUBLIC_* variables
-    let re_env = regex::Regex::new(r#"(?:process\.)?env\.(ER_PUBLIC_[A-Za-z0-9_]+)"#).unwrap();
-    let replaced_env = re_env.replace_all(code, |caps: &regex::Captures| {
-        let var_name = &caps[1];
-        if let Ok(val) = std::env::var(var_name) {
-            let mut out = String::new();
-            eronom_core::json::escape_json_string(&mut out, &val);
-            out
-        } else {
-            "\"\"".to_string()
-        }
-    }).into_owned();
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
 
-    let re_bare = regex::Regex::new(r#"\b(ER_PUBLIC_[A-Za-z0-9_]+)\b"#).unwrap();
-    re_bare.replace_all(&replaced_env, |caps: &regex::Captures| {
-        let var_name = &caps[1];
-        if let Ok(val) = std::env::var(var_name) {
-            let mut out = String::new();
-            eronom_core::json::escape_json_string(&mut out, &val);
-            out
-        } else {
-            "\"\"".to_string()
+    while i < bytes.len() {
+        if !code.is_char_boundary(i) {
+            i += 1;
+            continue;
         }
-    }).into_owned()
+        let rest = &code[i..];
+        let (var_start, _) = if rest.starts_with("process.env.ER_PUBLIC_") {
+            (i + "process.env.".len(), true)
+        } else if rest.starts_with("env.ER_PUBLIC_") {
+            (i + "env.".len(), true)
+        } else if rest.starts_with("ER_PUBLIC_")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            (i, false)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let mut var_end = var_start + "ER_PUBLIC_".len();
+        while var_end < bytes.len()
+            && (bytes[var_end].is_ascii_alphanumeric() || bytes[var_end] == b'_')
+        {
+            var_end += 1;
+        }
+        if var_end == var_start + "ER_PUBLIC_".len() {
+            i = var_end;
+            continue;
+        }
+
+        out.push_str(&code[last..i]);
+        let var_name = &code[var_start..var_end];
+        if let Ok(val) = std::env::var(var_name) {
+            eronom_core::json::escape_json_string(&mut out, &val);
+        } else {
+            out.push_str("\"\"");
+        }
+        last = var_end;
+        i = var_end;
+    }
+
+    if last == 0 {
+        return code.to_string();
+    }
+    out.push_str(&code[last..]);
+    out
+}
+
+fn skip_ws_idx_js(s: &str, pos: usize) -> usize {
+    for (off, ch) in s[pos..].char_indices() {
+        if !ch.is_whitespace() {
+            return pos + off;
+        }
+    }
+    s.len()
+}
+
+/// Replaces the `import { ... } from './hmr.js'` statement in client runtime source.
+pub fn replace_hmr_import(src: &str, replacement: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(off) = src[search_from..].find("import") {
+        let start = search_from + off;
+        let prev_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        if !prev_ok {
+            search_from = start + 6;
+            continue;
+        }
+        let mut p = skip_ws_idx_js(src, start + 6);
+        if bytes.get(p) != Some(&b'{') {
+            search_from = start + 6;
+            continue;
+        }
+        let Some(close_brace_rel) = src[p + 1..].find('}') else {
+            break;
+        };
+        let specifiers = &src[p + 1..p + 1 + close_brace_rel];
+        if specifiers.contains(';') || specifiers.contains("from") {
+            search_from = start + 6;
+            continue;
+        }
+        p = skip_ws_idx_js(src, p + 1 + close_brace_rel + 1);
+        if !src[p..].starts_with("from") {
+            search_from = start + 6;
+            continue;
+        }
+        let after_from = p + 4;
+        let q_pos = skip_ws_idx_js(src, after_from);
+        if q_pos == after_from {
+            search_from = start + 6;
+            continue;
+        }
+        let Some(&q) = bytes.get(q_pos) else {
+            break;
+        };
+        if (q != b'\'' && q != b'"') || !src[q_pos + 1..].starts_with("./hmr.js") {
+            search_from = start + 6;
+            continue;
+        }
+        let after_path = q_pos + 1 + "./hmr.js".len();
+        let Some(&close_q) = bytes.get(after_path) else {
+            break;
+        };
+        if close_q != q {
+            search_from = start + 6;
+            continue;
+        }
+        let mut end = after_path + 1;
+        if bytes.get(end) == Some(&b';') {
+            end += 1;
+        }
+        let mut out = String::with_capacity(src.len() + replacement.len());
+        out.push_str(&src[..start]);
+        out.push_str(replacement);
+        out.push_str(&src[end..]);
+        return out;
+    }
+    src.to_string()
+}
+
+/// Strips the dev `./hmr.js` import and substitutes no-op lifecycle stubs for production bundles.
+pub fn strip_hmr_for_prod(src: &str) -> String {
+    replace_hmr_import(
+        src,
+        "const createHotContext = () => ({ data: {}, accept: () => {}, dispose: () => {}, invalidate: () => {}, prune: () => {}, decline: () => {}, on: () => {} }); const showError = (e) => { console.error(e); }; const clearError = () => {};",
+    )
 }
 
 #[cfg(test)]

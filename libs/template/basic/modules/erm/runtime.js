@@ -539,9 +539,18 @@ export function sibling(node, count = 1) {
 }
 
 // --- High-Performance Fine-Grained DOM Bindings
+export function resolveDomTarget(target) {
+  if (!BROWSER || !target) return null;
+  if (typeof target !== 'string') return target;
+  return (
+    document.getElementById(target) ||
+    document.querySelector(`[data-erm-bind-id="${CSS?.escape ? CSS.escape(target) : target}"]`)
+  );
+}
+
 export function bindText(target, accessor) {
   createRenderEffect(() => {
-    const el = typeof target === 'string' ? document.getElementById(target) : target;
+    const el = resolveDomTarget(target);
     if (!el) return;
     const val = accessor();
     const str = val === null || val === undefined ? '' : String(val);
@@ -552,7 +561,7 @@ export function bindText(target, accessor) {
 }
 
 export function bindEvent(target, eventName, handler) {
-  const el = typeof target === 'string' ? document.getElementById(target) : target;
+  const el = resolveDomTarget(target);
   if (!el) return;
   const listener = (event) => {
     batch(() => {
@@ -567,18 +576,101 @@ export function bindEvent(target, eventName, handler) {
 
 export function bindAttr(target, attrName, accessor) {
   createRenderEffect(() => {
-    const el = typeof target === 'string' ? document.getElementById(target) : target;
+    const el = resolveDomTarget(target);
     if (!el) return;
     const val = accessor();
     if (attrName === 'value') {
       if (el.value !== (val ?? '')) el.value = val ?? '';
     } else if (attrName === 'checked') {
       el.checked = Boolean(val);
+    } else if (attrName.startsWith('aria-') && typeof val === 'boolean') {
+      el.setAttribute(attrName, val ? 'true' : 'false');
     } else if (val === false || val === null || val === undefined) {
       el.removeAttribute(attrName);
     } else {
       el.setAttribute(attrName, val === true ? '' : String(val));
     }
+  });
+}
+
+export function bindSpread(target, accessor, baseClass = '') {
+  const prevListeners = new Map();
+  let prevKeys = new Set();
+
+  const clearListeners = (el) => {
+    for (const [evName, fn] of prevListeners.entries()) {
+      el.removeEventListener(evName, fn);
+    }
+    prevListeners.clear();
+  };
+
+  onCleanup(() => {
+    const el = resolveDomTarget(target);
+    if (el) clearListeners(el);
+  });
+
+  createRenderEffect(() => {
+    const el = resolveDomTarget(target);
+    if (!el) return;
+
+    clearListeners(el);
+    const raw = typeof accessor === 'function' ? accessor() : accessor;
+    const next = {};
+    if (raw && typeof raw === 'object') {
+      for (const k of Object.keys(raw)) {
+        next[k] = raw[k];
+      }
+    }
+
+    for (const oldKey of prevKeys) {
+      if (!(oldKey in next) || next[oldKey] === false || next[oldKey] === null || next[oldKey] === undefined) {
+        if (oldKey === 'class') {
+          if (baseClass) el.setAttribute('class', baseClass);
+          else el.removeAttribute('class');
+        } else if (oldKey !== 'id' && oldKey !== 'children') {
+          el.removeAttribute(oldKey);
+        }
+      }
+    }
+
+    const nextKeys = new Set();
+    if (baseClass && !('class' in next)) {
+      el.setAttribute('class', baseClass);
+    }
+
+    for (const k of Object.keys(next)) {
+      if (k === 'children' || k === 'slot' || k.startsWith('__erm')) continue;
+      const val = next[k];
+
+      if (k.startsWith('on:') || /^on[A-Z]/.test(k) || (k.startsWith('on') && k.length > 2 && typeof val === 'function')) {
+        if (typeof val === 'function') {
+          const evName = k.startsWith('on:') ? k.slice(3).toLowerCase() : k.slice(2).toLowerCase();
+          const listener = (e) => val(e);
+          el.addEventListener(evName, listener);
+          prevListeners.set(evName, listener);
+        }
+        continue;
+      }
+
+      nextKeys.add(k);
+      if (k === 'class') {
+        const merged = [baseClass, val].filter((v) => v !== undefined && v !== null && v !== false && v !== '').join(' ').trim();
+        if (merged) el.setAttribute('class', merged);
+        else el.removeAttribute('class');
+      } else if (k === 'value') {
+        if (el.value !== (val ?? '')) el.value = val ?? '';
+      } else if (k === 'checked') {
+        el.checked = Boolean(val);
+      } else if (k.startsWith('aria-') && typeof val === 'boolean') {
+        el.setAttribute(k, val ? 'true' : 'false');
+      } else if (val === false || val === null || val === undefined) {
+        el.removeAttribute(k);
+      } else {
+        el.setAttribute(k, val === true ? '' : String(val));
+      }
+    }
+
+    prevKeys = nextKeys;
   });
 }
 
@@ -1390,13 +1482,20 @@ async function navigate(path, push = true) {
     // Clean up previous dynamically injected page scripts
     document.querySelectorAll('head script.__erm_script').forEach(s => s.remove());
 
+    // Reset cached directive state on reconciled anchors so new page scripts re-render cleanly
+    document.querySelectorAll('[id^="erm-if-"], [id^="erm-for-"]').forEach(el => {
+      delete el.__erm_last_html;
+      delete el.__erm_last_items;
+      delete el.__erm_rendered;
+    });
+
     // Execute new page scripts
     for (const item of scriptData) {
       if (item.type === 'module') {
         const origin = location.origin;
         const moduleCode = item.text
-          .replace(/\bfrom\s+(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
-          .replace(/\bimport\s+(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
+          .replace(/\bfrom\s*(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
+          .replace(/\bimport\s*(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
           .replace(/\bimport\s*\(\s*(['"])(\/[^'"]+)\1\s*\)/g, `import("${origin}$2")`);
         const blob = new Blob([moduleCode], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
@@ -1617,8 +1716,8 @@ export async function applyErmHmr(targetPath, timestamp) {
       if (item.type === 'module') {
         const origin = location.origin;
         const moduleCode = item.text
-          .replace(/\bfrom\s+(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
-          .replace(/\bimport\s+(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
+          .replace(/\bfrom\s*(['"])(\/[^'"]+)\1/g, `from "${origin}$2"`)
+          .replace(/\bimport\s*(['"])(\/[^'"]+)\1/g, `import "${origin}$2"`)
           .replace(/\bimport\s*\(\s*(['"])(\/[^'"]+)\1\s*\)/g, `import("${origin}$2")`);
         const blob = new Blob([moduleCode], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);

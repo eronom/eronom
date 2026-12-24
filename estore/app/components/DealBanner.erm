@@ -43,7 +43,7 @@
             </div>
             <div class="deal-info">
                 <h3 class="deal-title">{deal.title}</h3>
-                <p class="deal-desc">Precision-tuned enthusiast hardware compiled with native MIR JIT speed.</p>
+                <p class="deal-desc">Precision-tuned enthusiast hardware compiled with native Cranelift JIT speed.</p>
                 <div class="deal-pricing">
                     <span class="deal-price-current">${deal.price}</span>
                     <span class="deal-price-old">${deal.originalPrice}</span>

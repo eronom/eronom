@@ -1181,5 +1181,1283 @@ fn test_multiline_less_than_in_local_component() {
     assert!(res.contains("<main"));
 }
 
+#[test]
+fn test_scanner_helpers_coverage() {
+    use super::utils::{
+        extract_state_variable_init, find_fn_headers, is_js_var_declared, match_attr_brace,
+        parse_import_default, parse_import_named, parse_tag_attributes, scan_state_decls,
+        scope_component_ids, scope_instance_ids, strip_leading_export,
+    };
+
+    assert_eq!(match_attr_brace("data-id={x}"), Some("data-id"));
+    assert_eq!(match_attr_brace("onClick={() => {}}"), Some("onClick"));
+    assert_eq!(match_attr_brace("class=\"btn\""), None);
+
+    let attrs = parse_tag_attributes("Input label=\"Name\" count={n} raw=42 disabled");
+    assert_eq!(attrs.get("label").map(String::as_str), Some("() => \"Name\""));
+    assert_eq!(attrs.get("count").map(String::as_str), Some("() => (n)"));
+    assert_eq!(attrs.get("raw").map(String::as_str), Some("() => (42)"));
+    assert!(!attrs.contains_key("disabled"));
+
+    assert_eq!(
+        parse_import_default("import Header from './Header.erm';"),
+        Some(("Header", "./Header.erm"))
+    );
+    assert_eq!(
+        parse_import_named("import { count, Card } from '@components/Card.erm';"),
+        Some(("count, Card", "@components/Card.erm"))
+    );
+    assert_eq!(strip_leading_export("  export const x = 1;").as_ref(), "  const x = 1;");
+
+    let script = "outlet = useState(0);\nconst count = useState(1, 'k');\nlet user = await useFetch('/me');";
+    let decls = scan_state_decls(script);
+    assert_eq!(decls.len(), 2);
+    assert_eq!(decls[0].var_name, "count");
+    assert_eq!(decls[1].var_name, "user");
+    assert!(decls[1].is_fetch);
+    assert_eq!(extract_state_variable_init(script, "count").as_deref(), Some("1"));
+    assert_eq!(extract_state_variable_init(script, "user").as_deref(), Some("await useFetch('/me')"));
+
+    assert!(is_js_var_declared("let a = 1; const b = 2;", "b"));
+    assert!(!is_js_var_declared("let fooBar = 1; bar;", "foo"));
+
+    let hdrs = find_fn_headers("  export fn Card(\n    props: Props\n  ): string {\n    return <div/>;\n  }", true);
+    assert_eq!(hdrs.len(), 1);
+    assert_eq!(hdrs[0].name, "Card");
+
+    let mut html = "<div id=\"box\" data-id=\"raw\"><span id='lbl'></span></div>".to_string();
+    let mut scripts = vec!["document.getElementById(\"box\"); get('lbl');".to_string()];
+    scope_component_ids(&mut html, &mut scripts);
+    assert!(html.contains("id=\"__erm_anchor_id_prefix__box\""));
+    assert!(html.contains("data-id=\"raw\""));
+    assert!(scripts[0].contains("anchorId + \"box\""));
+    assert!(scripts[0].contains("anchorId + 'lbl'"));
+
+    let mut html2 = "<div id=\"item\"></div>".to_string();
+    let mut scripts2 = vec!["get(\"item\")".to_string()];
+    scope_instance_ids(&mut html2, &mut scripts2, "p0_");
+    assert!(html2.contains("id=\"p0_item\""));
+    assert!(scripts2[0].contains("\"p0_item\""));
+}
+
+#[test]
+fn test_use_style_comma_css_values_and_static_inlining() {
+    let content = r#"
+    <script>
+        const style = useStyle({
+            card: {
+                backgroundColor: "rgba(0, 0, 0, 0.25)",
+                boxShadow: "0 4px 12px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.08)",
+                color: "var(--eds-text-primary, #111)"
+            }
+        });
+    </script>
+    <div class="{style.card} extra">
+        <p>The style text stays intact</p>
+    </div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("background-color: rgba(0, 0, 0, 0.25);"));
+    assert!(res.contains("box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.08);"));
+    assert!(res.contains("color: var(--eds-text-primary, #111);"));
+    assert!(res.contains("class=\"erm-card-"));
+    assert!(res.contains(" extra\""));
+    assert!(!res.contains("let style =") && !res.contains("const style ="));
+}
+
+#[test]
+fn test_use_style_multiple_local_components_no_var_collision() {
+    let content = r#"
+    <script>
+        const style = useStyle({
+            page: {
+                padding: "8px"
+            }
+        });
+    </script>
+    <main class={style.page}>
+        <MyCard />
+        <MyTag />
+    </main>
+
+    export function MyCard() {
+        const style = useStyle({
+            box: {
+                padding: "16px"
+            }
+        });
+        <div class={style.box}>Card</div>
+    }
+
+    export function MyTag() {
+        const style = useStyle({
+            tag: {
+                color: "blue"
+            }
+        });
+        <span class={style.tag}>Tag</span>
+    }
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("class=\"erm-page-"));
+    assert!(res.contains("class=\"erm-box-"));
+    assert!(res.contains("class=\"erm-tag-"));
+    assert!(!res.contains("erm-page-\"" ) || res.contains("class=\"erm-page-"));
+    // Top-level `const style` and resolved local-component `sub_scripts` style declarations are stripped
+    // (only uncalled JS function wrappers from extract_exported_function_components keep function-scoped `style`).
+    assert!(!res.contains("erm-page-\"\n}"));
+}
+
+#[test]
+fn test_use_style_dynamic_reference_preserves_declaration() {
+    let content = r#"
+    <script>
+        const active = useState(true);
+        const style = useStyle({
+            on: { color: "green" },
+            off: { color: "gray" }
+        });
+    </script>
+    <div class={active ? style.on : style.off}>Status</div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains(".erm-on-"));
+    assert!(res.contains(".erm-off-"));
+    assert!(res.contains("style"));
+}
+
+#[test]
+fn test_standalone_uppercase_function_component_uses_useprops() {
+    let comp_src = r#"
+    export function Badge(props) {
+        <span>{props.label || "Default"}</span>
+    }
+    "#;
+    let preprocessed = preprocess_function_template(comp_src).unwrap();
+    assert!(preprocessed.contains("let props = useProps();"));
+    assert!(!preprocessed.contains("useParams()"));
+
+    let page_src = r#"
+    export fn page(params) {
+        <h1>{params.id}</h1>
+    }
+    "#;
+    let page_preprocessed = preprocess_function_template(page_src).unwrap();
+    assert!(page_preprocessed.contains("let params = useParams();"));
+}
+
+#[test]
+fn test_custom_component_slot_wrapperless_ssr_and_zero_js() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "eronom_phase2_static_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+
+    let card_erm = r#"
+export function Card(props) {
+    const style = useStyle({
+        card: {
+            borderRadius: "12px",
+            border: "1px solid #333"
+        }
+    });
+
+    <div class="{style.card} {props.class || ''}" data-pad="{props.p || 'md'}">
+        <slot />
+    </div>
+}
+"#;
+    std::fs::write(temp_dir.join("components/Card.erm"), card_erm).unwrap();
+
+    let page_erm = r#"
+<script>
+import Card from '../components/Card.erm';
+</script>
+
+<Card p="24px" class="featured">
+    <h2>Title</h2>
+    <p>Pure static HTML body</p>
+</Card>
+"#;
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(!res.contains("erm-anchor"), "Wrapper div erm-anchor must not be emitted:\n{}", res);
+    assert!(res.contains(".erm-card-"));
+    assert!(res.contains("featured"));
+    assert!(res.contains("data-pad=\"24px\""));
+    assert!(res.contains(">Title</h2>"));
+    assert!(res.contains(">Pure static HTML body</p>"));
+    assert!(!res.contains("<script"), "Static page with static Card.erm must ship zero JS: {}", res);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_custom_component_slotted_reactive_child_keeps_parent_reactivity() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "eronom_phase2_slot_react_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+
+    let card_erm = r#"
+export function Card(props) {
+    const style = useStyle({
+        card: { padding: "16px" }
+    });
+    <section class={style.card}>
+        <slot />
+    </section>
+}
+"#;
+    std::fs::write(temp_dir.join("components/Card.erm"), card_erm).unwrap();
+
+    let page_erm = r#"
+<script>
+    let count = useState(0);
+</script>
+<Card>
+    <p id="counter-out">Count: {count}</p>
+    <button on:click={() => count++}>Increment</button>
+</Card>
+"#;
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(!res.contains("erm-anchor"), "erm-anchor emitted:\n{}", res);
+    assert!(!res.contains("async function Card"), "Static Card.erm should not emit Card JS wrapper");
+    assert!(res.contains("<section"));
+    assert!(res.contains("id=\"counter-out\""));
+    assert!(res.contains("bindText("));
+    assert!(res.contains("bindEvent("));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_reactive_aria_and_boolean_attribute_bindings() {
+    let content_closed = r#"
+    <script>
+        let open = useState(false);
+    </script>
+    <button aria-expanded={open} on:click={() => open = !open}>Toggle</button>
+    <div id="panel" hidden={!open} class="box {open ? 'is-open' : ''}">Panel</div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content_closed, false, &params).unwrap();
+
+    assert!(res.contains("aria-expanded=\"false\""), "Expected initial aria-expanded=\"false\":\n{}", res);
+    assert!(res.contains("id=\"panel\" hidden"), "Expected SSR boolean hidden attribute when !open is true:\n{}", res);
+    assert!(!res.contains("hidden=\"false\""), "Boolean attribute must never render hidden=\"false\"");
+    assert!(res.contains("bindAttr(") && res.contains("\"aria-expanded\""));
+    assert!(res.contains("bindAttr(\"panel\", \"hidden\""));
+    assert!(res.contains("bindAttr(\"panel\", \"class\""));
+    assert!(res.contains("bindEvent(") && res.contains("\"click\""));
+    assert!(!res.contains("/modules/erm/a11y.js"), "Pages without a11y binders must not import a11y.js");
+
+    let content_open = r#"
+    <script>
+        let open = useState(true);
+    </script>
+    <div id="panel" hidden={!open}>Visible</div>
+    "#;
+    let res_open = process_erm_component(".", content_open, false, &params).unwrap();
+    let open_body = res_open
+        .split("<body>")
+        .nth(1)
+        .unwrap()
+        .split("<script")
+        .next()
+        .unwrap();
+    assert!(!open_body.contains("hidden"), "SSR hidden={{!open}} when open=true must omit hidden in body:\n{}", open_body);
+}
+
+#[test]
+fn test_conditional_a11y_module_import_when_bind_dialog_used() {
+    let content = r#"
+    <script>
+        let open = useState(false);
+        onMount(() => {
+            bindDialog({
+                trigger: "dlg-btn",
+                panel: "dlg-panel",
+                title: "dlg-title",
+                isOpen: () => open,
+                onClose: () => { open = false; }
+            });
+        });
+    </script>
+    <button id="dlg-btn" on:click={() => open = true}>Open</button>
+    <div id="dlg-panel" hidden={!open}>
+        <h2 id="dlg-title">Confirm</h2>
+    </div>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+    assert!(res.contains("import { bindDialog } from '/modules/erm/a11y.js';"), "Expected conditional import of bindDialog:\n{}", res);
+}
+
+#[test]
+fn test_embedded_dialog_aria_props_and_multi_instance_isolation() {
+    let content = r#"
+    <Dialog triggerLabel="Delete Item" title="Confirm Delete">
+        <p>Are you sure?</p>
+    </Dialog>
+    <Dialog id="settings-dlg" triggerLabel="Settings" title="Preferences">
+        <p>Theme settings</p>
+    </Dialog>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    // Wrapper uses __erm_raw_props and scopes useState per anchorId instance
+    assert!(
+        res.contains("async function Dialog(anchorId, __erm_raw_props)"),
+        "Expected __erm_raw_props wrapper parameter:\n{}",
+        res
+    );
+    assert!(
+        res.contains("const useState = (v, n) => erm.init(v, n ? (anchorId + \":\" + n) : anchorId);"),
+        "Expected per-instance anchorId scoping for component useState:\n{}",
+        res
+    );
+    assert!(res.contains("role=\"dialog\""));
+    assert!(res.contains("aria-modal=\"true\""));
+    assert!(res.contains("aria-haspopup=\"dialog\""));
+    assert!(res.contains("aria-expanded=\"false\""));
+    assert!(res.contains("id=\"settings-dlg-trigger\""));
+    assert!(res.contains("id=\"settings-dlg-panel\""));
+    assert!(res.contains("aria-labelledby=\"settings-dlg-title\""));
+    assert!(res.contains("Confirm Delete"));
+    assert!(res.contains("Are you sure?"));
+    assert!(res.contains("Preferences"));
+    assert!(res.contains("import { bindDialog } from '/modules/erm/a11y.js';"));
+
+    // Multi-instance data-erm-bind-id must be scoped per anchor instance rather than colliding
+    let bind_id_prefix = "data-erm-bind-id=\"erm-anchor-dialog-";
+    let scoped_count = res.matches(bind_id_prefix).count();
+    assert!(
+        scoped_count >= 4,
+        "Expected scoped data-erm-bind-id for both Dialog instances (got {}):\n{}",
+        scoped_count,
+        res
+    );
+    assert!(
+        !res.contains("data-erm-bind-id=\"erm-attr-"),
+        "Unscoped data-erm-bind-id must not appear across Dialog instances:\n{}",
+        res
+    );
+}
+
+#[test]
+fn test_embedded_interactive_aria_widgets_compile_with_roles() {
+    let content = r#"
+    <Popover triggerLabel="Info">Details</Popover>
+    <Menu triggerLabel="Actions">
+        <button type="button" role="menuitem">Edit</button>
+        <button type="button" role="menuitem">Delete</button>
+    </Menu>
+    <Accordion title="First">Body one</Accordion>
+    <Tabs defaultValue="overview">
+        <div role="tablist">
+            <button type="button" role="tab" data-value="overview">Overview</button>
+            <button type="button" role="tab" data-value="api">API</button>
+        </div>
+        <div role="tabpanel">Tab 1</div>
+        <div role="tabpanel">Tab 2</div>
+    </Tabs>
+    <Select label="Role" value="Admin">
+        <button type="button" role="option" data-value="Admin">Admin</button>
+        <button type="button" role="option" data-value="Editor">Editor</button>
+    </Select>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(res.contains("aria-haspopup=\"menu\""), "Missing Menu ARIA:\n{}", res);
+    assert!(res.contains("role=\"menu\""), "Missing role=menu:\n{}", res);
+    assert!(res.contains("role=\"tablist\""), "Missing role=tablist:\n{}", res);
+    assert!(res.contains("role=\"tab\""), "Missing role=tab:\n{}", res);
+    assert!(res.contains("role=\"tabpanel\""), "Missing role=tabpanel:\n{}", res);
+    assert!(res.contains("aria-haspopup=\"listbox\""), "Missing Select ARIA:\n{}", res);
+    assert!(res.contains("role=\"listbox\""), "Missing role=listbox:\n{}", res);
+    assert!(res.contains("from '/modules/erm/a11y.js'"), "Missing modular a11y import:\n{}", res);
+    for binder in ["bindPopover", "bindMenu", "bindAccordion", "bindTabs", "bindSelect"] {
+        assert!(res.contains(binder), "Missing {} in output:\n{}", binder, res);
+    }
+    assert!(!res.contains("< data-erm-line"), "Multi-line tags must not mangle tag name:\n{}", res);
+    assert!(res.contains("isOpen: () => {\n    return erm.get(open);\n}"), "Menu/Popover/Select must transpile state getters:\n{}", res);
+    assert!(res.contains("activeValue: () => {\n    return erm.get(active);\n}"), "Tabs must transpile activeValue getter:\n{}", res);
+    assert!(res.contains("value: () => {\n    return erm.get(selected);\n}"), "Select must transpile selected value getter:\n{}", res);
+}
+
+#[test]
+fn test_embedded_static_eds_components_elide_to_zero_js() {
+    let content = r#"
+    <script>
+    import Card from '@eds/Card.erm';
+    import Text from '@eds/Text.erm';
+    import Badge from '@eds/Badge.erm';
+    import Button from '@eds/Button.erm';
+    import Stack from '@eds/Stack.erm';
+    </script>
+
+    <Stack>
+        <Card class="highlight">
+            <Text>Hello Static</Text>
+            <Badge>New</Badge>
+            <Button>Continue</Button>
+        </Card>
+    </Stack>
+    "#;
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(!res.contains("__erm_script"), "Static @eds components should emit zero runtime script:\n{}", res);
+    assert!(!res.contains("/modules/erm/runtime.js"), "Static @eds components should not import runtime.js:\n{}", res);
+    assert!(res.contains("Hello Static"));
+    assert!(res.contains("New"));
+    assert!(res.contains("Continue"));
+    assert!(res.contains("erm-card-data-e-"), "Expected inlined useStyle classes:\n{}", res);
+
+    let prod_res = process_erm_component(".", content, true, &params).unwrap();
+    assert!(!prod_res.contains("<script"), "Production static page must emit zero <script> tags:\n{}", prod_res);
+}
+
+#[test]
+fn test_user_component_directory_overrides_embedded_dialog() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("erm_dialog_override_{}", unique));
+    std::fs::create_dir_all(temp_dir.join("pages")).unwrap();
+    std::fs::create_dir_all(temp_dir.join("components")).unwrap();
+
+    std::fs::write(
+        temp_dir.join("components/Dialog.erm"),
+        "<div class=\"user-custom-dialog\"><slot /></div>",
+    )
+    .unwrap();
+
+    let page_erm = "<Dialog>Custom Body</Dialog>";
+    let page_path = temp_dir.join("pages/index.erm");
+    std::fs::write(&page_path, page_erm).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let res = process_erm_component(page_path.to_str().unwrap(), page_erm, true, &params).unwrap();
+
+    assert!(res.contains("user-custom-dialog"), "Expected user Dialog.erm override:\n{}", res);
+    assert!(res.contains("Custom Body"));
+    assert!(!res.contains("bindDialog"), "Overridden static Dialog should not use embedded Dialog:\n{}", res);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_all_embedded_eds_components_compile_and_a11y_js_minifies_cleanly() {
+    // 1. Every embedded static .erm component in @eds/ must compile cleanly with zero runtime script
+    let static_names = ["Box", "Text", "Title", "Code", "Badge", "Button", "Card", "Stack", "Group", "Center"];
+    let mut imports = String::from("<script>\n");
+    let mut body = String::new();
+    for name in &static_names {
+        imports.push_str(&format!("import {} from '@eds/{}.erm';\n", name, name));
+        if matches!(*name, "Box" | "Stack" | "Group" | "Center" | "Card") {
+            body.push_str(&format!("<{}><span>{} content</span></{}>\n", name, name, name));
+        } else {
+            body.push_str(&format!("<{}>{} label</{}>\n", name, name, name));
+        }
+    }
+    imports.push_str("</script>\n");
+    let full_static = format!("{}{}", imports, body);
+    let params = std::collections::HashMap::new();
+    let compiled_static = process_erm_component(".", &full_static, true, &params).unwrap();
+    assert!(
+        !compiled_static.contains("<script"),
+        "All static @eds components in production mode must emit zero <script>:\n{}",
+        compiled_static
+    );
+    for name in &static_names {
+        assert!(compiled_static.contains(name), "Missing rendered output for {}", name);
+    }
+
+    // 2. Minified runtime.js & a11y.js must remain non-empty and free of stray development HMR imports after rewrite
+    let runtime_src = include_str!("../../init/modules/erm/runtime.js");
+    let a11y_src = include_str!("../../init/modules/erm/a11y.js");
+    let min_runtime = super::minify::minify_js(runtime_src);
+    let min_a11y = super::minify::minify_js(a11y_src);
+    assert!(min_runtime.contains("resolveDomTarget"), "Minified runtime missing resolveDomTarget");
+    assert!(min_a11y.contains("bindDialog") && min_a11y.contains("bindSelect") && min_a11y.contains("announce"));
+
+    // 3. Syntax-check minified JS with node if available on host
+    if let Ok(status) = std::process::Command::new("node").arg("--version").output() {
+        if status.status.success() {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let tmp = std::env::temp_dir().join(format!("eronom_js_min_{}", unique));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let rt_file = tmp.join("runtime.mjs");
+            let a11y_file = tmp.join("a11y.mjs");
+            std::fs::write(&rt_file, &min_runtime).unwrap();
+            std::fs::write(&a11y_file, &min_a11y).unwrap();
+            let c1 = std::process::Command::new("node").arg("--check").arg(&rt_file).status().unwrap();
+            let c2 = std::process::Command::new("node").arg("--check").arg(&a11y_file).status().unwrap();
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(c1.success(), "Minified runtime.js failed node --check");
+            assert!(c2.success(), "Minified a11y.js failed node --check");
+        }
+    }
+}
+
+#[test]
+fn test_component_spread_props_static_elision_and_class_merge() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        import Button from '@eds/Button.erm';
+    </script>
+    <Card id="hero-card" class="highlight" data-testid="card-1" aria-label="Profile card">
+        <Button type="submit" disabled class="cta" aria-busy="true">Save</Button>
+    </Card>
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", content, true, &params).unwrap();
+
+    assert!(!html.contains("<script"), "Static spread components must emit zero JS:\n{}", html);
+    assert!(!html.contains("data-erm-bind-id"), "Elided static spread must strip data-erm-bind-id:\n{}", html);
+    assert!(!html.contains("erm-attr-"), "Elided static spread must not leak erm-attr IDs:\n{}", html);
+    assert!(!html.contains("{..."), "Raw spread token must not remain in HTML:\n{}", html);
+
+    assert!(html.contains("id=\"hero-card\""), "Expected forwarded id:\n{}", html);
+    assert!(html.contains("data-testid=\"card-1\""), "Expected forwarded data-testid:\n{}", html);
+    assert!(html.contains("aria-label=\"Profile card\""), "Expected forwarded aria-label:\n{}", html);
+    assert!(
+        html.contains("erm-card-data-e-") && html.contains("highlight\""),
+        "Expected merged Card class + highlight:\n{}",
+        html
+    );
+    assert!(
+        html.contains("type=\"submit\"") && !html.contains("type=\"button\""),
+        "Expected spread type=\"submit\" to override Button default:\n{}",
+        html
+    );
+    assert!(html.contains(" disabled"), "Expected bare boolean disabled attribute:\n{}", html);
+    assert!(
+        html.contains("erm-btn-data-e-") && html.contains("cta\""),
+        "Expected merged Button class + cta:\n{}",
+        html
+    );
+}
+
+#[test]
+fn test_component_spread_props_dynamic_reactivity_and_reverse_order() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        let active = useState(false);
+        let count = useState(0);
+    </script>
+    <!-- Comment mentioning {...props} must stay untouched -->
+    <Card id="dyn-card" class={active ? 'is-active' : 'is-idle'} data-count={count} on:click={() => active = !active}>
+        <span>Body</span>
+    </Card>
+    export function ReverseBox(props) {
+        <div {...props} class="box-base"><slot /></div>
+    }
+    <ReverseBox id="rev-1" class="accent" />
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", content, false, &params).unwrap();
+
+    assert!(html.contains("bindSpread("), "Dynamic spread must emit bindSpread:\n{}", html);
+    assert!(
+        html.contains("erm-card-data-e-"),
+        "Dynamic Card bindSpread should preserve base CSS class:\n{}",
+        html
+    );
+    assert!(html.contains("\"data-count\": () => (erm.get(count))"), "Reactive caller prop must be transpiled and hyphenated key quoted:\n{}", html);
+    assert!(html.contains("erm.set(active, (!erm.get(active)))") || html.contains("erm.set(active, !erm.get(active))"), "Event handler prop must transpile state writes:\n{}", html);
+    assert!(html.contains("id=\"dyn-card\""), "Static id alongside dynamic props must still SSR:\n{}", html);
+    assert!(html.contains("class=\"box-base accent\"") && html.contains("id=\"rev-1\""), "Reverse spread order must merge class cleanly:\n{}", html);
+
+    let body_section = html.split("<body>").nth(1).unwrap().split("<script").next().unwrap();
+    assert!(body_section.contains("<!-- Comment mentioning {...props} must stay untouched -->"), "HTML comment must remain untouched without injected data-erm-bind-id/data-e-:\n{}", body_section);
+    assert!(!html.contains("el.innerHTML = `\n<div data-erm-line=\"17\" class=\"erm-card-data-e-85a0f7d9d78d9519\" data-erm-bind-id=\"${anchorId}erm-attr-76\" {...props}"), "fallback_html must strip raw spread token:\n{}", html);
+}
+
+#[test]
+fn test_compile_erm_to_er_builder_static_elision_and_pure_return() {
+    let content = r#"
+    <script>
+        import Card from '@eds/Card.erm';
+        import Text from '@eds/Text.erm';
+    </script>
+    <Card>
+        <Text>Static Cranelift Shell</Text>
+    </Card>
+    "#;
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "index.erm",
+        content,
+        "render_page_index",
+        true,
+        true,
+    )
+    .expect("compile_erm_to_er_builder failed");
+
+    assert!(lowered.is_pure_static, "Expected static EDS page to fold cleanly");
+    assert!(!lowered.uses_client_runtime, "Expected zero client JS on pure static page");
+    assert!(
+        lowered.er_source.contains("export fn render_page_index(c)"),
+        "Missing builder function:\n{}",
+        lowered.er_source
+    );
+    assert!(
+        lowered.er_source.contains("Static Cranelift Shell")
+            && !lowered.er_source.contains("arrayPush(__erm_buf"),
+        "Static page should emit direct return literal without buffer pushes:\n{}",
+        lowered.er_source
+    );
+    assert!(
+        !lowered.er_source.contains("<script"),
+        "Pure static lowered output must not emit client <script> tags:\n{}",
+        lowered.er_source
+    );
+
+    let tokens = crate::frontend::lexer::lex(&lowered.er_source);
+    let mut parser = crate::frontend::Parser::new(tokens);
+    let stmts = parser.parse().expect("Lowered static .er output must parse cleanly");
+    assert!(!stmts.is_empty());
+}
+
+fn eval_er_test_string_array(check_script: &str, tag: &str) -> Vec<String> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("eronom_lower_er_{}_{}", tag, unique));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let mut vm = crate::vm::execute::VM::new();
+    vm.register_global(
+        "arrayLen",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_len),
+    );
+    vm.register_global(
+        "arrayPush",
+        crate::vm::value::Value::native_function(crate::vm::er_http::native_array_push),
+    );
+    crate::vm::er_http::register_eronom_file_api(&mut vm).unwrap();
+
+    let check_file = temp_dir.join("check.er");
+    std::fs::write(&check_file, check_script).unwrap();
+    let stmts = crate::frontend::parse_and_resolve_imports(&check_file)
+        .expect("Lowered .er module + driver must parse cleanly");
+    let func = crate::vm::compiler::Compiler::new()
+        .compile(&stmts)
+        .expect("Lowered .er module must compile cleanly");
+    let ptr = crate::vm::gc::gc_allocate(crate::vm::gc::GcData::Function(Box::new(func)));
+    vm.run_function_ptr(ptr).expect("VM run failed");
+
+    let res_val = *vm
+        .get_global("__test_result")
+        .expect("__test_result global missing");
+    assert!(res_val.is_array());
+    let out = unsafe {
+        if let crate::vm::gc::GcData::Array(ref arr) = (*res_val.as_gc_ptr()).data {
+            arr.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        } else {
+            panic!("Expected array result");
+        }
+    };
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    out
+}
+
+#[test]
+fn test_compile_erm_to_er_builder_dynamic_if_for_escape_and_execution() {
+    let content = r#"
+    <script server>
+        let role = c.req.query.role
+        let filter = c.req.query.q
+        let items = c.req.params.items
+    </script>
+    <script>
+        const clicks = useState(2)
+    </script>
+    <style>
+        .hero { color: #2563eb; }
+    </style>
+
+    <main class="hero">
+        <h1>Role: {role}</h1>
+        <button onClick={() => clicks++}>Clicks: {clicks}</button>
+        @if filter === "vip" {
+            <p class="vip">VIP View</p>
+        } @elseif filter === "basic" {
+            <p class="basic">Basic View</p>
+        } @else {
+            <p class="all">All View</p>
+        }
+        <ul>
+            @for item, idx in items {
+                <li>{idx}: {item}</li>
+            } @empty {
+                <li class="empty">Empty Items</li>
+            }
+        </ul>
+    </main>
+    "#;
+
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "dashboard.erm",
+        content,
+        "render_page_dashboard",
+        false,
+        true,
+    )
+    .expect("compile_erm_to_er_builder failed");
+
+    assert!(!lowered.is_pure_static);
+    assert!(lowered.uses_client_runtime);
+    assert!(lowered.er_source.contains("if (filter == \"vip\")"));
+    assert!(lowered.er_source.contains("else if (filter == \"basic\")"));
+    assert!(lowered.er_source.contains("for (item in __erm_list_0)"));
+    assert!(lowered.er_source.contains("__erm_escape_html(role)"));
+    assert!(lowered.er_source.contains("__erm_escape_html(clicks)"));
+
+    let check_script = format!(
+        r#"{}
+let out1 = render_page_dashboard({{
+  req: {{
+    query: {{ role: "<script>admin</script>", q: "vip" }},
+    params: {{ items: ["First", "Second"] }}
+  }}
+}})
+let out2 = render_page_dashboard({{
+  req: {{
+    query: {{ role: "guest", q: "other" }},
+    params: {{ items: [] }}
+  }}
+}})
+export let __test_result = [out1, out2]
+"#,
+        lowered.er_source
+    );
+    let results = eval_er_test_string_array(&check_script, "ssr");
+    let out1 = &results[0];
+    let out2 = &results[1];
+
+    assert!(
+        out1.contains("Role: &lt;script&gt;admin&lt;/script&gt;"),
+        "Expected XSS-escaped role in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains("class=\"vip\">VIP View</p>"),
+        "Expected VIP branch in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(">0: First</li>") && out1.contains(">1: Second</li>"),
+        "Expected @for indexed items in out1:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(">2</span>"),
+        "Expected server initial count=2 inside hydrated span:\n{}",
+        out1
+    );
+    assert!(
+        out1.contains(".hero"),
+        "Expected scoped <style> block preserved:\n{}",
+        out1
+    );
+
+    assert!(out2.contains("Role: guest"), "Expected guest in out2:\n{}", out2);
+    assert!(
+        out2.contains("class=\"all\">All View</p>"),
+        "Expected @else branch in out2:\n{}",
+        out2
+    );
+    assert!(
+        out2.contains("class=\"empty\">Empty Items</li>"),
+        "Expected @empty branch in out2:\n{}",
+        out2
+    );
+}
+
+#[test]
+fn test_compile_erm_to_ppr_page_splits_dynamic_holes_and_folds_static() {
+    let static_loading_src = r#"
+    <header>Static Header</header>
+    <Loading fallback={<div class="skeleton">Loading static...</div>}>
+        <div class="ready">Evaluated At Build Time</div>
+    </Loading>
+    "#;
+    let ppr_static = compile_erm_to_ppr_page(
+        "app/pages/about.erm",
+        static_loading_src,
+        "render_page_about",
+        true,
+        false,
+    )
+    .expect("compile pure static <Loading> PPR page");
+    assert!(ppr_static.is_pure_static);
+    assert!(!ppr_static.requires_full_ssr);
+    assert!(ppr_static.holes.is_empty());
+    let static_shell = ppr_static.shell_html.expect("static shell");
+    assert!(static_shell.contains("Evaluated At Build Time"));
+    assert!(!static_shell.contains("data-erm-hole"));
+    assert!(!static_shell.contains("Loading static..."));
+
+    let dynamic_ppr_src = r#"
+    <script server>
+        let user = c.req.query.user;
+        let items = ["One", "Two"];
+    </script>
+    <header>Static Shell Banner</header>
+    <Loading fallback={<div class="skeleton">Loading dynamic...</div>}>
+        <section>
+            <h3>User: {user}</h3>
+            <ul>@for item in items {<li>{item}</li>}</ul>
+        </section>
+    </Loading>
+    <Loading fallback={<span>Static 2 fallback</span>}>
+        <p>Static Panel</p>
+    </Loading>
+    "#;
+    let ppr_dyn = compile_erm_to_ppr_page(
+        "app/pages/index.erm",
+        dynamic_ppr_src,
+        "render_page_index",
+        true,
+        true,
+    )
+    .expect("compile mixed static + dynamic <Loading> PPR page");
+    assert!(!ppr_dyn.is_pure_static);
+    assert!(!ppr_dyn.requires_full_ssr);
+    assert_eq!(ppr_dyn.holes.len(), 1);
+    assert_eq!(ppr_dyn.holes[0].hole_id, "0");
+    assert_eq!(ppr_dyn.holes[0].fn_name, "render_page_index_hole_0");
+
+    let shell = ppr_dyn.shell_html.expect("dynamic PPR static shell");
+    assert!(shell.contains("Static Shell Banner"));
+    assert!(shell.contains("data-erm-hole=\"0\""));
+    assert!(shell.contains("Loading dynamic..."));
+    assert!(shell.contains("Static Panel"));
+    assert!(!shell.contains("Static 2 fallback"));
+    assert!(!shell.contains("render_page_index_hole_0"));
+
+    let er_src = ppr_dyn.er_source.expect("dynamic hole .er builder");
+    assert!(er_src.contains("export fn render_page_index_hole_0(c)"));
+    assert!(er_src.contains("export fn __erm_ppr_chunk(id, frag)"));
+
+    let full_probe = format!(
+        "{}\nlet chunk_out = __erm_ppr_chunk(\"0\", render_page_index_hole_0({{ req: {{ query: {{ user: \"<A&B>\" }} }} }}))\nexport let __test_result = [chunk_out]\n",
+        er_src
+    );
+    let results = eval_er_test_string_array(&full_probe, "ppr");
+    let out_str = &results[0];
+    assert!(out_str.contains("<template data-erm-hole-content=\"0\">"), "{}", out_str);
+    assert!(out_str.contains("User: &lt;A&amp;B&gt;"), "{}", out_str);
+    assert!(out_str.contains(">One</li>"), "{}", out_str);
+    assert!(out_str.contains(">Two</li>"), "{}", out_str);
+    assert!(out_str.contains("h.replaceWith(t.content)"), "{}", out_str);
+}
+
+#[test]
+fn test_prune_unused_eds_css_and_prod_output_treeshakes_css() {
+    let raw_eds = r#"/* === Eronom Design System (EDS): LLM-Safe Tokens & Utility Style Props === */
+:root {
+  color-scheme: light dark;
+  --eds-bg-card: light-dark(#fff, #111);
+  --eds-bg-danger: light-dark(#e00, #f44);
+  --eds-space-md: 0.75rem;
+  --eds-space-3xl: 3rem;
+}
+.eds-card { background-color: var(--eds-bg-card); padding: var(--eds-space-md); }
+.eds-btn-danger { background-color: var(--eds-bg-danger); }
+.eds-badge { display: inline-flex; }
+.eds-badge-success { color: green; }
+.eds-p-3xl { padding: var(--eds-space-3xl); }
+[hidden] { display: none !important; }
+"#;
+    let ctx = r#"<div class="eds-card" data-kind="eds-badge-${status}"></div>"#;
+    let pruned = super::page::prune_unused_eds_css(raw_eds, ctx);
+
+    assert!(pruned.contains(".eds-card {"));
+    assert!(pruned.contains(".eds-badge-success {"));
+    assert!(pruned.contains("[hidden] {"));
+    assert!(pruned.contains("--eds-bg-card:"));
+    assert!(pruned.contains("--eds-space-md:"));
+    assert!(!pruned.contains(".eds-btn-danger"), "Unused rule should be pruned:\n{}", pruned);
+    assert!(!pruned.contains(".eds-p-3xl"), "Unused rule should be pruned:\n{}", pruned);
+    assert!(!pruned.contains("--eds-bg-danger"), "Unused root variable should be pruned:\n{}", pruned);
+    assert!(!pruned.contains("--eds-space-3xl"), "Unused root variable should be pruned:\n{}", pruned);
+
+    let erm_page = r#"<Box p="md" bg="card"><Text>Hello Tree Shake</Text></Box>"#;
+    let params = std::collections::HashMap::new();
+    let prod_html = process_erm_component(".", erm_page, true, &params).unwrap();
+    assert!(prod_html.contains(".eds-p-md{"));
+    assert!(prod_html.contains(".eds-bg-card{"));
+    assert!(!prod_html.contains(".eds-p-3xl{"), "Unused EDS utility should not ship in prod:\n{}", prod_html);
+}
+
+#[test]
+fn test_indexeddb_js_minifies_and_conditional_auto_imports() {
+    let idb_src = include_str!("../../init/modules/erm/indexeddb.js");
+    let min_idb = super::minify::minify_js(idb_src);
+    assert!(min_idb.len() > 2000 && !min_idb.contains("// Eronom"));
+    assert!(min_idb.contains("export function openDB("));
+    assert!(min_idb.contains("export function useIndexedDB("));
+    assert!(min_idb.contains("export function useIndexedDBQuery("));
+    assert!(min_idb.contains("export function createIndexedDBStore("));
+    assert!(min_idb.contains("export const keyRange="));
+
+    let params = std::collections::HashMap::new();
+
+    // Pages without IndexedDB (even containing "sidebar") must not auto-import indexeddb.js
+    let non_idb_page = r#"
+    <script>
+        const sidebar = useState(true);
+    </script>
+    <div class="sidebar">{sidebar}</div>
+    "#;
+    let non_idb_html = process_erm_component(".", non_idb_page, false, &params).unwrap();
+    assert!(
+        !non_idb_html.contains("/modules/erm/indexeddb.js"),
+        "Pages without IndexedDB APIs must not import indexeddb.js:\n{}",
+        non_idb_html
+    );
+
+    // Pages using useIndexedDB, openDB, keyRange, or explicit import auto-import only used exports
+    let idb_page = r#"
+    <script>
+        import { openDB, keyRange } from 'erm/indexeddb';
+        const notes = useIndexedDB("app-db", "notes", "drafts", ["initial"]);
+        async function loadFiltered() {
+            const db = await openDB("app-db", 1, {});
+            return await db.getAll("notes", keyRange.lowerBound("a"));
+        }
+    </script>
+    <p>{notes}</p>
+    <button onClick={loadFiltered}>Load</button>
+    "#;
+    let idb_html = process_erm_component(".", idb_page, false, &params).unwrap();
+    assert!(
+        idb_html.contains("from '/modules/erm/indexeddb.js'"),
+        "Expected auto-import from /modules/erm/indexeddb.js:\n{}",
+        idb_html
+    );
+    assert!(idb_html.contains("useIndexedDB"), "Missing useIndexedDB import:\n{}", idb_html);
+    assert!(idb_html.contains("openDB"), "Missing openDB import:\n{}", idb_html);
+    assert!(idb_html.contains("keyRange"), "Missing keyRange import:\n{}", idb_html);
+    assert!(
+        !idb_html.contains("erm.get(openDB)"),
+        "Explicit client module import must not rewrite openDB as a reactive state var:\n{}",
+        idb_html
+    );
+    assert!(
+        !idb_html.contains("await useIndexedDB("),
+        "useIndexedDB must not be rewritten with await:\n{}",
+        idb_html
+    );
+    assert!(
+        idb_html.contains("[\"initial\"]") || idb_html.contains("[ \"initial\" ]"),
+        "Expected SSR initial defaultValue pre-population:\n{}",
+        idb_html
+    );
+}
+
+#[test]
+fn test_indexeddb_bare_hook_and_ssr_ppr_lowering() {
+    let bad_markup = "<p>useIndexedDB(\"db\", \"store\", \"k\", 0)</p>";
+    let params = std::collections::HashMap::new();
+    assert!(
+        process_erm_component(".", bad_markup, false, &params).is_err(),
+        "Bare useIndexedDB call in markup should be rejected"
+    );
+
+    let ssr_src = r#"
+    <script>
+        const theme = useIndexedDB("app", "prefs", "theme", "light");
+        const [items, itemsMeta] = useIndexedDBQuery("app", "todos", { initialValue: ["T1"] });
+        async function saveAll() {
+            const db = await openDB("app", 1, {});
+            await db.put("prefs", "dark", "theme");
+        }
+    </script>
+    <main>
+        <span>{theme}</span>
+        <ul>@for item in items {<li>{item}</li>}</ul>
+        <button onClick={saveAll}>Save</button>
+    </main>
+    "#;
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        ".",
+        ssr_src,
+        "render_page_idb",
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(!lowered.is_pure_static);
+    assert!(lowered.uses_client_runtime);
+    let (server_prelude, _) = lowered
+        .er_source
+        .split_once("let __erm_buf = []")
+        .expect("lowered .er builder should contain __erm_buf");
+    assert!(
+        !server_prelude.contains("openDB(")
+            && !server_prelude.contains("useIndexedDB(")
+            && !server_prelude.contains("useIndexedDBQuery("),
+        "Lowered server prelude must exclude client IndexedDB calls:\n{}",
+        server_prelude
+    );
+    assert!(
+        server_prelude.contains("let theme = \"light\""),
+        "Lowered server prelude must preserve useIndexedDB SSR default:\n{}",
+        server_prelude
+    );
+    assert!(
+        server_prelude.contains("let items = [\"T1\"]"),
+        "Lowered server prelude must preserve useIndexedDBQuery initialValue:\n{}",
+        server_prelude
+    );
+    assert!(
+        lowered.er_source.contains("/modules/erm/indexeddb.js"),
+        "Lowered client HTML wrapper must retain /modules/erm/indexeddb.js import:\n{}",
+        lowered.er_source
+    );
+
+    let ppr_src = r#"
+    <script>
+        const count = useIndexedDB("app", "prefs", "count", 7);
+    </script>
+    <header>Static Banner</header>
+    <Loading fallback={<p>Loading...</p>}>
+        <span>Count: {count}</span>
+    </Loading>
+    "#;
+    let ppr = compile_erm_to_ppr_page(".", ppr_src, "render_ppr_idb", false, true).unwrap();
+    assert!(ppr.uses_client_runtime);
+    let shell = ppr.shell_html.expect("PPR shell html");
+    assert!(shell.contains("/modules/erm/indexeddb.js"), "PPR shell should retain indexeddb import:\n{}", shell);
+}
+
+#[test]
+fn test_child_component_with_indexeddb_not_elided() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("eronom_idb_comp_{}", unique));
+    std::fs::create_dir_all(tmp.join("components")).unwrap();
+
+    std::fs::write(
+        tmp.join("components/DraftBox.erm"),
+        r#"
+        <script>
+            const draft = useIndexedDB("app-db", "drafts", "hero", "Hello Draft");
+        </script>
+        <div class="draft-box">{draft}</div>
+        "#,
+    )
+    .unwrap();
+    let page_src = r#"
+    <script>
+        import DraftBox from './components/DraftBox.erm';
+    </script>
+    <section>
+        <DraftBox />
+    </section>
+    "#;
+    let page_file = tmp.join("index.erm");
+    std::fs::write(&page_file, page_src).unwrap();
+
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(page_file.to_str().unwrap(), page_src, false, &params).unwrap();
+    assert!(
+        html.contains("/modules/erm/indexeddb.js"),
+        "Child component using useIndexedDB must prevent static elision and propagate module import:\n{}",
+        html
+    );
+    assert!(html.contains("useIndexedDB"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_slotted_component_preserves_for_and_if_anchor_ids() {
+    let page_src = r#"
+    <script>
+        import Stack from '@eds/Stack.erm';
+        import Card from '@eds/Card.erm';
+        let items = useState(["one"]);
+        let showExtra = useState(true);
+    </script>
+    <Stack>
+        <Card>
+            <ul>
+                @for item in items {
+                    <li>{item}</li>
+                } @empty {
+                    <li>empty</li>
+                }
+            </ul>
+            @if (showExtra) {
+                <p>Shown</p>
+            } @else {
+                <p>Hidden</p>
+            }
+        </Card>
+    </Stack>
+    "#;
+    let params = std::collections::HashMap::new();
+    let html = process_erm_component(".", page_src, false, &params).unwrap();
+    assert!(
+        html.contains("id=\"erm-for-0\"") && html.contains("renderFor(\"erm-for-0\""),
+        "Slotted @for HTML anchor id and renderFor target must match:\n{}",
+        html
+    );
+    assert!(
+        html.contains("id=\"erm-if-0\"") && html.contains("renderIf(\"erm-if-0\""),
+        "Slotted @if HTML anchor id and renderIf target must match:\n{}",
+        html
+    );
+    assert!(
+        !html.contains("-erm-for-0") && !html.contains("-erm-if-0"),
+        "Slotted outer block anchors must not receive mismatched slot prefixes:\n{}",
+        html
+    );
+}
+
+#[test]
+fn test_ssr_and_ppr_lower_client_reactive_for_and_if_hydration() {
+    let page_src = r#"
+    <script>
+        import Stack from '@eds/Stack.erm';
+        import Card from '@eds/Card.erm';
+        let visible = useState(true);
+        let notes = useIndexedDB("test-db", "kv", "notes", ["First note"]);
+    </script>
+    <Stack>
+        <Card>
+            @if (visible) {
+                <p>Visible banner</p>
+            } @else {
+                <p>Hidden banner</p>
+            }
+            <ul>
+                @for note, idx in notes {
+                    <li>#{idx + 1}: {note}</li>
+                } @empty {
+                    <li>No notes</li>
+                }
+            </ul>
+        </Card>
+    </Stack>
+    "#;
+
+    let lowered = super::lower_er::compile_erm_to_er_builder(
+        "notes.erm",
+        page_src,
+        "render_page_notes",
+        false,
+        true,
+    )
+    .expect("SSR lowering failed");
+
+    assert!(
+        lowered.er_source.contains("id=\\\"erm-if-0\\\"")
+            && lowered.er_source.contains("renderIf(\\\"erm-if-0\\\"")
+            && lowered.er_source.contains("renderFor(\\\"erm-for-0\\\"")
+            && lowered.er_source.contains("id=\\\"erm-for-0\\\""),
+        "SSR lowered output must include matching erm-if-0/erm-for-0 DOM spans and client renderIf/renderFor:\n{}",
+        lowered.er_source
+    );
+
+    let ppr = super::lower_er::compile_erm_to_ppr_page(
+        "notes.erm",
+        page_src,
+        "render_page_notes",
+        true,
+        true,
+    )
+    .expect("PPR lowering failed");
+    assert!(ppr.requires_full_ssr);
+    let ppr_er = ppr.er_source.expect("PPR er_source");
+    assert!(
+        ppr_er.contains("renderFor(\\\"erm-for-0\\\"")
+            && ppr_er.contains("id=\\\"erm-for-0\\\"")
+            && ppr_er.contains("renderIf(\\\"erm-if-0\\\"")
+            && ppr_er.contains("id=\\\"erm-if-0\\\""),
+        "PPR lowered output must include matching erm-if-0/erm-for-0 DOM spans and client renderIf/renderFor:\n{}",
+        ppr_er
+    );
+
+    let check_script = format!(
+        "{}\nexport let __test_result = [render_page_notes({{}})]\n",
+        lowered.er_source
+    );
+    let res = eval_er_test_string_array(&check_script, "idb_ssr_hydrate");
+    let rendered = &res[0];
+    assert!(
+        rendered.contains("<span id=\"erm-for-0\" style=\"display:contents;\">")
+            && rendered.contains("#1: First note")
+            && rendered.contains("<span id=\"erm-if-0\" style=\"display:contents;\">")
+            && rendered.contains("Visible banner"),
+        "Executed SSR builder must render hydrated spans around SSR content:\n{}",
+        rendered
+    );
+}
+
+#[test]
+fn test_minified_runtime_spa_router_rewrites_zero_whitespace_imports() {
+    let runtime_src = include_str!("../../init/modules/erm/runtime.js");
+    let stripped = super::minify::strip_hmr_for_prod(runtime_src);
+    let minified = super::minify::minify_js(&stripped);
+    assert!(
+        minified.contains(r#"/\bfrom\s*(['"])(\/[^'"]+)\1/g"#),
+        "Minified runtime must preserve zero-whitespace `from'/assets/...'` SPA import rewriting"
+    );
+    assert!(
+        minified.contains(r#"/\bimport\s*(['"])(\/[^'"]+)\1/g"#),
+        "Minified runtime must preserve zero-whitespace `import'/assets/...'` SPA import rewriting"
+    );
+    assert!(
+        minified.contains("delete el.__erm_rendered"),
+        "SPA navigate() must clear cached directive render markers on reconciled anchors"
+    );
+}
+
+
+
+
 
 

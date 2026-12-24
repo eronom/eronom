@@ -9,7 +9,7 @@ let todos = [
   { id: 3, text: "Create API routes in server/api/routes.er", done: true },
   { id: 4, text: "Compile components with reactive signals", done: true },
   { id: 5, text: "Render components server-side via std/erm", done: true },
-  { id: 6, text: "Deploy with native MIR JIT acceleration", done: true }
+  { id: 6, text: "Deploy with native Cranelift JIT acceleration", done: true }
 ]
 
 let products = [
@@ -29,7 +29,7 @@ app.get('/slow', (c) => {
   return c.json({
     status: "ok",
     message: "API data fetched successfully from Eronom server",
-    engine: "Eronom MIR JIT + uWebSockets"
+    engine: "Eronom Cranelift JIT + uWebSockets"
   })
 })
 
@@ -118,7 +118,7 @@ app.get('/status', (c) => {
     status: "healthy",
     engine: "Eronom Reactive Model (ERM)",
     version: "0.9.2",
-    jit: "MIR JIT Native Code Generation",
+    jit: "Cranelift JIT Native Code Generation",
     http: "uWebSockets High-Throughput Engine",
     serverSideRendering: "std/erm active"
   })

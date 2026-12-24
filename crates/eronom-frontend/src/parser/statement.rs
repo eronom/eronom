@@ -207,6 +207,33 @@ impl Parser {
         } else if self.match_token(&[TokenType::Sync]) {
             let body = Box::new(self.statement()?);
             Ok(Stmt::Sync(body))
+        } else if self.is_raw_block() {
+            let raw_tok = self.advance().clone();
+            let body = Box::new(self.statement()?);
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: raw_tok.line,
+                col: raw_tok.col,
+            };
+            Ok(Stmt::RawBlock(body, loc))
+        } else if self.match_token(&[TokenType::Defer]) {
+            let defer_tok = self.previous().clone();
+            let body = Box::new(self.statement()?);
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: defer_tok.line,
+                col: defer_tok.col,
+            };
+            Ok(Stmt::Defer(body, loc))
+        } else if self.match_token(&[TokenType::ErrDefer]) {
+            let defer_tok = self.previous().clone();
+            let body = Box::new(self.statement()?);
+            let loc = SourceLocation {
+                file_path: self.file_path.clone(),
+                line: defer_tok.line,
+                col: defer_tok.col,
+            };
+            Ok(Stmt::ErrDefer(body, loc))
         } else {
             Ok(Stmt::Expr(self.expression()?))
         }

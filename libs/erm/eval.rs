@@ -444,6 +444,54 @@ pub fn parse_js_value(s: &str, vars: Option<&HashMap<String, Value>>) -> anyhow:
     }
     if p >= s.len() { return Ok((None, p)); }
 
+    if s[p..].starts_with("useIndexedDB(") {
+        p += 13;
+        let mut depth = 1usize;
+        let mut in_quote: Option<u8> = None;
+        let mut escaped = false;
+        let start = p;
+        while p < s.len() && depth > 0 {
+            let b = s.as_bytes()[p];
+            if escaped {
+                escaped = false;
+                p += 1;
+                continue;
+            }
+            if let Some(q) = in_quote {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_quote = None;
+                }
+                p += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' || b == b'`' {
+                in_quote = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+            }
+            p += 1;
+        }
+        if depth == 0 && p > start {
+            let full_arg_expr = s[start..p - 1].trim();
+            let def_expr = crate::compiler::utils::extract_idb_default_value_from_args(full_arg_expr);
+            let mut ev_temp = ErmEval::new();
+            if let Some(v_map) = vars {
+                ev_temp.vars = v_map.clone();
+            }
+            let inner = ev_temp.eval(def_expr).ok();
+            let mut m = HashMap::new();
+            if let Some(v) = inner {
+                m.insert("value".to_string(), v);
+            }
+            return Ok((Some(Value::Map(m)), p));
+        }
+        return Ok((Some(Value::Null), p));
+    }
+
     if s[p..].starts_with("useState(") || s[p..].starts_with("erm.init(") {
         p += 9;
         let mut depth = 1;

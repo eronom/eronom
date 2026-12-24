@@ -1,0 +1,16 @@
+[package]
+authors = ["The Cranelift Project Developers"]
+name = "cranelift-bforest"
+version = "0.139.0-dev"
+description = "A forest of B+-trees"
+license = "Apache-2.0 WITH LLVM-exception"
+documentation = "https://docs.rs/cranelift-bforest"
+repository = "https://github.com/bytecodealliance/wasmtime"
+categories = ["no-std"]
+keywords = ["btree", "forest", "set", "map"]
+edition = "2024"
+rust-version = "1.95.0"
+
+[dependencies]
+cranelift-entity = { path = "../entity", version = "0.139.0-dev" }
+wasmtime-core = { path = "../core", version = "0.139.0-dev", package = "wasmtime-internal-core" }

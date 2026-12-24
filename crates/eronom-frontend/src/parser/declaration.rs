@@ -85,6 +85,9 @@ impl Parser {
                             }
                         }
                         self.consume(TokenType::RightParen, "Expected ')' after parameters.")?;
+                        if self.match_token(&[TokenType::Colon]) {
+                            let _ = self.parse_type()?;
+                        }
                         self.push_scope();
                         self.declare_variable("this".to_string());
                         for param in &params {
@@ -102,7 +105,7 @@ impl Parser {
                     } else {
                         let field_name = self.consume_property_name()?;
                         self.consume(TokenType::Colon, "Expected ':' after field name.")?;
-                        let field_type = self.consume_property_name()?;
+                        let field_type = self.parse_type()?.to_string();
                         fields.push((field_name, field_type));
                     }
                     self.match_token(&[TokenType::Comma]);
@@ -145,7 +148,7 @@ impl Parser {
                     } else {
                         let field_name = self.consume_property_name()?;
                         self.consume(TokenType::Colon, "Expected ':' after field name.")?;
-                        let field_type = self.consume_property_name()?;
+                        let field_type = self.parse_type()?.to_string();
                         fields.push((field_name, field_type));
                     }
                     self.match_token(&[TokenType::Comma]);
@@ -220,6 +223,20 @@ impl Parser {
             Ok(Stmt::Enum(name, variants, loc))
         } else if self.match_token(&[TokenType::Let, TokenType::Const]) {
             let is_const = self.previous().ty == TokenType::Const;
+            if self.check(&TokenType::Mut)
+                && self
+                    .tokens
+                    .get(self.current + 1)
+                    .map_or(false, |t| matches!(t.ty, TokenType::Identifier(_)))
+            {
+                if is_const {
+                    return Err(format!(
+                        "Error at line {}: Cannot combine 'const' with 'mut'.",
+                        self.peek().line
+                    ));
+                }
+                self.advance();
+            }
             let name_tok = self.peek().clone();
             let name = self.consume_ident("Expected variable name.")?;
 
@@ -227,6 +244,12 @@ impl Parser {
             let mut type_annotation = None;
             if self.match_token(&[TokenType::Colon]) {
                 type_annotation = Some(self.parse_type()?);
+            } else if self.check(&TokenType::ColonEqual) {
+                let kw = if is_const { "const" } else { "let" };
+                return Err(format!(
+                    "Error at line {}: Unexpected ':=' after '{}' declaration; use '=' with '{}' or omit '{}' to use ':='.",
+                    self.peek().line, kw, kw, kw
+                ));
             }
 
             let mut initializer = Expr::Literal(LiteralValue::Null);
@@ -313,25 +336,21 @@ impl Parser {
             };
             Ok(Stmt::VarDecl(name, None, false, Expr::Function(params, return_type, Box::new(body), is_async, is_sync), loc))
         } else if self.check_ident() && {
-            // Check for assignment or short variable declaration: ident = expr
+            // Check for short variable declaration: ident := expr
             self.current + 1 < self.tokens.len()
-                && self.tokens[self.current + 1].ty == TokenType::Equal
+                && self.tokens[self.current + 1].ty == TokenType::ColonEqual
         } {
             let name_tok = self.peek().clone();
             let name = self.consume_ident("Expected variable name.")?;
-            self.advance(); // consume =
+            self.advance(); // consume :=
             let expr = self.expression()?;
             let loc = SourceLocation {
                 file_path: self.file_path.clone(),
                 line: name_tok.line,
                 col: name_tok.col,
             };
-            if self.is_variable_declared(&name) {
-                Ok(Stmt::Expr(Expr::Assign(name, Box::new(expr), loc)))
-            } else {
-                self.declare_variable(name.clone());
-                Ok(Stmt::VarDecl(name, None, false, expr, loc))
-            }
+            self.declare_variable(name.clone());
+            Ok(Stmt::VarDecl(name, None, false, expr, loc))
         } else {
             self.statement()
         }

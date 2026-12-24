@@ -218,16 +218,22 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
         }
         Stmt::Import(names, path) => {
             emit_indent(out, indent);
-            let js_path = if path.ends_with(".er") {
+            let js_path = if crate::frontend::parser::is_erm_client_module(path) {
+                "/modules/erm/indexeddb.js".to_string()
+            } else if path.ends_with(".er") {
                 format!("{}.js", &path[..path.len() - 3])
             } else {
                 path.clone()
             };
-            out.push_str(&format!(
-                "import {{ {} }} from \"{}\";\n",
-                names.join(", "),
-                js_path
-            ));
+            if names.is_empty() {
+                out.push_str(&format!("import \"{}\";\n", js_path));
+            } else {
+                out.push_str(&format!(
+                    "import {{ {} }} from \"{}\";\n",
+                    names.join(", "),
+                    js_path
+                ));
+            }
         }
         Stmt::Export(inner) => {
             emit_indent(out, indent);
@@ -236,7 +242,7 @@ fn emit_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
             emit_stmt(&mut inner_str, inner, 0);
             out.push_str(inner_str.trim_start());
         }
-        Stmt::Concurrent(body) | Stmt::Sync(body) => {
+        Stmt::Concurrent(body) | Stmt::Sync(body) | Stmt::RawBlock(body, _) | Stmt::Defer(body, _) | Stmt::ErrDefer(body, _) => {
             emit_stmt(out, body, indent);
         }
     }
@@ -358,7 +364,7 @@ pub fn emit_expr(expr: &Expr) -> String {
                 emit_expr(else_b)
             )
         }
-        Expr::Call(callee, args) => {
+        Expr::Call(callee, args) | Expr::GenericCall(callee, _, args) => {
             let args_str = args.iter().map(emit_expr).collect::<Vec<_>>().join(", ");
             if let Expr::Variable(name, _) = &**callee {
                 if name == "print" {
@@ -404,6 +410,19 @@ pub fn emit_expr(expr: &Expr) -> String {
         Expr::Spawn(inner) => format!("Promise.resolve().then(() => {})", emit_expr(inner)),
         Expr::Await(inner) => format!("await {}", emit_expr(inner)),
         Expr::New(inner) => format!("new {}", emit_expr(inner)),
+        Expr::Slice(target, start, end) => {
+            let s = start.as_ref().map(|e| emit_expr(e)).unwrap_or_else(|| "0".to_string());
+            let e = end.as_ref().map(|e| emit_expr(e)).unwrap_or_default();
+            if e.is_empty() {
+                format!("{}.slice({})", emit_expr(target), s)
+            } else {
+                format!("{}.slice({}, {})", emit_expr(target), s, e)
+            }
+        }
+        Expr::Deref(inner, _) => format!("(*{})", emit_expr(inner)),
+        Expr::SetDeref(ptr_expr, val, _) => format!("(*{} = {})", emit_expr(ptr_expr), emit_expr(val)),
+        Expr::AddrOf(inner, _) => format!("(&{})", emit_expr(inner)),
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => "0".to_string(),
     }
 }
 
@@ -524,6 +543,13 @@ pub fn transform_expr_reactivity(expr: &Expr, state_vars: &[String], shadowed: &
                 args.iter().map(|a| transform_expr_reactivity(a, state_vars, shadowed)).collect(),
             )
         }
+        Expr::GenericCall(callee, type_args, args) => {
+            Expr::GenericCall(
+                Box::new(transform_expr_reactivity(callee, state_vars, shadowed)),
+                type_args.clone(),
+                args.iter().map(|a| transform_expr_reactivity(a, state_vars, shadowed)).collect(),
+            )
+        }
         Expr::Get(obj, prop) => {
             if let Expr::Variable(name, loc) = &**obj {
                 if state_vars.contains(name) && !shadowed.contains(name) && prop == "value" {
@@ -618,6 +644,25 @@ pub fn transform_expr_reactivity(expr: &Expr, state_vars: &[String], shadowed: &
         Expr::New(inner) => {
             Expr::New(Box::new(transform_expr_reactivity(inner, state_vars, shadowed)))
         }
+        Expr::Slice(target, start, end) => Expr::Slice(
+            Box::new(transform_expr_reactivity(target, state_vars, shadowed)),
+            start.as_ref().map(|e| Box::new(transform_expr_reactivity(e, state_vars, shadowed))),
+            end.as_ref().map(|e| Box::new(transform_expr_reactivity(e, state_vars, shadowed))),
+        ),
+        Expr::Deref(inner, loc) => Expr::Deref(
+            Box::new(transform_expr_reactivity(inner, state_vars, shadowed)),
+            loc.clone(),
+        ),
+        Expr::SetDeref(ptr_expr, val, loc) => Expr::SetDeref(
+            Box::new(transform_expr_reactivity(ptr_expr, state_vars, shadowed)),
+            Box::new(transform_expr_reactivity(val, state_vars, shadowed)),
+            loc.clone(),
+        ),
+        Expr::AddrOf(inner, loc) => Expr::AddrOf(
+            Box::new(transform_expr_reactivity(inner, state_vars, shadowed)),
+            loc.clone(),
+        ),
+        Expr::SizeOf(_, _) | Expr::AlignOf(_, _) | Expr::OffsetOf(_, _, _) => expr.clone(),
     }
 }
 
@@ -726,6 +771,15 @@ pub fn transform_stmt_reactivity(stmt: &Stmt, state_vars: &[String], shadowed: &
         }
         Stmt::Sync(s) => {
             Stmt::Sync(Box::new(transform_stmt_reactivity(s, state_vars, shadowed)))
+        }
+        Stmt::RawBlock(s, loc) => {
+            Stmt::RawBlock(Box::new(transform_stmt_reactivity(s, state_vars, shadowed)), loc.clone())
+        }
+        Stmt::Defer(s, loc) => {
+            Stmt::Defer(Box::new(transform_stmt_reactivity(s, state_vars, shadowed)), loc.clone())
+        }
+        Stmt::ErrDefer(s, loc) => {
+            Stmt::ErrDefer(Box::new(transform_stmt_reactivity(s, state_vars, shadowed)), loc.clone())
         }
         other => other.clone(),
     }
@@ -961,5 +1015,34 @@ mod tests {
         let res_fn = transform_script_reactivity(script, &state_vars).unwrap();
         assert!(res_fn.contains("erm.set(isCartOpen, true)"));
         assert!(!res_fn.contains("erm.get(isCartOpen).value"));
+    }
+
+    #[test]
+    fn test_transpile_short_var_decl() {
+        let src = r#"
+            count := 5
+            count = 10
+        "#;
+        let js = parse_and_transpile(src);
+        assert!(js.contains("let count = 5;"));
+        assert!(js.contains("(count = 10);"));
+    }
+
+    #[test]
+    fn test_transpile_erm_indexeddb_import_and_async_usage() {
+        let src = r#"
+            import { openDB, keyRange, useIndexedDB } from "erm/indexeddb";
+
+            async fn loadItems() {
+                const db = await openDB("app-db", 1, {});
+                const rows = await db.getAllFromIndex("todos", "byDate", keyRange.bound(1, 10, false, false));
+                return rows;
+            }
+        "#;
+        let js = parse_and_transpile(src);
+        assert!(js.contains("import { openDB, keyRange, useIndexedDB } from \"/modules/erm/indexeddb.js\";"));
+        assert!(js.contains("async function loadItems()"));
+        assert!(js.contains("await openDB(\"app-db\", 1"));
+        assert!(js.contains("keyRange.bound(1, 10, false, false)"));
     }
 }

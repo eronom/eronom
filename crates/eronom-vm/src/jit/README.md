@@ -38,8 +38,8 @@ Compile an Eronom script to a standalone native binary:
 
 ```bash
 # Standard AOT compilation
-eronom build server.er --aot -o dist/server
+eronom build server.er -o dist/server
 
 # In-process AOT build without external C/C++ compiler
-eronom build server.er --aot --in-process -o dist/server
+eronom build server.er --in-process -o dist/server
 ```

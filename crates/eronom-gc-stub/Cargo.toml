@@ -1,0 +1,28 @@
+[package]
+name = "eronom-gc-stub"
+version = "0.9.4"
+edition = "2024"
+rust-version = "1.100.0"
+
+[features]
+default = []
+http = ["dep:eronom-net", "eronom-net/tls"]
+http-plain = ["dep:eronom-net"]
+
+[dependencies]
+eronom-core = { path = "../eronom-core" }
+eronom-net = { path = "../eronom-net", optional = true, default-features = false }
+
+[[bin]]
+name = "eronom-gc-stub"
+path = "src/main.rs"
+
+[[bin]]
+name = "eronom-http-gc-stub"
+path = "src/http_main.rs"
+required-features = ["http"]
+
+[[bin]]
+name = "eronom-http-plain-stub"
+path = "src/http_plain_main.rs"
+required-features = ["http-plain"]

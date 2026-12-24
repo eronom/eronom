@@ -54,7 +54,7 @@ pub extern "C" fn er_jit_make_closure(vm: *mut VM, raw_fn_val: Value) -> Value {
         };
         let frame = (*vm).frames.last().unwrap();
         let slots_offset = frame.slots_offset;
-        let mut upvalue_ptrs = Vec::with_capacity(fn_proto.upvalues.len());
+        let mut upvalue_ptrs = crate::vm::gc::gc_vec_with_capacity(fn_proto.upvalues.len());
         for uv_desc in &fn_proto.upvalues {
             if uv_desc.is_local {
                 let abs_slot = slots_offset + uv_desc.index as usize;
@@ -94,13 +94,9 @@ pub extern "C" fn er_jit_await(vm: *mut VM, await_val: Value, dest: *mut Value) 
     unsafe {
         if await_val.is_promise() {
             let promise_ptr = await_val.as_gc_ptr();
-            let state = match &(*promise_ptr).data {
+            let promise_status = match &(*promise_ptr).data {
                 crate::vm::gc::GcData::Promise(prom) => prom.state.clone(),
                 _ => return -1,
-            };
-            let promise_status = {
-                let lock = state.lock().unwrap();
-                lock.clone()
             };
             match promise_status {
                 crate::vm::gc::PromiseState::Fulfilled(val) => {

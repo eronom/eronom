@@ -1,0 +1,16 @@
+[package]
+description = "Internal pulley macros"
+edition = "2024"
+rust-version = "1.95.0"
+license = "Apache-2.0 WITH LLVM-exception"
+name = "pulley-macros"
+repository = "https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros"
+version = "0.139.0-dev"
+
+[dependencies]
+syn = { version = "3.0.5", features = ['full'] }
+quote = "1.0.41"
+proc-macro2 = "1.0.101"
+
+[lib]
+proc-macro = true

@@ -1,9 +1,10 @@
-#include <iostream>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <limits>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -22,6 +23,9 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509.h>
+#include <zlib.h>
+#include <brotli/decode.h>
+#include <zstd.h>
 
 namespace {
 
@@ -115,6 +119,201 @@ static std::string decode_chunked_body(const char* data, size_t len) {
         while (p < end && (*p == '\r' || *p == '\n')) p++;
     }
     return result;
+}
+
+static constexpr size_t ER_FETCH_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+static std::string extract_content_encoding(const std::string& headers_lower) {
+    size_t pos = 0;
+    while (pos < headers_lower.size()) {
+        size_t line_end = headers_lower.find('\n', pos);
+        if (line_end == std::string::npos) line_end = headers_lower.size();
+        size_t clean_end = line_end;
+        if (clean_end > pos && headers_lower[clean_end - 1] == '\r') {
+            clean_end--;
+        }
+        static const char kPrefix[] = "content-encoding:";
+        static constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+        if (clean_end - pos >= kPrefixLen &&
+            headers_lower.compare(pos, kPrefixLen, kPrefix) == 0) {
+            size_t val_start = pos + kPrefixLen;
+            while (val_start < clean_end && (headers_lower[val_start] == ' ' || headers_lower[val_start] == '\t')) {
+                val_start++;
+            }
+            size_t val_end = clean_end;
+            while (val_end > val_start && (headers_lower[val_end - 1] == ' ' || headers_lower[val_end - 1] == '\t')) {
+                val_end--;
+            }
+            return headers_lower.substr(val_start, val_end - val_start);
+        }
+        pos = line_end + 1;
+    }
+    return std::string();
+}
+
+static bool zlib_inflate_streaming(
+    const std::string& input,
+    int window_bits,
+    bool allow_multi_member,
+    std::string& out
+) {
+    if (input.empty()) return false;
+    z_stream zs{};
+    if (inflateInit2(&zs, window_bits) != Z_OK) {
+        return false;
+    }
+
+    out.clear();
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(input.data());
+    size_t offset = 0;
+    bool ok = true;
+    bool member_ended = false;
+    uint8_t chunk[16384];
+    constexpr size_t kMaxStep = static_cast<size_t>(std::numeric_limits<uInt>::max());
+
+    while (offset < input.size()) {
+        size_t step = std::min(input.size() - offset, kMaxStep);
+        if (member_ended) {
+            if (!allow_multi_member || inflateReset(&zs) != Z_OK) {
+                ok = false;
+                break;
+            }
+            member_ended = false;
+        }
+
+        zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(raw + offset));
+        zs.avail_in = static_cast<uInt>(step);
+        offset += step;
+
+        while (true) {
+            zs.next_out = chunk;
+            zs.avail_out = static_cast<uInt>(sizeof(chunk));
+            int rc = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = sizeof(chunk) - static_cast<size_t>(zs.avail_out);
+            if (produced > ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size()) {
+                ok = false;
+                break;
+            }
+            if (produced > 0) {
+                out.append(reinterpret_cast<const char*>(chunk), produced);
+            }
+
+            if (rc == Z_STREAM_END) {
+                member_ended = true;
+                if (zs.avail_in > 0) {
+                    if (!allow_multi_member || inflateReset(&zs) != Z_OK) {
+                        ok = false;
+                        break;
+                    }
+                    member_ended = false;
+                    continue;
+                }
+                break;
+            }
+            if (rc == Z_DATA_ERROR || rc == Z_MEM_ERROR || rc == Z_STREAM_ERROR ||
+                rc == Z_VERSION_ERROR || rc == Z_NEED_DICT) {
+                ok = false;
+                break;
+            }
+            if (rc == Z_BUF_ERROR && zs.avail_in == 0 && produced == 0) {
+                break;
+            }
+            if (zs.avail_out > 0 && zs.avail_in == 0) {
+                break;
+            }
+        }
+
+        if (!ok) {
+            break;
+        }
+    }
+
+    inflateEnd(&zs);
+    return ok && member_ended;
+}
+
+static bool decompress_gzip_body(const std::string& input, std::string& out) {
+    return zlib_inflate_streaming(input, 15 + 16, true, out);
+}
+
+static bool decompress_deflate_body(const std::string& input, std::string& out) {
+    if (zlib_inflate_streaming(input, 15, false, out)) {
+        return true;
+    }
+    out.clear();
+    return zlib_inflate_streaming(input, -15, false, out);
+}
+
+static bool decompress_brotli_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    BrotliDecoderState* state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
+    if (!state) return false;
+
+    out.clear();
+    size_t avail_in = input.size();
+    const uint8_t* next_in = reinterpret_cast<const uint8_t*>(input.data());
+    uint8_t chunk[16384];
+    bool ok = false;
+    while (true) {
+        size_t avail_out = sizeof(chunk);
+        uint8_t* next_out = chunk;
+        BrotliDecoderResult res = BrotliDecoderDecompressStream(
+            state, &avail_in, &next_in, &avail_out, &next_out, nullptr);
+        size_t produced = sizeof(chunk) - avail_out;
+        if (out.size() + produced > ER_FETCH_MAX_DECOMPRESSED_BYTES) {
+            ok = false;
+            break;
+        }
+        out.append(reinterpret_cast<const char*>(chunk), produced);
+        if (res == BROTLI_DECODER_RESULT_SUCCESS) {
+            ok = true;
+            break;
+        }
+        if (res != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT) {
+            ok = false;
+            break;
+        }
+    }
+    BrotliDecoderDestroyInstance(state);
+    return ok;
+}
+
+static bool decompress_zstd_body(const std::string& input, std::string& out) {
+    if (input.empty()) return false;
+    ZSTD_DStream* dstream = ZSTD_createDStream();
+    if (!dstream) return false;
+
+    out.clear();
+    ZSTD_inBuffer in_buf{ input.data(), input.size(), 0 };
+    std::vector<uint8_t> chunk(std::max<size_t>(ZSTD_DStreamOutSize(), 16384));
+    size_t last_ret = 1;
+    bool ok = true;
+
+    while (in_buf.pos < in_buf.size || last_ret > 0) {
+        size_t remaining_budget = ER_FETCH_MAX_DECOMPRESSED_BYTES - out.size();
+        size_t cap = remaining_budget > 0 ? std::min(chunk.size(), remaining_budget) : 1;
+        ZSTD_outBuffer out_buf{ chunk.data(), cap, 0 };
+        size_t rc = ZSTD_decompressStream(dstream, &out_buf, &in_buf);
+        if (ZSTD_isError(rc)) {
+            ok = false;
+            break;
+        }
+        if (out_buf.pos > 0) {
+            if (out_buf.pos > remaining_budget) {
+                ok = false;
+                break;
+            }
+            out.append(reinterpret_cast<const char*>(chunk.data()), out_buf.pos);
+        }
+        last_ret = rc;
+        if (in_buf.pos == in_buf.size && out_buf.pos == 0 && last_ret > 0) {
+            ok = false;
+            break;
+        }
+    }
+
+    ZSTD_freeDStream(dstream);
+    return ok && last_ret == 0;
 }
 
 } // namespace
@@ -233,6 +432,7 @@ int er_fetch(
                         + "Host: " + host + "\r\n"
                         + "User-Agent: Eronom/0.9.4\r\n"
                         + "Accept: */*\r\n"
+                        + "Accept-Encoding: gzip, deflate, br, zstd\r\n"
                         + "Connection: close\r\n\r\n";
 
         if (is_ssl) {
@@ -312,6 +512,33 @@ int er_fetch(
             final_body = decode_chunked_body(body_start, body_len);
         } else {
             final_body.assign(body_start, body_len);
+        }
+
+        std::string content_encoding = extract_content_encoding(headers_lower);
+        if (!content_encoding.empty() && content_encoding != "identity" && content_encoding != "none") {
+            std::string decoded_body;
+            bool ok = false;
+            if (content_encoding == "gzip" || content_encoding == "x-gzip") {
+                ok = decompress_gzip_body(final_body, decoded_body);
+            } else if (content_encoding == "deflate") {
+                ok = decompress_deflate_body(final_body, decoded_body);
+            } else if (content_encoding == "br") {
+                ok = decompress_brotli_body(final_body, decoded_body);
+            } else if (content_encoding == "zstd") {
+                ok = decompress_zstd_body(final_body, decoded_body);
+            } else {
+                ok = true;
+            }
+            if (!ok) {
+                std::string err = "Failed to decode " + content_encoding + " response body";
+                *out_err = strdup(err.c_str());
+                return -1;
+            }
+            if (content_encoding == "gzip" || content_encoding == "x-gzip"
+                || content_encoding == "deflate" || content_encoding == "br"
+                || content_encoding == "zstd") {
+                final_body.swap(decoded_body);
+            }
         }
 
         char* ret_buf = (char*)malloc(final_body.size() + 1);

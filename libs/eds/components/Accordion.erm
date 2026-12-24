@@ -1,0 +1,74 @@
+export function Accordion(props) {
+  const open = useState(false);
+  const id = props.id || anchorId;
+
+  const style = useStyle({
+    root: {
+      border: "1px solid var(--eds-border-subtle, #e4e4e7)",
+      borderRadius: "var(--eds-radius-md, 8px)",
+      backgroundColor: "var(--eds-bg-card, #fafafa)",
+      overflow: "hidden"
+    },
+    heading: {
+      margin: "0"
+    },
+    trigger: {
+      width: "100%",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: "12px 16px",
+      background: "transparent",
+      border: "none",
+      color: "var(--eds-text-primary, #09090b)",
+      fontWeight: "600",
+      fontSize: "0.95rem",
+      cursor: "pointer",
+      textAlign: "left"
+    },
+    panel: {
+      padding: "0 16px 14px 16px",
+      color: "var(--eds-text-secondary, #52525b)",
+      fontSize: "0.9rem"
+    }
+  });
+
+  const toggleAccordion = () => { open = !open; };
+
+  onMount(() => {
+    bindAccordion({
+      root: id + "-root",
+      triggers: [id + "-trigger"],
+      panels: [id + "-panel"],
+      isOpenItem: () => open
+    });
+  });
+
+  <div id="{id}-root" class={style.root}>
+    <h3 class={style.heading}>
+      <button
+        id="{id}-trigger"
+        type="button"
+        class={style.trigger}
+        aria-expanded={open}
+        aria-controls="{id}-panel"
+        on:click={toggleAccordion}
+      >
+        <span>{props.title || "Section"}</span>
+        <span aria-hidden="true">{open ? "-" : "+"}</span>
+      </button>
+    </h3>
+    <div
+      id="{id}-panel"
+      class={style.panel}
+      role="region"
+      aria-labelledby="{id}-trigger"
+      hidden={!open}
+    >
+      <slot />
+    </div>
+  </div>
+}
+<style>
+[hidden] { display: none !important; }
+</style>

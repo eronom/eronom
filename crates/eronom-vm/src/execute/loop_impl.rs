@@ -1,4 +1,3 @@
-use std::rc::Rc;
 use crate::vm::value::Value;
 use crate::vm::bytecode::{Function, OpCode};
 use crate::vm::gc::{gc_allocate, get_pooled_vec, GcData, GcObject};
@@ -67,6 +66,8 @@ impl VM {
 
                         if let Some(handler) = curr_func.chunk.find_handler(curr_ip).cloned() {
                             while self.frames.len() > frame_idx + 1 {
+                                let popped_depth = self.frames.len();
+                                self.free_raw_stack_for_depth(popped_depth);
                                 self.frames.pop();
                             }
                             frame_ptr = {
@@ -86,6 +87,8 @@ impl VM {
                             break;
                         } else {
                             if self.frames.len() > target_depth + 1 {
+                                let popped_depth = self.frames.len();
+                                self.free_raw_stack_for_depth(popped_depth);
                                 self.frames.pop();
                                 if !self.frames.is_empty() {
                                     frame_ptr = {
@@ -192,9 +195,13 @@ impl VM {
                     OpCode::DefineGlobal => {
                         let name_val = *constants_ptr.add(instruction.operand as usize);
                         let name_str = name_val.as_str().unwrap_or("");
-                        let name: Rc<str> = Rc::from(name_str);
                         let val = *frame_slots.add(instruction.ra as usize);
-                        self.globals.insert(name, val);
+                        if let Some(entry) = self.globals.get_mut(name_str) {
+                            *entry = val;
+                        } else {
+                            self.globals.insert(Box::from(name_str), val);
+                        }
+                        self.globals_version = self.globals_version.wrapping_add(1);
                     }
                     OpCode::GetGlobal => {
                         let name_val = *constants_ptr.add(instruction.operand as usize);
@@ -212,6 +219,7 @@ impl VM {
                         match self.globals.get_mut(name) {
                             Some(entry) => {
                                 *entry = val;
+                                self.globals_version = self.globals_version.wrapping_add(1);
                             }
                             None => {
                                 return Err(format_undeclared_var_error(name));
@@ -334,6 +342,9 @@ impl VM {
                                 reload_stack!();
                                 ip = code_ptr.add(frame.ip);
                             }
+                            CallOpOutcome::Throw(thrown) => {
+                                handle_exception!(thrown);
+                            }
                         }
                     }
                     OpCode::Await => {
@@ -395,9 +406,11 @@ impl VM {
                         self.close_upvalues(slot);
                     }
                     OpCode::Return => {
-                        let result = *frame_slots.add(instruction.ra as usize);
+                        let raw_res = *frame_slots.add(instruction.ra as usize);
                         let caller_dest_reg = frame.dest_reg;
+                        let callee_depth = self.frames.len();
 
+                        let result = self.finalize_raw_frame_return(func, raw_res, callee_depth);
                         self.close_upvalues(frame.slots_offset);
 
                         self.frames.pop();
@@ -422,6 +435,104 @@ impl VM {
                     OpCode::Throw => {
                         let thrown = *frame_slots.add(instruction.ra as usize);
                         handle_exception!(thrown);
+                    }
+                    OpCode::StackAlloc => {
+                        let val = self.raw_stack_alloc(
+                            instruction.operand as usize,
+                            instruction.rb as usize,
+                        );
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawAlloc => {
+                        let count_val = *frame_slots.add(instruction.rb as usize);
+                        let val = Self::raw_alloc_op(
+                            count_val,
+                            instruction.operand as usize,
+                            (instruction.rc & 1) != 0,
+                        )?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawFree => {
+                        let ptr_val = *frame_slots.add(instruction.ra as usize);
+                        Self::raw_free_op(ptr_val)?;
+                    }
+                    OpCode::RawLoad => {
+                        let meta = func.chunk.raw_ops[instruction.operand as usize];
+                        let base_val = *frame_slots.add(instruction.rb as usize);
+                        let idx_val = if meta.has_index {
+                            *frame_slots.add(instruction.rc as usize)
+                        } else {
+                            Value::null()
+                        };
+                        let val = self.raw_load_op(meta, base_val, idx_val)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawStore => {
+                        let meta = func.chunk.raw_ops[instruction.operand as usize];
+                        let base_val = *frame_slots.add(instruction.ra as usize);
+                        let store_val = *frame_slots.add(instruction.rb as usize);
+                        let idx_val = if meta.has_index {
+                            *frame_slots.add(instruction.rc as usize)
+                        } else {
+                            Value::null()
+                        };
+                        self.raw_store_op(meta, base_val, store_val, idx_val)?;
+                    }
+                    OpCode::RawPtrAdd => {
+                        let base_val = *frame_slots.add(instruction.rb as usize);
+                        let idx_val = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_ptr_add_op(
+                            base_val,
+                            idx_val,
+                            instruction.operand as usize,
+                        )?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawMemCopy => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let src_or_val = *frame_slots.add(instruction.rb as usize);
+                        let bytes_val = *frame_slots.add(instruction.rc as usize);
+                        Self::raw_memcpy_op(
+                            dst_val,
+                            src_or_val,
+                            bytes_val,
+                            instruction.operand,
+                        )?;
+                    }
+                    OpCode::RawRealloc => {
+                        let old_val = *frame_slots.add(instruction.rb as usize);
+                        let count_val = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_realloc_op(
+                            old_val,
+                            count_val,
+                            instruction.operand as usize,
+                        )?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawStrOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_str_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawArenaOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_arena_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawFixedBufOp => {
+                        let dst_val = *frame_slots.add(instruction.ra as usize);
+                        let arg0 = *frame_slots.add(instruction.rb as usize);
+                        let arg1 = *frame_slots.add(instruction.rc as usize);
+                        let val = Self::raw_fb_op(instruction.operand, dst_val, arg0, arg1)?;
+                        *frame_slots.add(instruction.ra as usize) = val;
+                    }
+                    OpCode::RawDebugOp => {
+                        let val = Self::raw_debug_op(instruction.operand);
+                        *frame_slots.add(instruction.ra as usize) = val;
                     }
                     _ => {}
                 }

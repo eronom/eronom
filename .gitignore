@@ -11,14 +11,10 @@ target/
 *.so
 *.dylib
 *.dll
-*.mir
-temp_compiled.mir
 **/eronom
 **/eronom-runner
 **/eronom-cranelift
-**/eronom-mir
 bench-cranelift
-bench-mir
 !crates/**
 
 # Logs & Test Scratch Artifacts
@@ -54,8 +50,6 @@ servernew/
 fib.js
 fibcranelift
 servercranelift
-mirfib
-mirserver*
 hello*.er
 clean_code.md
 eronom_native_architecture_plan.md

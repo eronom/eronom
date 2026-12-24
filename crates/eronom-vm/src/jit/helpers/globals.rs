@@ -1,4 +1,3 @@
-use std::rc::Rc;
 use std::time::Instant;
 use fnv::FnvHashMap;
 use crate::vm::execute::{VM, format_undeclared_var_error};
@@ -27,15 +26,43 @@ pub fn reset_global_ic() {
 pub extern "C" fn er_jit_define_global(vm: *mut VM, name_val: Value, val: Value) -> i64 {
     unsafe {
         let name_str = name_val.as_str().unwrap_or("");
-        let name: Rc<str> = Rc::from(name_str);
         let key = name_val.0;
         let slot = (key ^ (key >> 6)) as usize & 63;
         let ic = &mut (*GLOBAL_IC.with(|c| c.get()))[slot];
         ic.vm = vm;
         ic.key = key;
         ic.val = val;
-        (*vm).globals.insert(name, val);
+        if let Some(entry) = (*vm).globals.get_mut(name_str) {
+            *entry = val;
+        } else {
+            (*vm).globals.insert(Box::from(name_str), val);
+        }
+        (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_get_global_ic(
+    vm: *mut VM,
+    name_val: Value,
+    cell_ptr: *mut crate::jit::feedback::GlobalIcCell,
+) -> Value {
+    unsafe {
+        let name = name_val.as_str().unwrap_or("");
+        if let Some(&val) = (*vm).globals.get(name) {
+            if !cell_ptr.is_null() {
+                let cell = &mut *cell_ptr;
+                cell.vm_ptr = vm as usize;
+                cell.version = (*vm).globals_version;
+                cell.value = val.0;
+            }
+            val
+        } else {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(format!("Undefined variable '{}'", name));
+            Value::null()
+        }
     }
 }
 
@@ -75,6 +102,7 @@ pub extern "C" fn er_jit_set_global(vm: *mut VM, val: Value, name_val: Value) ->
                 ic.key = key;
                 ic.val = val;
                 *entry = val;
+                (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
                 0
             }
             None => {
@@ -107,7 +135,7 @@ pub extern "C" fn er_jit_make_array(_vm: *mut VM, start_reg: *const Value, count
 #[unsafe(no_mangle)]
 pub extern "C" fn er_jit_define_struct(vm: *mut VM, name_val: Value, fields_val: Value, methods_val: Value) -> i64 {
     unsafe {
-        let name_rc: Rc<str> = Rc::from(name_val.as_str().unwrap_or(""));
+        let name_str = name_val.as_str().unwrap_or("");
         let fields_vec = match &(*fields_val.as_gc_ptr()).data {
             GcData::Array(arr) => arr,
             _ => return -1,
@@ -128,14 +156,15 @@ pub extern "C" fn er_jit_define_struct(vm: *mut VM, name_val: Value, fields_val:
             }
         }
         
-        let descriptor = std::rc::Rc::new(crate::vm::gc::StructDescriptor::new(
-            name_rc.clone(),
+        let descriptor = crate::vm::shape::alloc_shape_descriptor(crate::vm::gc::StructDescriptor::new(
+            name_str,
             field_indices,
             methods,
         ));
-        (*vm).shapes.structs.insert(name_rc.clone(), descriptor.clone());
+        (*vm).shapes.structs.insert(Box::from(name_str), descriptor);
         let ptr = gc_allocate(GcData::StructConstructor(descriptor));
-        (*vm).globals.insert(name_rc, Value::object(ptr));
+        (*vm).globals.insert(Box::from(name_str), Value::object(ptr));
+        (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
         0
     }
 }
@@ -160,30 +189,22 @@ pub extern "C" fn er_jit_make_object(vm: *mut VM, start_reg: *const Value, count
             }
             let keys = [k0, k1];
             if let Some((desc, offsets)) = (*vm).find_matching_struct_cached(&keys) {
-                let mut fields = crate::vm::gc::get_pooled_vec(2);
-                fields.clear();
-                if offsets[0] == 0 {
-                    fields.push(v0);
-                    fields.push(v1);
+                let fields = if offsets[0] == 0 {
+                    crate::vm::gc::StructFields::from_pair(v0, v1)
                 } else {
-                    fields.push(v1);
-                    fields.push(v0);
-                }
+                    crate::vm::gc::StructFields::from_pair(v1, v0)
+                };
                 gc_allocate(GcData::Struct(crate::vm::gc::GcStruct {
                     descriptor: desc,
                     fields,
                 }))
             } else {
                 let (desc, offsets) = crate::vm::shape::get_or_create_anonymous_shape_2(k0, k1);
-                let mut fields = crate::vm::gc::get_pooled_vec(2);
-                fields.clear();
-                if offsets[0] == 0 {
-                    fields.push(v0);
-                    fields.push(v1);
+                let fields = if offsets[0] == 0 {
+                    crate::vm::gc::StructFields::from_pair(v0, v1)
                 } else {
-                    fields.push(v1);
-                    fields.push(v0);
-                }
+                    crate::vm::gc::StructFields::from_pair(v1, v0)
+                };
                 gc_allocate(GcData::Struct(crate::vm::gc::GcStruct {
                     descriptor: desc,
                     fields,
@@ -205,13 +226,9 @@ pub extern "C" fn er_jit_make_object(vm: *mut VM, start_reg: *const Value, count
             }
 
             if let Some((desc, offsets)) = (*vm).find_matching_struct_cached(&keys[..count_usize]) {
-                let mut fields = crate::vm::gc::get_pooled_vec(count_usize);
-                fields.clear();
-                fields.resize(count_usize, Value::null());
+                let mut fields = crate::vm::gc::StructFields::with_len_null(count_usize);
                 for i in 0..count_usize {
-                    let val = values[i];
-                    let idx = offsets[i];
-                    fields[idx] = val;
+                    fields[offsets[i]] = values[i];
                 }
                 gc_allocate(GcData::Struct(crate::vm::gc::GcStruct {
                     descriptor: desc,
@@ -219,9 +236,7 @@ pub extern "C" fn er_jit_make_object(vm: *mut VM, start_reg: *const Value, count
                 }))
             } else {
                 let (desc, offsets) = crate::vm::shape::get_or_create_anonymous_shape(&keys[..count_usize]);
-                let mut fields = crate::vm::gc::get_pooled_vec(count_usize);
-                fields.clear();
-                fields.resize(count_usize, Value::null());
+                let mut fields = crate::vm::gc::StructFields::with_len_null(count_usize);
                 for i in 0..count_usize {
                     fields[offsets[i]] = values[i];
                 }
@@ -246,12 +261,9 @@ pub extern "C" fn er_jit_make_object(vm: *mut VM, start_reg: *const Value, count
             }
 
             if let Some((desc, offsets)) = (*vm).find_matching_struct_cached(&keys) {
-                let mut fields = crate::vm::gc::get_pooled_vec(keys.len());
-                fields.resize(keys.len(), Value::null());
+                let mut fields = crate::vm::gc::StructFields::with_len_null(keys.len());
                 for i in 0..count_usize {
-                    let val = values[i];
-                    let idx = offsets[i];
-                    fields[idx] = val;
+                    fields[offsets[i]] = values[i];
                 }
                 gc_allocate(GcData::Struct(crate::vm::gc::GcStruct {
                     descriptor: desc,
@@ -259,8 +271,7 @@ pub extern "C" fn er_jit_make_object(vm: *mut VM, start_reg: *const Value, count
                 }))
             } else {
                 let (desc, offsets) = crate::vm::shape::get_or_create_anonymous_shape(&keys);
-                let mut fields = crate::vm::gc::get_pooled_vec(keys.len());
-                fields.resize(keys.len(), Value::null());
+                let mut fields = crate::vm::gc::StructFields::with_len_null(keys.len());
                 for i in 0..count_usize {
                     fields[offsets[i]] = values[i];
                 }

@@ -8,6 +8,8 @@ use super::http_detect::{find_listen_port, has_http_import};
 pub struct GcGuard;
 impl Drop for GcGuard {
     fn drop(&mut self) {
+        backend::er_http::set_override_listen_port(None);
+        backend::er_http::set_production_mode(false);
         backend::gc_free_all();
         jit::reset_jit_state();
     }
@@ -15,6 +17,10 @@ impl Drop for GcGuard {
 
 pub fn run_file(path: &str) -> anyhow::Result<()> {
     jit::init_jit_hooks();
+    eronom_core::debug_alloc::init_from_env();
+    if eronom_core::debug_alloc::is_enabled() {
+        eronom_core::debug_alloc::reset();
+    }
     let _guard = GcGuard;
     let path_buf = std::path::PathBuf::from(path);
     if !path_buf.exists() {
@@ -35,14 +41,15 @@ pub fn run_file(path: &str) -> anyhow::Result<()> {
         anyhow::bail!("{}", err_msg);
     }
 
+    let parsed_toml = std::path::Path::new(path)
+        .parent()
+        .and_then(backend::er_http::load_toml_for_dir);
+
     if has_http_import(&stmts) {
         let mut port = find_listen_port(&stmts);
         if port.is_none() {
-            port = std::path::Path::new(path)
-                .parent()
-                .map(|p| p.join("eronom.toml"))
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|c| toml::from_str::<toml::Value>(&c).ok())
+            port = parsed_toml
+                .as_ref()
                 .and_then(|v| v.get("server")?.get("port")?.as_integer())
                 .map(|p| p as i32);
         }
@@ -77,18 +84,13 @@ pub fn run_file(path: &str) -> anyhow::Result<()> {
     backend::er_http::register_eronom_file_api(&mut vm).unwrap();
     backend::std_fs::register_fs_natives(&mut vm);
     backend::std_path::register_path_natives(&mut vm);
+    backend::std_compress::register_compress_natives(&mut vm);
     backend::std_crypto::register_crypto_natives(&mut vm);
     backend::std_json::register_json_natives(&mut vm);
     backend::std_system::register_system_natives(&mut vm);
     backend::er_http::set_target_script_path(path);
-    if let Some(config_val) = std::path::Path::new(path)
-        .parent()
-        .map(|p| p.join("eronom.toml"))
-        .filter(|p| p.exists())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|c| toml::from_str::<toml::Value>(&c).ok())
-        .map(backend::er_http::toml_to_value)
-    {
+    if let Some(ref toml_val) = parsed_toml {
+        let config_val = backend::er_http::toml_to_value(toml_val);
         vm.register_global("config", config_val);
     }
 
@@ -113,6 +115,12 @@ pub fn run_file(path: &str) -> anyhow::Result<()> {
 
     if let Err(e) = vm.run_event_loop() {
         anyhow::bail!("VM Event loop error: {}", e);
+    }
+
+    if eronom_core::debug_alloc::is_enabled() {
+        if let Some(leak_report) = eronom_core::debug_alloc::format_leak_report() {
+            anyhow::bail!("{}", leak_report.trim_end());
+        }
     }
 
     backend::er_http::start_http_server_if_needed(&mut vm);

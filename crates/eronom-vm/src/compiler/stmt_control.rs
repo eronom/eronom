@@ -10,6 +10,8 @@ impl Compiler {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            outer_depth: self.scope_depth,
+            body_base_depth: self.scope_depth,
         });
 
         let cond_reg = self.next_reg;
@@ -35,6 +37,7 @@ impl Compiler {
     }
 
     pub(crate) fn compile_for(&mut self, var_name: &str, start: &Expr, end: &Expr, body: &Stmt) -> Result<(), String> {
+        let outer_depth = self.scope_depth;
         self.begin_scope();
         let var_reg = self.locals.len();
         self.compile_expr(start, var_reg)?;
@@ -80,6 +83,8 @@ impl Compiler {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            outer_depth,
+            body_base_depth: self.scope_depth,
         });
 
         let cond_reg = self.locals.len();
@@ -116,11 +121,12 @@ impl Compiler {
         for b_jump in loop_ctx.break_jumps {
             self.patch_jump_to(b_jump, end_ip);
         }
-        self.end_scope();
+        self.end_scope()?;
         Ok(())
     }
 
     pub(crate) fn compile_for_in(&mut self, var_name: &str, iterable: &Expr, body: &Stmt) -> Result<(), String> {
+        let outer_depth = self.scope_depth;
         self.begin_scope();
         let iter_reg = self.locals.len();
         self.compile_expr(iterable, iter_reg)?;
@@ -214,6 +220,8 @@ impl Compiler {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: false,
+            outer_depth,
+            body_base_depth: self.scope_depth,
         });
 
         let cond_reg = self.locals.len();
@@ -258,7 +266,7 @@ impl Compiler {
         for b_jump in loop_ctx.break_jumps {
             self.patch_jump_to(b_jump, end_ip);
         }
-        self.end_scope();
+        self.end_scope()?;
         Ok(())
     }
 
@@ -272,8 +280,11 @@ impl Compiler {
             return Err("try statement requires a 'catch' or 'finally' block".to_string());
         }
 
+        let prev_try_depth = self.try_unwind_depth;
+        self.try_unwind_depth = self.scope_depth;
         let try_start = self.current_chunk().code.len();
         self.compile_stmt(try_body)?;
+        self.try_unwind_depth = prev_try_depth;
         let try_exit_jump = self.emit_jump(OpCode::Jump, 0);
         let try_end = self.current_chunk().code.len();
 
@@ -300,7 +311,7 @@ impl Compiler {
             });
 
             self.compile_stmt(catch_body)?;
-            self.end_scope();
+            self.end_scope()?;
 
             catch_exit_jump = Some(self.emit_jump(OpCode::Jump, 0));
         } else if let Some(finally_b) = finally_body {
@@ -325,7 +336,7 @@ impl Compiler {
 
             self.compile_stmt(finally_b)?;
             self.current_chunk().write_instruction(OpCode::Throw, err_reg as u8, 0, 0, 0);
-            self.end_scope();
+            self.end_scope()?;
         }
 
         let normal_finally_start = self.current_chunk().code.len();
@@ -346,6 +357,7 @@ impl Compiler {
         cases: &[SwitchCase],
         default_body: &Option<Box<Stmt>>,
     ) -> Result<(), String> {
+        let outer_depth = self.scope_depth;
         self.begin_scope();
         let target_reg = self.locals.len();
         self.compile_expr(target_expr, target_reg)?;
@@ -361,6 +373,8 @@ impl Compiler {
             break_jumps: Vec::new(),
             continue_jumps: Vec::new(),
             is_switch: true,
+            outer_depth,
+            body_base_depth: self.scope_depth,
         });
 
         let mut end_jumps = Vec::new();
@@ -422,7 +436,7 @@ impl Compiler {
             self.patch_jump_to(bj, end_ip);
         }
 
-        self.end_scope();
+        self.end_scope()?;
         Ok(())
     }
 }

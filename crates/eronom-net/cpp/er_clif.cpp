@@ -1,5 +1,5 @@
 #include "App.h"
-#include <iostream>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <functional>
@@ -314,6 +314,31 @@ typedef int64_t (*ErClifFetchCallback)(void* req_ptr);
 
 static ErClifResponseToken* g_clif_token = nullptr;
 
+static std::string er_clif_status_line(int32_t status) {
+    switch (status) {
+        case 200: return "200 OK";
+        case 201: return "201 Created";
+        case 204: return "204 No Content";
+        case 301: return "301 Moved Permanently";
+        case 302: return "302 Found";
+        case 400: return "400 Bad Request";
+        case 404: return "404 Not Found";
+        case 500: return "500 Internal Server Error";
+        default: return std::to_string(status) + " OK";
+    }
+}
+
+static bool er_clif_is_content_length_key(std::string_view k) {
+    constexpr std::string_view target = "content-length";
+    if (k.size() != target.size()) return false;
+    for (size_t i = 0; i < target.size(); ++i) {
+        char ch = k[i];
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        if (ch != target[i]) return false;
+    }
+    return true;
+}
+
 void er_clif_respond(int32_t status, const char* content_type, const char* body, size_t body_len) {
     if (!g_clif_token) return;
     auto* token = g_clif_token;
@@ -325,16 +350,7 @@ void er_clif_respond(int32_t status, const char* content_type, const char* body,
     auto* res = token->res.load(std::memory_order_acquire);
     if (!res) return;
 
-    std::string status_str;
-    switch (status) {
-        case 200: status_str = "200 OK"; break;
-        case 201: status_str = "201 Created"; break;
-        case 204: status_str = "204 No Content"; break;
-        case 400: status_str = "400 Bad Request"; break;
-        case 404: status_str = "404 Not Found"; break;
-        case 500: status_str = "500 Internal Server Error"; break;
-        default: status_str = std::to_string(status) + " OK"; break;
-    }
+    std::string status_str = er_clif_status_line(status);
 
     res->writeStatus(status_str);
     if (content_type && std::strlen(content_type) > 0) {
@@ -390,9 +406,10 @@ void er_clif_serve(int32_t port, ErClifFetchCallback fetch_fn) {
 
     app.listen(port, [port](auto* listen_socket) {
         if (listen_socket) {
-            std::cout << "[HTTP] Server listening on http://localhost:" << port << std::endl;
+            std::printf("[HTTP] Server listening on http://localhost:%d\n", port);
+            std::fflush(stdout);
         } else {
-            std::cerr << "[HTTP] Failed to listen on port " << port << std::endl;
+            std::fprintf(stderr, "[HTTP] Failed to listen on port %d\n", port);
         }
     });
 
@@ -408,6 +425,208 @@ void er_clif_serve_config(int64_t config_val) {
     int64_t fetch_fn_val = er_clif_object_get_str(config_val, "fetch");
     ErClifFetchCallback fetch_fn = reinterpret_cast<ErClifFetchCallback>(fetch_fn_val);
     er_clif_serve(port, fetch_fn);
+}
+
+bool er_clif_aot_begin_stream(
+    void* token_ptr,
+    int32_t status,
+    const char* const* header_keys,
+    const size_t* header_key_lens,
+    const char* const* header_vals,
+    const size_t* header_val_lens,
+    size_t header_count
+) {
+    if (!token_ptr) return false;
+    auto* token = static_cast<ErClifResponseToken*>(token_ptr);
+    if (token->aborted.load(std::memory_order_acquire)) return false;
+    bool expected = false;
+    if (!token->responded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return false;
+    }
+    auto* res = token->res.load(std::memory_order_acquire);
+    if (!res) return false;
+
+    res->writeStatus(er_clif_status_line(status));
+    if (header_keys && header_key_lens && header_vals && header_val_lens) {
+        for (size_t i = 0; i < header_count; ++i) {
+            if (!header_keys[i] || !header_vals[i]) continue;
+            std::string_view k(header_keys[i], header_key_lens[i]);
+            if (er_clif_is_content_length_key(k)) continue;
+            res->writeHeader(k, std::string_view(header_vals[i], header_val_lens[i]));
+        }
+    }
+    return true;
+}
+
+bool er_clif_aot_write_chunk(void* token_ptr, const char* data, size_t data_len) {
+    if (!token_ptr) return false;
+    auto* token = static_cast<ErClifResponseToken*>(token_ptr);
+    if (token->aborted.load(std::memory_order_acquire)) return false;
+    if (data_len == 0) return true;
+    auto* res = token->res.load(std::memory_order_acquire);
+    if (!res) return false;
+    return res->write(std::string_view(data ? data : "", data_len));
+}
+
+bool er_clif_aot_end_stream(void* token_ptr, const char* data, size_t data_len) {
+    if (!token_ptr) return false;
+    auto* token = static_cast<ErClifResponseToken*>(token_ptr);
+    if (token->aborted.load(std::memory_order_acquire)) return false;
+    auto* res = token->res.load(std::memory_order_acquire);
+    if (!res) return false;
+    token->responded.store(true, std::memory_order_release);
+    res->end(std::string_view(data ? data : "", data ? data_len : 0));
+    return true;
+}
+
+typedef void (*ErAotHttpHandler)(
+    void* user_data,
+    void* res_token,
+    const char* method_ptr, size_t method_len,
+    const char* path_ptr, size_t path_len,
+    const char* url_ptr, size_t url_len,
+    const char* query_ptr, size_t query_len,
+    const char* headers_ptr, size_t headers_len,
+    const char* body_ptr, size_t body_len
+);
+
+void er_clif_aot_write_response(
+    void* token_ptr,
+    int32_t status,
+    const char* const* header_keys,
+    const size_t* header_key_lens,
+    const char* const* header_vals,
+    const size_t* header_val_lens,
+    size_t header_count,
+    const char* body,
+    size_t body_len
+) {
+    if (!token_ptr) return;
+    auto* token = static_cast<ErClifResponseToken*>(token_ptr);
+    if (!token->aborted.load(std::memory_order_acquire)) {
+        bool expected = false;
+        if (token->responded.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            auto* res = token->res.load(std::memory_order_acquire);
+            if (res) {
+                std::string status_str;
+                switch (status) {
+                    case 200: status_str = "200 OK"; break;
+                    case 201: status_str = "201 Created"; break;
+                    case 204: status_str = "204 No Content"; break;
+                    case 301: status_str = "301 Moved Permanently"; break;
+                    case 302: status_str = "302 Found"; break;
+                    case 400: status_str = "400 Bad Request"; break;
+                    case 401: status_str = "401 Unauthorized"; break;
+                    case 403: status_str = "403 Forbidden"; break;
+                    case 404: status_str = "404 Not Found"; break;
+                    case 500: status_str = "500 Internal Server Error"; break;
+                    default: status_str = std::to_string(status) + " OK"; break;
+                }
+                res->writeStatus(status_str);
+                for (size_t i = 0; i < header_count; ++i) {
+                    if (header_keys && header_key_lens && header_vals && header_val_lens &&
+                        header_keys[i] && header_vals[i]) {
+                        res->writeHeader(
+                            std::string_view(header_keys[i], header_key_lens[i]),
+                            std::string_view(header_vals[i], header_val_lens[i])
+                        );
+                    }
+                }
+                res->end(std::string_view(body ? body : "", body_len));
+            }
+        }
+    }
+    token->release();
+}
+
+void er_clif_aot_serve(int32_t port, ErAotHttpHandler handler, void* user_data) {
+    if (port <= 0) port = 3000;
+    auto app = uWS::App();
+
+    struct AotBodyCtx {
+        ErClifResponseToken* token;
+        std::string method;
+        std::string path;
+        std::string url;
+        std::string query;
+        std::string headers;
+        std::string body;
+    };
+
+    app.any("/*", [handler, user_data](auto* res, auto* req) {
+        auto* token = new ErClifResponseToken(res);
+        res->onAborted(ErClifAbortHandler(token));
+
+        std::string method(req->getCaseSensitiveMethod());
+        std::string path(req->getUrl());
+        std::string url(req->getFullUrl());
+        std::string query(req->getQuery());
+        std::string headers;
+        for (auto h : *req) {
+            headers.append(h.first.data(), h.first.size());
+            headers.push_back(':');
+            headers.append(h.second.data(), h.second.size());
+            headers.push_back('\n');
+        }
+
+        if (method == "GET" || method == "HEAD") {
+            if (handler) {
+                handler(
+                    user_data,
+                    token,
+                    method.data(), method.size(),
+                    path.data(), path.size(),
+                    url.data(), url.size(),
+                    query.data(), query.size(),
+                    headers.data(), headers.size(),
+                    nullptr, 0
+                );
+            } else {
+                er_clif_aot_write_response(token, 200, nullptr, nullptr, nullptr, nullptr, 0, "OK", 2);
+            }
+            return;
+        }
+
+        auto ctx = std::make_shared<AotBodyCtx>();
+        ctx->token = token;
+        ctx->method = std::move(method);
+        ctx->path = std::move(path);
+        ctx->url = std::move(url);
+        ctx->query = std::move(query);
+        ctx->headers = std::move(headers);
+
+        res->onData([ctx, handler, user_data](std::string_view chunk, bool isLast) {
+            if (ctx->token->aborted.load(std::memory_order_acquire)) return;
+            ctx->body.append(chunk.data(), chunk.size());
+            if (isLast) {
+                if (handler) {
+                    handler(
+                        user_data,
+                        ctx->token,
+                        ctx->method.data(), ctx->method.size(),
+                        ctx->path.data(), ctx->path.size(),
+                        ctx->url.data(), ctx->url.size(),
+                        ctx->query.data(), ctx->query.size(),
+                        ctx->headers.data(), ctx->headers.size(),
+                        ctx->body.data(), ctx->body.size()
+                    );
+                } else {
+                    er_clif_aot_write_response(ctx->token, 200, nullptr, nullptr, nullptr, nullptr, 0, "OK", 2);
+                }
+            }
+        });
+    });
+
+    app.listen(port, [port](auto* listen_socket) {
+        if (listen_socket) {
+            std::printf("[HTTP] Server listening on http://localhost:%d\n", port);
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "[HTTP] Failed to listen on port %d\n", port);
+        }
+    });
+
+    app.run();
 }
 
 } // extern "C"

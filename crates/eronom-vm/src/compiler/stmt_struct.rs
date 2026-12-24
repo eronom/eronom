@@ -21,7 +21,7 @@ impl Compiler {
         let name_val = Value::string_from_str(name);
         let name_idx = self.current_chunk().add_constant(name_val);
         
-        let mut field_names_vals = Vec::new();
+        let mut field_names_vals = crate::vm::gc::gc_vec_with_capacity(flat.fields.len());
         for (field_name, _) in &flat.fields {
             field_names_vals.push(Value::string_from_str(field_name.as_str()));
         }
@@ -38,11 +38,20 @@ impl Compiler {
             compiler.const_globals = self.const_globals.clone();
             compiler.structs = self.structs.clone();
             compiler.interfaces = self.interfaces.clone();
+            compiler.type_aliases = self.type_aliases.clone();
             compiler.global_types = self.global_types.clone();
+            compiler.aot_func_returns = self.aot_func_returns.clone();
             compiler.effects = self.effects.clone();
+            compiler.raw_structs = self.raw_structs.clone();
+            compiler.raw_struct_methods = self.raw_struct_methods.clone();
+            compiler.addr_taken_globals = self.addr_taken_globals.clone();
+            compiler.addr_taken_locals = super::raw_mem::collect_addr_taken_stmt_set(m_body);
             compiler.current_struct = Some(name.to_string());
             compiler.function.arity = method_params.len();
             compiler.function.is_async = false;
+            compiler.function.param_types = std::iter::once(Some(name.to_string()))
+                .chain(m_params.iter().map(|_| None))
+                .collect();
 
             let m_key = format!("{}.{}", name, m_name);
             let rung = self.effects.borrow().methods.get(&m_key).copied().unwrap_or_else(|| {
@@ -53,24 +62,34 @@ impl Compiler {
 
             compiler.next_reg = method_params.len();
             compiler.begin_scope();
-            for param in &method_params {
+            for (idx, param) in method_params.iter().enumerate() {
                 compiler.locals.push(Local {
                     name: param.clone(),
                     depth: compiler.scope_depth,
                     is_const: false,
                     loc: crate::frontend::SourceLocation::default(),
-                    ty: None,
+                    ty: if idx == 0 { Some(name.to_string()) } else { None },
                 });
             }
             compiler.compile_stmt(m_body)?;
+            compiler.end_scope()?;
             compiler.current_chunk().write_instruction(OpCode::LoadNull, 0, 0, 0, 0);
             compiler.current_chunk().write_instruction(OpCode::Return, 0, 0, 0, 0);
 
             let func = compiler.function;
+            if self.raw_structs.contains(name) {
+                self.raw_struct_methods
+                    .borrow_mut()
+                    .insert((name.to_string(), m_name.clone()), func);
+                continue;
+            }
             let func_ptr = gc_allocate(GcData::Function(Box::new(func)));
             let func_val = Value::function(func_ptr);
 
             methods_map.insert(crate::vm::value::MapKey(Value::string_from_str(m_name.as_str())), func_val);
+        }
+        if self.raw_structs.contains(name) {
+            return Ok(());
         }
         let methods_ptr = gc_allocate(GcData::Object(methods_map));
         let methods_val = Value::object(methods_ptr);

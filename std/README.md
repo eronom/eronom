@@ -12,6 +12,7 @@ The Eronom standard library provides built-in modules for HTTP networking, file 
 | **I/O** | `"std/io"` | File reading, writing, and structured concurrency | `file`, `write`, `Io` |
 | **Filesystem** | `"std/fs"` | Low-level filesystem operations | `readFile`, `writeFile`, `exists`, `remove` |
 | **Crypto** | `"std/crypto"` | Cryptographic hashing and HMAC algorithms | `sha256`, `hmac`, `randomBytes` |
+| **Compress** | `"std/compress"` | Native gzip, DEFLATE, zlib, Brotli, zstd, streaming, and checksums | `gzip`, `gunzipText`, `deflate`, `brotliCompress`, `zstdCompress`, `createZstdStream`, `crc32` |
 | **Tasks** | `"std/task"` | Structured concurrency and asynchronous tasks | `spawn`, `join`, `all` |
 | **Schedule** | `"std/schedule"` | Recurring timers, intervals, and schedules | `interval`, `timeout`, `cron` |
 | **Clock** | `"std/clock"` | Monotonic timestamps and date utilities | `now`, `elapsed`, `sleep` |

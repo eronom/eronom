@@ -1,5 +1,6 @@
 mod structs;
 mod types;
+mod raw_mem;
 mod await_handles;
 mod expr_call;
 mod expr_inc_dec;
@@ -14,14 +15,29 @@ pub use types::{get_expr_type, is_type_compatible, check_type};
 use crate::frontend::Stmt;
 use crate::vm::bytecode::{Chunk, Function, OpCode, UpvalueDescriptor};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferKind {
+    Always,
+    OnError,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeferEntry {
+    pub(crate) depth: usize,
+    pub(crate) kind: DeferKind,
+    pub(crate) stmt: Stmt,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct LoopContext {
     pub(crate) break_jumps: Vec<usize>,
     pub(crate) continue_jumps: Vec<usize>,
     pub(crate) is_switch: bool,
+    pub(crate) outer_depth: usize,
+    pub(crate) body_base_depth: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -46,12 +62,21 @@ pub struct Compiler {
     pub(crate) interfaces: HashMap<String, InterfaceInfo>,
     pub(crate) type_aliases: HashMap<String, crate::frontend::TypeNode>,
     pub(crate) global_types: HashMap<String, String>,
+    pub(crate) aot_func_returns: HashMap<String, String>,
     pub(crate) current_return_type: Option<String>,
     pub(crate) current_struct: Option<String>,
     pub(crate) concurrent_scopes: Vec<usize>,
     pub(crate) loop_stack: Vec<LoopContext>,
+    pub(crate) defer_stack: Vec<DeferEntry>,
+    pub(crate) try_unwind_depth: usize,
+    pub(crate) in_raw_block: bool,
     pub(crate) effects: Rc<RefCell<crate::frontend::FunctionEffects>>,
     pub(crate) current_binding_name: Option<String>,
+    pub(crate) raw_structs: Rc<HashSet<String>>,
+    pub(crate) raw_struct_methods: Rc<RefCell<HashMap<(String, String), Function>>>,
+    pub(crate) addr_taken_locals: HashSet<String>,
+    pub(crate) addr_taken_slots: HashSet<usize>,
+    pub(crate) addr_taken_globals: Rc<HashSet<String>>,
 }
 
 impl Default for Compiler {
@@ -75,12 +100,21 @@ impl Compiler {
             interfaces: HashMap::new(),
             type_aliases: HashMap::new(),
             global_types: HashMap::new(),
+            aot_func_returns: HashMap::new(),
             current_return_type: None,
             current_struct: None,
             concurrent_scopes: Vec::new(),
             loop_stack: Vec::new(),
+            defer_stack: Vec::new(),
+            try_unwind_depth: 0,
+            in_raw_block: false,
             effects: Rc::new(RefCell::new(crate::frontend::FunctionEffects::default())),
             current_binding_name: None,
+            raw_structs: Rc::new(HashSet::new()),
+            raw_struct_methods: Rc::new(RefCell::new(HashMap::new())),
+            addr_taken_locals: HashSet::new(),
+            addr_taken_slots: HashSet::new(),
+            addr_taken_globals: Rc::new(HashSet::new()),
         }
     }
 
@@ -108,11 +142,21 @@ impl Compiler {
         }
 
         self.structs = resolved;
+        for (s_name, flat) in &self.structs {
+            self.function
+                .struct_field_types
+                .insert(s_name.clone(), flat.fields.clone());
+        }
+        self.raw_structs = Rc::new(self.compute_raw_structs(stmts));
+        self.addr_taken_locals = raw_mem::collect_addr_taken_in_stmts(stmts);
+        self.addr_taken_globals = Rc::new(raw_mem::collect_addr_taken_globals(stmts));
         collect_interfaces(stmts, &mut self.interfaces);
 
         for stmt in stmts {
             self.compile_stmt(stmt)?;
         }
+        self.emit_end_scope_defers(0, false)?;
+        self.pop_defers_for_depth(0);
         self.current_chunk().write_instruction(OpCode::LoadNull, 0, 0, 0, 0);
         self.current_chunk().write_instruction(OpCode::Return, 0, 0, 0, 0);
         Ok(self.function)
@@ -122,8 +166,38 @@ impl Compiler {
         self.scope_depth += 1;
     }
 
-    pub(crate) fn end_scope(&mut self) {
-        self.scope_depth -= 1;
+    pub(crate) fn emit_end_scope_defers(&mut self, target_depth: usize, include_on_error: bool) -> Result<(), String> {
+        let mut entries: Vec<Stmt> = Vec::new();
+        for entry in self.defer_stack.iter().rev() {
+            if entry.depth == target_depth && (include_on_error || entry.kind == DeferKind::Always) {
+                entries.push(entry.stmt.clone());
+            }
+        }
+        for stmt in entries {
+            self.compile_stmt(&stmt)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_active_defers(&mut self, min_depth: usize, include_on_error: bool) -> Result<(), String> {
+        let mut entries: Vec<Stmt> = Vec::new();
+        for entry in self.defer_stack.iter().rev() {
+            if entry.depth >= min_depth && (include_on_error || entry.kind == DeferKind::Always) {
+                entries.push(entry.stmt.clone());
+            }
+        }
+        for stmt in entries {
+            self.compile_stmt(&stmt)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pop_defers_for_depth(&mut self, depth: usize) {
+        self.defer_stack.retain(|entry| entry.depth != depth);
+    }
+
+    pub(crate) fn pop_locals_for_depth(&mut self, depth: usize) {
+        self.scope_depth = depth.saturating_sub(1);
         while let Some(local) = self.locals.last() {
             if local.depth > self.scope_depth {
                 self.locals.pop();
@@ -131,6 +205,20 @@ impl Compiler {
                 break;
             }
         }
+    }
+
+    pub(crate) fn end_scope(&mut self) -> Result<(), String> {
+        let closing_depth = self.scope_depth;
+        self.emit_end_scope_defers(closing_depth, false)?;
+        self.pop_defers_for_depth(closing_depth);
+        self.pop_locals_for_depth(closing_depth);
+        Ok(())
+    }
+
+    pub(crate) fn end_scope_no_defer(&mut self) {
+        let closing_depth = self.scope_depth;
+        self.pop_defers_for_depth(closing_depth);
+        self.pop_locals_for_depth(closing_depth);
     }
 
     pub(crate) fn resolve_local(&self, name: &str) -> Option<usize> {

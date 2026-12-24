@@ -1,6 +1,6 @@
 // Semantic deserializer binding streaming JSON tokens directly to Eronom's GC heap.
 
-use crate::gc::{gc_alloc_string, gc_allocate, get_pooled_vec, intern_string, GcData, GcStruct};
+use crate::gc::{gc_alloc_string, gc_allocate, get_pooled_vec, intern_string, GcData, GcStruct, StructFields};
 use crate::shape::get_or_create_anonymous_shape;
 use crate::value::Value;
 use super::syntax::{JsonDecoder, Token};
@@ -30,7 +30,7 @@ pub fn parse_value<'a>(decoder: &mut JsonDecoder<'a>) -> Result<Value, &'static 
             Ok(Value::string(ptr))
         }
         Some(Token::BeginArray) => {
-            let mut elements: Vec<Value> = get_pooled_vec(4);
+            let mut elements = get_pooled_vec(4);
             if let Some(&Token::EndArray) = decoder.peek_token()? {
                 decoder.next_token()?; // consume ']'
                 let ptr = gc_allocate(GcData::Array(elements));
@@ -55,15 +55,15 @@ pub fn parse_value<'a>(decoder: &mut JsonDecoder<'a>) -> Result<Value, &'static 
             Ok(Value::array(ptr))
         }
         Some(Token::BeginObject) => {
-            let mut keys: Vec<Value> = get_pooled_vec(4);
-            let mut values: Vec<Value> = get_pooled_vec(4);
+            let mut keys = get_pooled_vec(4);
+            let mut values = get_pooled_vec(4);
 
             if let Some(&Token::EndObject) = decoder.peek_token()? {
                 decoder.next_token()?; // consume '}'
                 let (desc, _) = get_or_create_anonymous_shape(&[]);
                 let ptr = gc_allocate(GcData::Struct(GcStruct {
                     descriptor: desc,
-                    fields: get_pooled_vec(0),
+                    fields: StructFields::with_len_null(0),
                 }));
                 return Ok(Value::object(ptr));
             }
@@ -103,8 +103,7 @@ pub fn parse_value<'a>(decoder: &mut JsonDecoder<'a>) -> Result<Value, &'static 
 
             // Retrieve or create Shape descriptor from cached shapes
             let (desc, offsets) = get_or_create_anonymous_shape(&keys);
-            let mut fields = get_pooled_vec(keys.len());
-            fields.resize(keys.len(), Value::null());
+            let mut fields = StructFields::with_len_null(keys.len());
             for i in 0..keys.len() {
                 fields[offsets[i]] = values[i];
             }

@@ -1,11 +1,20 @@
 use super::{Compiler, Local};
-use crate::frontend::Expr;
+use crate::frontend::{Expr, TypeNode};
 use crate::vm::bytecode::OpCode;
 use crate::vm::gc::{gc_allocate, GcData};
 use crate::vm::value::Value;
 
 impl Compiler {
-    pub(crate) fn compile_call(&mut self, callee: &Expr, args: &[Expr], dest: usize) -> Result<(), String> {
+    pub(crate) fn compile_call(
+        &mut self,
+        callee: &Expr,
+        type_args: &[TypeNode],
+        args: &[Expr],
+        dest: usize,
+    ) -> Result<(), String> {
+        if self.try_compile_raw_call(callee, type_args, args, dest)? {
+            return Ok(());
+        }
         let mut compiled_super = false;
         if let Expr::Get(obj, name) = callee {
             if let Expr::Variable(var_name, _) = &**obj {
@@ -33,10 +42,18 @@ impl Compiler {
                                 compiler.interfaces = self.interfaces.clone();
                                 compiler.type_aliases = self.type_aliases.clone();
                                 compiler.global_types = self.global_types.clone();
+                                compiler.aot_func_returns = self.aot_func_returns.clone();
                                 compiler.effects = self.effects.clone();
-                                compiler.current_struct = Some(parent_name);
+                                compiler.raw_structs = self.raw_structs.clone();
+                                compiler.raw_struct_methods = self.raw_struct_methods.clone();
+                                compiler.addr_taken_globals = self.addr_taken_globals.clone();
+                                compiler.addr_taken_locals = super::raw_mem::collect_addr_taken_stmt_set(&m_body);
+                                compiler.current_struct = Some(parent_name.clone());
                                 compiler.function.arity = method_params.len();
                                 compiler.function.is_async = false;
+                                compiler.function.param_types = std::iter::once(Some(parent_name.clone()))
+                                    .chain(m_params.iter().map(|_| None))
+                                    .collect();
 
                                 let rung = crate::frontend::infer_stmt_effect(&m_body, &self.effects.borrow());
                                 compiler.function.is_pure = rung == crate::frontend::EffectRung::Pure;
@@ -44,13 +61,13 @@ impl Compiler {
 
                                 compiler.next_reg = method_params.len();
                                 compiler.begin_scope();
-                                for param in &method_params {
+                                for (idx, param) in method_params.iter().enumerate() {
                                     compiler.locals.push(Local {
                                         name: param.clone(),
                                         depth: compiler.scope_depth,
                                         is_const: false,
                                         loc: crate::frontend::SourceLocation::default(),
-                                        ty: None,
+                                        ty: if idx == 0 { Some(parent_name.clone()) } else { None },
                                     });
                                 }
                                 compiler.compile_stmt(&m_body)?;
@@ -104,10 +121,18 @@ impl Compiler {
         }
 
         if !compiled_super {
+            let is_print_call = matches!(
+                callee,
+                Expr::Variable(v, _) if v == "print" || v == "println"
+            );
             let temp_start = std::cmp::max(self.next_reg, dest);
             self.compile_expr(callee, temp_start)?;
             for (i, arg) in args.iter().enumerate() {
-                self.compile_expr(arg, temp_start + 1 + i)?;
+                if is_print_call {
+                    self.compile_print_arg_expr(arg, temp_start + 1 + i)?;
+                } else {
+                    self.compile_expr(arg, temp_start + 1 + i)?;
+                }
             }
             self.current_chunk().write_instruction(
                 OpCode::Call,

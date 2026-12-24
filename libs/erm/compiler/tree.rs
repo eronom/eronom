@@ -5,9 +5,17 @@ use crate::eval::{self, ErmEval};
 use super::utils::*;
 use super::css::{scope_css, scope_html};
 use super::transform::{preprocess_erm_template, transform_use_effect};
-use super::reactivity::parse_reactivity;
 use super::blocks::{find_last_for_block, find_last_if_block, find_tag_end, process_for_block_at, process_if_block_at, validate_template_directives};
-use super::components::{extract_local_components, resolve_custom_component, resolve_local_component, resolve_suspense_loading};
+use super::components::{
+    compile_slotted_children_with_options, extract_local_components,
+    resolve_custom_component_with_options, resolve_local_component_with_options,
+    resolve_suspense_loading_with_options,
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TreeProcessOptions {
+    pub preserve_server_directives: bool,
+}
 
 pub struct ProcessResult {
     pub html: String,
@@ -25,6 +33,59 @@ pub fn process_component_tree(
     if_counter: &mut usize,
     for_counter: &mut usize,
     state_var_sources: &mut HashMap<String, String>,
+) -> anyhow::Result<ProcessResult> {
+    process_component_tree_with_options(
+        file_path,
+        content,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        None,
+        TreeProcessOptions::default(),
+    )
+}
+
+pub fn process_component_tree_with_scope(
+    file_path: &str,
+    content: &str,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scope_id_override: Option<&str>,
+) -> anyhow::Result<ProcessResult> {
+    process_component_tree_with_options(
+        file_path,
+        content,
+        visited,
+        slot_html,
+        params,
+        if_counter,
+        for_counter,
+        state_var_sources,
+        scope_id_override,
+        TreeProcessOptions::default(),
+    )
+}
+
+/// Compiles an ERM component tree while controlling whether `@if` / `@for` blocks and server
+/// template expressions are evaluated eagerly or preserved for `.er` lowering.
+pub fn process_component_tree_with_options(
+    file_path: &str,
+    content: &str,
+    visited: &mut HashMap<String, String>,
+    slot_html: Option<&str>,
+    params: &HashMap<String, String>,
+    if_counter: &mut usize,
+    for_counter: &mut usize,
+    state_var_sources: &mut HashMap<String, String>,
+    scope_id_override: Option<&str>,
+    options: TreeProcessOptions,
 ) -> anyhow::Result<ProcessResult> {
     let local_components = extract_local_components(content);
     let preprocessed = preprocess_erm_template(content)?;
@@ -52,9 +113,13 @@ pub fn process_component_tree(
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
 
-    let mut hasher = FnvHasher::default();
-    hasher.write(content.as_bytes());
-    let scope_id = format!("data-e-{:x}", hasher.finish());
+    let scope_id = if let Some(override_id) = scope_id_override {
+        override_id.to_string()
+    } else {
+        let mut hasher = FnvHasher::default();
+        hasher.write(content.as_bytes());
+        format!("data-e-{:x}", hasher.finish())
+    };
 
     // 1. Initialize local ErmEval and parse parameters/scripts for SSR block evaluation
     let mut ev = ErmEval::new();
@@ -68,6 +133,7 @@ pub fn process_component_tree(
         ev.set(k, parsed.clone());
         params_map.insert(k.clone(), parsed);
     }
+    ev.set("props", eval::Value::Map(params_map.clone()));
     ev.set("__erm_params", eval::Value::Map(params_map));
 
     let mut temp_search = 0;
@@ -99,8 +165,8 @@ pub fn process_component_tree(
             let script_tag = &content[script_start..script_end + 9];
             let content_start = script_tag.find('>').unwrap_or(0) + 1;
             let script_content = &script_tag[content_start..script_tag.len() - 9];
-            for cap in get_re_state().captures_iter(script_content) {
-                let var_name = cap.get(1).unwrap().as_str().to_string();
+            for decl in scan_state_decls(script_content) {
+                let var_name = decl.var_name.to_string();
                 if !local_state_vars.contains(&var_name) {
                     local_state_vars.push(var_name.clone());
                 }
@@ -108,9 +174,11 @@ pub fn process_component_tree(
             }
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
-                if let Some(caps) = get_re_import_named().captures(line_trimmed) {
-                    let names_str = caps.get(1).unwrap().as_str();
-                    let comp_path_val = caps.get(2).unwrap().as_str().to_string();
+                if let Some((names_str, comp_path)) = parse_import_named(line_trimmed) {
+                    if is_erm_builtin_module_import(comp_path) {
+                        continue;
+                    }
+                    let comp_path_val = comp_path.to_string();
                     for name in names_str.split(',') {
                         let name = name.trim().to_string();
                         if !name.is_empty() && name.chars().next().map_or(false, |c| c.is_ascii_lowercase()) {
@@ -135,32 +203,36 @@ pub fn process_component_tree(
     // 3. Compile all blocks (new if syntax and new for syntax) from inside out
     let mut compiled_content = content.to_string();
     let mut block_logic = Vec::new();
-    loop {
-        let last_if = find_last_if_block(&compiled_content);
-        let last_for = find_last_for_block(&compiled_content);
-        match (last_if, last_for) {
-            (Some((if_idx, cond, body_start)), Some((for_idx, header, for_body_start))) => {
-                if if_idx > for_idx {
+    if !options.preserve_server_directives {
+        loop {
+            let last_if = find_last_if_block(&compiled_content);
+            let last_for = find_last_for_block(&compiled_content);
+            match (last_if, last_for) {
+                (Some((if_idx, cond, body_start)), Some((for_idx, header, for_body_start))) => {
+                    if if_idx > for_idx {
+                        process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
+                    } else {
+                        process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
+                    }
+                }
+                (Some((if_idx, cond, body_start)), None) => {
                     process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
-                } else {
+                }
+                (None, Some((for_idx, header, for_body_start))) => {
                     process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
                 }
+                (None, None) => break,
             }
-            (Some((if_idx, cond, body_start)), None) => {
-                process_if_block_at(if_idx, &mut compiled_content, if_counter, &mut block_logic, &local_state_vars, &mut ev, cond, body_start, &scope_id)?;
-            }
-            (None, Some((for_idx, header, for_body_start))) => {
-                process_for_block_at(for_idx, &mut compiled_content, for_counter, &mut block_logic, &local_state_vars, &mut ev, header, for_body_start, &scope_id)?;
-            }
-            (None, None) => break,
         }
     }
 
     let content = &compiled_content;
 
     let mut scripts = Vec::new();
+    let mut post_scripts = Vec::new();
     let mut styles = Vec::new();
     let mut state_vars = Vec::new();
+    let mut use_style_bindings = Vec::new();
 
     let mut component_imports = HashMap::new();
     let mut state_variable_imports = HashMap::new();
@@ -176,15 +248,14 @@ pub fn process_component_tree(
 
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
-                if let Some(caps) = get_re_import_default().captures(line_trimmed) {
-                    let comp_name = caps.get(1).unwrap().as_str().to_string();
-                    let comp_path_val = caps.get(2).unwrap().as_str().to_string();
+                if let Some((comp_name_s, comp_path_s)) = parse_import_default(line_trimmed) {
+                    let comp_name = comp_name_s.to_string();
+                    let comp_path_val = comp_path_s.to_string();
                     if comp_name.chars().next().map_or(false, |c| c.is_ascii_uppercase()) {
                         component_imports.insert(comp_name, comp_path_val);
                     }
-                } else if let Some(caps) = get_re_import_named().captures(line_trimmed) {
-                    let names_str = caps.get(1).unwrap().as_str();
-                    let comp_path_val = caps.get(2).unwrap().as_str().to_string();
+                } else if let Some((names_str, comp_path_s)) = parse_import_named(line_trimmed) {
+                    let comp_path_val = comp_path_s.to_string();
                     for name in names_str.split(',') {
                         let name = name.trim().to_string();
                         if !name.is_empty() {
@@ -224,17 +295,20 @@ pub fn process_component_tree(
             let content_start = script_tag.find('>').unwrap_or(0) + 1;
             let script_content = script_tag[content_start..script_tag.len() - 9].trim();
 
-            // Find state vars (useState, erm.init, and useFetch) in script
+            // Find state vars (useState, erm.init, useFetch, and useIndexedDB) in script
             find_state_variables(script_content, "useState(", &mut state_vars);
             find_state_variables(script_content, "erm.init(", &mut state_vars);
             find_state_variables(script_content, "useFetch(", &mut state_vars);
+            find_state_variables(script_content, "useIndexedDB(", &mut state_vars);
 
             // Also check imported variables that are lowercased (state imports)
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
-                if let Some(caps) = get_re_import_named().captures(line_trimmed) {
-                    let names_str = caps.get(1).unwrap().as_str();
-                    let comp_path_val = caps.get(2).unwrap().as_str().to_string();
+                if let Some((names_str, comp_path_s)) = parse_import_named(line_trimmed) {
+                    if is_erm_builtin_module_import(comp_path_s) {
+                        continue;
+                    }
+                    let comp_path_val = comp_path_s.to_string();
                     for name in names_str.split(',') {
                         let name = name.trim().to_string();
                         if !name.is_empty() && name.chars().next().map_or(false, |c| c.is_ascii_lowercase()) {
@@ -255,18 +329,21 @@ pub fn process_component_tree(
             let mut cleaned_script = String::new();
             for line in script_content.lines() {
                 let line_trimmed = line.trim();
-                if get_re_import_default().is_match(line_trimmed) || get_re_import_named().is_match(line_trimmed) {
+                if parse_import_default(line_trimmed).is_some() || parse_import_named(line_trimmed).is_some() {
                     continue;
                 }
-                let processed_line = get_re_export().replace(line, "$1");
+                let processed_line = strip_leading_export(line);
                 cleaned_script.push_str(&processed_line);
                 cleaned_script.push('\n');
             }
-            let (cleaned_script_use_style, use_style_css) = crate::compiler::css::extract_use_style(&cleaned_script, &scope_id);
-            for c in use_style_css {
+            let style_res = crate::compiler::css::extract_use_style_with_bindings(&cleaned_script, &scope_id);
+            for c in style_res.css {
                 styles.push(c);
             }
-            scripts.push(cleaned_script_use_style.trim().to_string());
+            use_style_bindings.extend(style_res.bindings);
+            if !style_res.script.trim().is_empty() {
+                scripts.push(style_res.script.trim().to_string());
+            }
             i += end + 9;
         } else if content[i..].starts_with("<style") {
             let end = match content[i..].find("</style>") {
@@ -331,8 +408,11 @@ pub fn process_component_tree(
 
                     // EDS compile-time primitives
                     let is_eds_primitive = eds_enabled && crate::compiler::eds::is_primitive(tag_name.as_str());
+                    let has_user_component_override = component_imports.contains_key(tag_name.as_str())
+                        || local_components.contains_key(tag_name.as_str())
+                        || super::components::find_custom_component_path(tag_name, &base_dir, &component_imports).is_some();
 
-                    if is_eds_primitive && !component_imports.contains_key(tag_name.as_str()) && !local_components.contains_key(tag_name.as_str()) {
+                    if is_eds_primitive && !has_user_component_override {
                         let is_self_closing = tag_content.ends_with('/') || parts.last().map_or(false, |p| p.ends_with('/'));
                         crate::compiler::eds::validate_tag(tag_name, &raw_attrs, file_path, line_num)?;
 
@@ -384,7 +464,7 @@ pub fn process_component_tree(
                         continue;
                     }
                     if tag_name == "Loading" || tag_name == "Suspense" {
-                        if let Some(next_i) = resolve_suspense_loading(
+                        if let Some(next_i) = resolve_suspense_loading_with_options(
                             tag_name,
                             tag_content,
                             content,
@@ -400,6 +480,7 @@ pub fn process_component_tree(
                             &mut styles,
                             &mut state_vars,
                             &mut html_buf,
+                            options,
                         )? {
                             i = next_i;
                             continue;
@@ -407,43 +488,80 @@ pub fn process_component_tree(
                     }
 
                     if !tag_name.is_empty() && tag_name.chars().next().unwrap().is_ascii_uppercase() {
+                        let mut next_cursor = i + tag_end + 1;
+                        let child_slot: Option<String> = if !is_self_closing_tag(tag_content) {
+                            if let Some((close_start, after_close)) = find_matching_close_tag(content, i + tag_end + 1, tag_name) {
+                                next_cursor = after_close;
+                                let children_raw = &content[i + tag_end + 1..close_start];
+                                if children_raw.trim().is_empty() {
+                                    Some(String::new())
+                                } else {
+                                    let compiled_slot = compile_slotted_children_with_options(
+                                        children_raw,
+                                        content,
+                                        file_path,
+                                        &scope_id,
+                                        visited,
+                                        slot_html,
+                                        params,
+                                        if_counter,
+                                        for_counter,
+                                        state_var_sources,
+                                        &mut post_scripts,
+                                        &mut styles,
+                                        &mut state_vars,
+                                        options,
+                                    )?;
+                                    Some(compiled_slot)
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
                         if let Some(local_comp) = local_components.get(tag_name.as_str()) {
-                            resolve_local_component(
+                            resolve_local_component_with_options(
                                 tag_name,
                                 tag_content,
                                 local_comp,
                                 file_path,
                                 visited,
+                                child_slot.as_deref(),
                                 params,
                                 if_counter,
                                 for_counter,
                                 state_var_sources,
-                                &mut scripts,
+                                &mut post_scripts,
                                 &mut styles,
                                 &mut state_vars,
                                 &mut html_buf,
+                                options,
                             )?;
-                            i += tag_end + 1;
+                            i = next_cursor;
                             continue;
                         }
 
-                        resolve_custom_component(
+                        resolve_custom_component_with_options(
                             tag_name,
                             tag_content,
                             &base_dir,
                             &component_imports,
                             i,
                             visited,
+                            child_slot.as_deref(),
                             params,
                             if_counter,
                             for_counter,
                             state_var_sources,
-                            &mut scripts,
+                            &mut post_scripts,
                             &mut styles,
                             &mut state_vars,
                             &mut html_buf,
+                            options,
                         )?;
-                        i += tag_end + 1;
+                        i = next_cursor;
                         continue;
                     }
                     if tag_name == "slot" {
@@ -467,6 +585,14 @@ pub fn process_component_tree(
             i += c.len_utf8();
         }
     }
+
+    crate::compiler::css::inline_use_style_in_html(&mut html_buf, &use_style_bindings);
+    crate::compiler::css::strip_unused_use_style_decls(
+        &mut scripts,
+        &block_logic,
+        &html_buf,
+        &use_style_bindings,
+    );
 
     // Transform scripts
     for s in scripts.iter_mut() {
@@ -502,11 +628,21 @@ pub fn process_component_tree(
         *s = transformed;
     }
 
+    let has_use_props = scripts.iter().any(|s| s.contains("useProps("));
+
     scripts.extend(block_logic);
+    scripts.extend(post_scripts);
 
     let mut bindings = Vec::new();
     let mut events = Vec::new();
-    let reactive_html = parse_reactivity(&html_buf, &mut bindings, &mut events, &state_vars)?;
+    let reactive_html = super::reactivity::parse_reactivity_with_mode(
+        &html_buf,
+        &mut bindings,
+        &mut events,
+        &state_vars,
+        has_use_props,
+        options.preserve_server_directives,
+    )?;
     let scoped_html = scope_html(&reactive_html, &scope_id)?;
 
     scripts.append(&mut bindings);
