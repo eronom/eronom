@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder};
+use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder, StackSlotData, StackSlotKind};
 use cranelift_codegen::settings::{self, Configurable, Flags};
 use cranelift_codegen::{isa, Context};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
@@ -26,8 +26,12 @@ use crate::vm::value::{
 };
 use crate::vm::value::Value;
 use crate::jit::feedback::{
-    alloc_prop_ic_slot, clear_all_feedback_slots, PROP_IC_ENTRY_FIELD_OFFSET,
-    PROP_IC_ENTRY_SHAPE_OFFSET, PROP_IC_ENTRY_STRIDE, PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
+    alloc_call_ic_slot, alloc_prop_ic_slot, clear_all_feedback_slots,
+    CALL_IC_ENTRY_ARITY_OFFSET, CALL_IC_ENTRY_CALLEE_OFFSET, CALL_IC_ENTRY_CONSTS_OFFSET,
+    CALL_IC_ENTRY_FLAGS_OFFSET, CALL_IC_ENTRY_JIT_OFFSET, CALL_IC_ENTRY_STRIDE,
+    CALL_IC_LEN_OFFSET, CALL_IC_WAYS_OFFSET,
+    PROP_IC_ENTRY_FIELD_OFFSET, PROP_IC_ENTRY_SHAPE_OFFSET, PROP_IC_ENTRY_STRIDE,
+    PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
 };
 
 pub type JitFn = unsafe extern "C" fn(
@@ -99,6 +103,7 @@ impl CraneliftJitEngine {
         sig.returns.push(AbiParam::new(types::I64));
 
         let func_id = self.module.declare_function(&func_name, Linkage::Export, &sig)?;
+        let jit_sig_ref_sig = sig.clone();
         self.ctx.func.signature = sig;
 
         let num_regs = calculate_num_regs(func);
@@ -114,6 +119,17 @@ impl CraneliftJitEngine {
             }
 
             let self_fref = self.module.declare_func_in_func(func_id, builder.func);
+            let jit_sig_ref = builder.import_signature(jit_sig_ref_sig);
+            let caller_slots_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let call_dest_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
 
             let call_helper = |b: &mut FunctionBuilder, name: &str, args: &[cranelift_codegen::ir::Value]| {
                 let f_ref = helper_refs[name];
@@ -132,7 +148,7 @@ impl CraneliftJitEngine {
 
             let params = builder.block_params(entry_block).to_vec();
             let vm_val = params[0];
-            let frame_slots_val = params[1];
+            let frame_slots_param = params[1];
             let _constants_ptr_val = params[2];
             let start_ip_val = params[3];
             let ip_out_val = params[4];
@@ -140,6 +156,10 @@ impl CraneliftJitEngine {
             let func_reg_out_val = params[6];
             let arg_count_out_val = params[7];
             let ret_val_out_val = params[8];
+
+            let frame_slots_var = builder.declare_var(types::I64);
+            builder.def_var(frame_slots_var, frame_slots_param);
+            builder.ins().stack_store(types::I64, frame_slots_param, caller_slots_slot, 0);
 
             let has_handlers = !func.chunk.handlers.is_empty();
             let reg_vars_for_err: std::cell::RefCell<Vec<cranelift_frontend::Variable>> =
@@ -159,9 +179,10 @@ impl CraneliftJitEngine {
 
                 b.switch_to_block(err_blk);
                 if has_handlers {
+                    let fs = b.use_var(frame_slots_var);
                     for (i, &rv) in reg_vars_for_err.borrow().iter().enumerate() {
                         let v = b.use_var(rv);
-                        b.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                        b.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                     }
                 }
                 let ip_c = b.ins().iconst(types::I64, err_pc as i64);
@@ -183,7 +204,7 @@ impl CraneliftJitEngine {
             for i in 0..num_regs {
                 if i < func.arity {
                     let offset = (i * 8) as i32;
-                    let arg_val = builder.ins().load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), frame_slots_val, offset);
+                    let arg_val = builder.ins().load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), frame_slots_param, offset);
                     builder.def_var(reg_vars[i], arg_val);
                 } else {
                     builder.def_var(reg_vars[i], null_const);
@@ -226,9 +247,10 @@ impl CraneliftJitEngine {
                 builder.ins().brif(is_zero, block_map[&0], &[], resume_block, &[]);
 
                 builder.switch_to_block(resume_block);
+                let fs_resume = builder.use_var(frame_slots_var);
                 for i in 0..num_regs {
                     let offset = (i * 8) as i32;
-                    let val = builder.ins().load(types::I64, MemFlags::new(), frame_slots_val, offset);
+                    let val = builder.ins().load(types::I64, MemFlags::new(), fs_resume, offset);
                     builder.def_var(reg_vars[i], val);
                 }
                 let mut switch = Switch::new();
@@ -768,9 +790,10 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(err_block);
                         if has_handlers {
+                            let fs = builder.use_var(frame_slots_var);
                             for i in 0..num_regs {
                                 let v = builder.use_var(reg_vars[i]);
-                                builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                                builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                             }
                         }
                         let ip_c = builder.ins().iconst(types::I64, pc as i64);
@@ -784,24 +807,26 @@ impl CraneliftJitEngine {
                     }
                     OpCode::MakeArray => {
                         let count = inst.operand as usize;
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..count {
                             let v = builder.use_var(reg_vars[rb + i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, ((rb + i) * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, ((rb + i) * 8) as i32);
                         }
                         let start_offset = builder.ins().iconst(types::I64, (rb * 8) as i64);
-                        let start_ptr = builder.ins().iadd(frame_slots_val, start_offset);
+                        let start_ptr = builder.ins().iadd(fs, start_offset);
                         let count_const = builder.ins().iconst(types::I64, count as i64);
                         let res = call_helper(&mut builder, "er_jit_make_array", &[vm_val, start_ptr, count_const]);
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::MakeObject => {
                         let count = inst.operand as usize;
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..(2 * count) {
                             let v = builder.use_var(reg_vars[rb + i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, ((rb + i) * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, ((rb + i) * 8) as i32);
                         }
                         let start_offset = builder.ins().iconst(types::I64, (rb * 8) as i64);
-                        let start_ptr = builder.ins().iadd(frame_slots_val, start_offset);
+                        let start_ptr = builder.ins().iadd(fs, start_offset);
                         let count_const = builder.ins().iconst(types::I64, count as i64);
                         let res = call_helper(&mut builder, "er_jit_make_object", &[vm_val, start_ptr, count_const]);
                         builder.def_var(reg_vars[ra], res);
@@ -1121,18 +1146,20 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_set_upvalue", &[vm_val, idx_val, val]);
                     }
                     OpCode::Closure => {
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
                         let raw_fn_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let res = call_helper(&mut builder, "er_jit_make_closure", &[vm_val, raw_fn_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::CloseUpvalue => {
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
                         let slot_val = builder.ins().iconst(types::I64, operand as i64);
                         call_helper(&mut builder, "er_jit_close_upvalues", &[vm_val, slot_val]);
@@ -1165,9 +1192,10 @@ impl CraneliftJitEngine {
                         builder.ins().brif(do_gc, gc_block, &[], block_map[&target], &[]);
 
                         builder.switch_to_block(gc_block);
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
                         let ip_c = builder.ins().iconst(types::I64, target as i64);
                         builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
@@ -1317,12 +1345,13 @@ impl CraneliftJitEngine {
                             builder.ins().brif(is_same_fn, self_call_block, &[], not_self_call_block, &[]);
 
                             builder.switch_to_block(self_call_block);
+                            let fs_self = builder.use_var(frame_slots_var);
                             for i in 0..operand {
                                 let arg_v = builder.use_var(reg_vars[rb + 1 + i]);
                                 let offset = ((rb + 1 + i) * 8) as i32;
-                                builder.ins().store(MemFlags::new(), arg_v, frame_slots_val, offset);
+                                builder.ins().store(MemFlags::new(), arg_v, fs_self, offset);
                             }
-                            let callee_slots = builder.ins().iadd_imm_s(frame_slots_val, ((rb + 1) * 8) as i64);
+                            let callee_slots = builder.ins().iadd_imm_s(fs_self, ((rb + 1) * 8) as i64);
                             let zero = builder.ins().iconst(types::I64, 0);
                             let call_inst = builder.ins().call(self_fref, &[
                                 vm_val,
@@ -1355,9 +1384,180 @@ impl CraneliftJitEngine {
                         }
 
                         builder.switch_to_block(not_self_call_block);
+                        let call_ic_addr = alloc_call_ic_slot() as usize as i64;
+                        let call_ic_ptr = builder.ins().iconst(types::I64, call_ic_addr);
+
+                        let fn_tag_c = builder.ins().iconst(types::I64, TAG_FUNCTION as i64);
+                        let is_fn_ic = builder.ins().icmp(IntCC::Equal, callee_tag, fn_tag_c);
+                        let check_ic_blk = builder.create_block();
+                        let leaf_hit_blk = builder.create_block();
+                        let fast_bridge_blk = builder.create_block();
+                        let yield_call_blk = builder.create_block();
+                        builder.ins().brif(is_fn_ic, check_ic_blk, &[], yield_call_blk, &[]);
+
+                        let ic_jit_var = builder.declare_var(types::I64);
+                        let ic_consts_var = builder.declare_var(types::I64);
+
+                        builder.switch_to_block(check_ic_blk);
+                        let ic_callee_ptr = builder.ins().band(callee, ptr_mask);
+                        let ic_len = builder.ins().load(types::I8, MemFlags::new(), call_ic_ptr, CALL_IC_LEN_OFFSET);
+                        for way in 0..4i32 {
+                            let way_off = CALL_IC_WAYS_OFFSET + way * CALL_IC_ENTRY_STRIDE;
+                            let next_blk = if way < 3 { builder.create_block() } else { fast_bridge_blk };
+                            let way_match_blk = builder.create_block();
+                            let has_way = builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, ic_len, way as i64);
+                            let cmp_blk = builder.create_block();
+                            builder.ins().brif(has_way, cmp_blk, &[], fast_bridge_blk, &[]);
+
+                            builder.switch_to_block(cmp_blk);
+                            let cached_callee = builder.ins().load(types::I64, MemFlags::new(), call_ic_ptr, way_off + CALL_IC_ENTRY_CALLEE_OFFSET);
+                            let matched_ptr = builder.ins().icmp(IntCC::Equal, ic_callee_ptr, cached_callee);
+                            builder.ins().brif(matched_ptr, way_match_blk, &[], next_blk, &[]);
+
+                            builder.switch_to_block(way_match_blk);
+                            let cached_flags = builder.ins().load(types::I32, MemFlags::new(), call_ic_ptr, way_off + CALL_IC_ENTRY_FLAGS_OFFSET);
+                            let is_leaf_bit = builder.ins().band_imm_u(cached_flags, 2);
+                            let is_leaf = builder.ins().icmp_imm_u(IntCC::NotEqual, is_leaf_bit, 0);
+                            let cached_arity = builder.ins().load(types::I32, MemFlags::new(), call_ic_ptr, way_off + CALL_IC_ENTRY_ARITY_OFFSET);
+                            let arity_ok = builder.ins().icmp_imm_u(IntCC::Equal, cached_arity, operand as i64);
+                            let can_leaf = builder.ins().band(is_leaf, arity_ok);
+                            let load_leaf_blk = builder.create_block();
+                            builder.ins().brif(can_leaf, load_leaf_blk, &[], fast_bridge_blk, &[]);
+
+                            builder.switch_to_block(load_leaf_blk);
+                            let j_ptr = builder.ins().load(types::I64, MemFlags::new(), call_ic_ptr, way_off + CALL_IC_ENTRY_JIT_OFFSET);
+                            let c_ptr = builder.ins().load(types::I64, MemFlags::new(), call_ic_ptr, way_off + CALL_IC_ENTRY_CONSTS_OFFSET);
+                            builder.def_var(ic_jit_var, j_ptr);
+                            builder.def_var(ic_consts_var, c_ptr);
+                            builder.ins().jump(leaf_hit_blk, &[]);
+
+                            if way < 3 {
+                                builder.switch_to_block(next_blk);
+                            }
+                        }
+
+                        // Direct inline call_indirect for pure non-allocating leaf functions.
+                        builder.switch_to_block(leaf_hit_blk);
+                        let fs_leaf = builder.use_var(frame_slots_var);
+                        for i in 0..operand {
+                            let arg_v = builder.use_var(reg_vars[rb + 1 + i]);
+                            builder.ins().store(MemFlags::new(), arg_v, fs_leaf, ((rb + 1 + i) * 8) as i32);
+                        }
+                        let leaf_slots = builder.ins().iadd_imm_s(fs_leaf, ((rb + 1) * 8) as i64);
+                        let j_ptr = builder.use_var(ic_jit_var);
+                        let c_ptr = builder.use_var(ic_consts_var);
+                        let zero_ip = builder.ins().iconst(types::I64, 0);
+                        let leaf_call = builder.ins().call_indirect(jit_sig_ref, j_ptr, &[
+                            vm_val,
+                            leaf_slots,
+                            c_ptr,
+                            zero_ip,
+                            ip_out_val,
+                            dest_reg_out_val,
+                            func_reg_out_val,
+                            arg_count_out_val,
+                            ret_val_out_val,
+                        ]);
+                        let leaf_status = builder.inst_results(leaf_call)[0];
+                        let leaf_ok = builder.ins().icmp_imm_s(IntCC::Equal, leaf_status, 1);
+                        let leaf_ret_blk = builder.create_block();
+                        let leaf_err_blk = builder.create_block();
+                        builder.ins().brif(leaf_ok, leaf_ret_blk, &[], leaf_err_blk, &[]);
+
+                        builder.switch_to_block(leaf_ret_blk);
+                        let leaf_ret = builder.ins().load(types::I64, MemFlags::new(), ret_val_out_val, 0);
+                        builder.def_var(reg_vars[ra], leaf_ret);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(leaf_err_blk);
+                        if has_handlers {
+                            for i in 0..num_regs {
+                                let v = builder.use_var(reg_vars[i]);
+                                builder.ins().store(MemFlags::new(), v, fs_leaf, (i * 8) as i32);
+                            }
+                        }
+                        let leaf_pc = builder.ins().iconst(types::I64, pc as i64);
+                        builder.ins().store(MemFlags::new(), leaf_pc, ip_out_val, 0);
+                        builder.ins().return_(&[leaf_status]);
+
+                        // General compiled call bridge (handles closures, nested calls, GC, stack resize).
+                        builder.switch_to_block(fast_bridge_blk);
+                        let fs_bridge = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs_bridge, (i * 8) as i32);
+                        }
+                        builder.ins().stack_store(types::I64, fs_bridge, caller_slots_slot, 0);
+                        let caller_slots_io = builder.ins().stack_addr(types::I64, caller_slots_slot, 0);
+                        let call_dest_addr = builder.ins().stack_addr(types::I64, call_dest_slot, 0);
+                        let f_reg_c = builder.ins().iconst(types::I64, rb as i64);
+                        let arg_cnt_c = builder.ins().iconst(types::I64, operand as i64);
+                        let inst_idx_c = builder.ins().iconst(types::I64, pc as i64);
+                        let dest_reg_c = builder.ins().iconst(types::I64, ra as i64);
+                        let bridge_status = call_helper(
+                            &mut builder,
+                            "er_jit_call_fast_ic",
+                            &[
+                                vm_val,
+                                callee,
+                                f_reg_c,
+                                arg_cnt_c,
+                                caller_slots_io,
+                                call_dest_addr,
+                                inst_idx_c,
+                                dest_reg_c,
+                                call_ic_ptr,
+                            ],
+                        );
+                        let bridge_ok = builder.ins().icmp_imm_s(IntCC::Equal, bridge_status, 0);
+                        let bridge_ok_blk = builder.create_block();
+                        let bridge_non_ok_blk = builder.create_block();
+                        builder.ins().brif(bridge_ok, bridge_ok_blk, &[], bridge_non_ok_blk, &[]);
+
+                        builder.switch_to_block(bridge_ok_blk);
+                        let new_fs = builder.ins().stack_load(types::I64, types::I64, caller_slots_slot, 0);
+                        builder.def_var(frame_slots_var, new_fs);
+                        if spills_upvalues {
+                            for i in 0..num_regs {
+                                let reloaded = builder.ins().load(types::I64, MemFlags::new(), new_fs, (i * 8) as i32);
+                                builder.def_var(reg_vars[i], reloaded);
+                            }
+                        }
+                        let bridge_ret = builder.ins().stack_load(types::I64, types::I64, call_dest_slot, 0);
+                        builder.def_var(reg_vars[ra], bridge_ret);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(bridge_non_ok_blk);
+                        let is_fallback = builder.ins().icmp_imm_s(IntCC::Equal, bridge_status, -1);
+                        let bridge_err_or_susp = builder.create_block();
+                        builder.ins().brif(is_fallback, yield_call_blk, &[], bridge_err_or_susp, &[]);
+
+                        builder.switch_to_block(bridge_err_or_susp);
+                        let is_suspend = builder.ins().icmp_imm_s(IntCC::Equal, bridge_status, -3);
+                        let bridge_susp_blk = builder.create_block();
+                        let bridge_err_blk = builder.create_block();
+                        builder.ins().brif(is_suspend, bridge_susp_blk, &[], bridge_err_blk, &[]);
+
+                        builder.switch_to_block(bridge_susp_blk);
+                        let susp_st = builder.ins().iconst(types::I64, 3);
+                        builder.ins().return_(&[susp_st]);
+
+                        builder.switch_to_block(bridge_err_blk);
+                        let err_fs = builder.ins().stack_load(types::I64, types::I64, caller_slots_slot, 0);
+                        builder.def_var(frame_slots_var, err_fs);
+                        let err_pc_c = builder.ins().iconst(types::I64, pc as i64);
+                        builder.ins().store(MemFlags::new(), err_pc_c, ip_out_val, 0);
+                        let null_ret = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                        builder.ins().store(MemFlags::new(), null_ret, ret_val_out_val, 0);
+                        let err_st = builder.ins().iconst(types::I64, -1);
+                        builder.ins().return_(&[err_st]);
+
+                        // YieldCall fallback for native functions, constructors, async callees, cold functions.
+                        builder.switch_to_block(yield_call_blk);
+                        let fs_yield = builder.use_var(frame_slots_var);
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(MemFlags::new(), v, fs_yield, (i * 8) as i32);
                         }
                         let ip_c = builder.ins().iconst(types::I64, pc as i64);
                         builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
@@ -1375,9 +1575,10 @@ impl CraneliftJitEngine {
                     }
                     OpCode::Return => {
                         if spills_upvalues {
+                            let fs = builder.use_var(frame_slots_var);
                             for i in 0..num_regs {
                                 let v = builder.use_var(reg_vars[i]);
-                                builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                                builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                             }
                         }
                         let ret_val = builder.use_var(reg_vars[ra]);
@@ -1388,9 +1589,10 @@ impl CraneliftJitEngine {
                         terminated = true;
                     }
                     OpCode::Await => {
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
                         let ip_c = builder.ins().iconst(types::I64, pc as i64);
                         builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
@@ -1402,9 +1604,10 @@ impl CraneliftJitEngine {
                         terminated = true;
                     }
                     OpCode::Throw => {
+                        let fs = builder.use_var(frame_slots_var);
                         for i in 0..num_regs {
                             let v = builder.use_var(reg_vars[i]);
-                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            builder.ins().store(MemFlags::new(), v, fs, (i * 8) as i32);
                         }
                         let thrown_val = builder.use_var(reg_vars[ra]);
                         builder.ins().store(MemFlags::new(), thrown_val, ret_val_out_val, 0);
@@ -1978,6 +2181,16 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         map.insert("er_jit_raw_store".to_string(), fid);
     }
 
+    {
+        let mut sig = module.make_signature();
+        for _ in 0..9 {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = module.declare_function("er_jit_call_fast_ic", Linkage::Import, &sig)?;
+        map.insert("er_jit_call_fast_ic".to_string(), fid);
+    }
+
     Ok(map)
 }
 
@@ -2016,6 +2229,7 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
         ("er_jit_get_index", helpers::er_jit_get_index as *const u8),
         ("er_jit_set_index", helpers::er_jit_set_index as *const u8),
         ("er_jit_call_fast", helpers::er_jit_call_fast as *const u8),
+        ("er_jit_call_fast_ic", helpers::er_jit_call_fast_ic as *const u8),
         ("er_jit_call_non_vm", helpers::er_jit_call_non_vm as *const u8),
         ("er_jit_array_push", helpers::er_jit_array_push as *const u8),
         ("er_jit_array_pop", helpers::er_jit_array_pop as *const u8),

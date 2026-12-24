@@ -397,3 +397,45 @@ fn test_jit_inline_array_index_and_write_barrier_parity() {
     );
     assert_eq!(vm_jit.get_global("out").unwrap().as_number(), 2017.0);
 }
+
+#[test]
+fn test_jit_call_ic_monomorphic_polymorphic_and_closure_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn add1(x) { return x + 1 }
+        fn add2(x) { return x + 2 }
+        fn mul2(x) { return x * 2 }
+        fn sub1(x) { return x - 1 }
+        fn neg(x)  { return -x }
+        fn make_acc(base) {
+            let total = base
+            return fn(delta) {
+                total = total + delta
+                return total
+            }
+        }
+        fn invoke(f, x) {
+            return f(x)
+        }
+        fn run_calls() {
+            let fns = [add1, add2, mul2, sub1, neg]
+            let s = 0
+            for i in 0..200 {
+                s = s + add1(i)
+                s = s + invoke(fns[i % 5], i)
+            }
+            let acc = make_acc(10)
+            s = s + acc(5) + acc(7)
+            return s
+        }
+        let res = run_calls()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("res").unwrap().as_number(),
+        vm_interp.get_global("res").unwrap().as_number()
+    );
+}
