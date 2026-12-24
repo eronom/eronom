@@ -52,6 +52,16 @@ impl VM {
                 };
             }
 
+            macro_rules! reload_frame {
+                () => {
+                    frame_ptr = {
+                        let len = self.frames.len();
+                        self.frames.as_mut_ptr().add(len - 1)
+                    };
+                    frame = &mut *frame_ptr;
+                };
+            }
+
             let mut ip_val = frame.ip;
 
             loop {
@@ -169,6 +179,9 @@ impl VM {
                     &mut arg_count_out,
                     &mut ret_val_out,
                 );
+                if !self.frames.is_empty() {
+                    reload_frame!();
+                }
                 if !self.stack.is_empty() {
                     reload_stack!();
                 }
@@ -184,6 +197,9 @@ impl VM {
                             let args = std::slice::from_raw_parts(frame_slots.add(func_reg_out + 1), arg_count_out);
                             frame.ip = ip_out;
                             let result = self.execute_builtin_method(receiver, method, args)?;
+                            if !self.frames.is_empty() {
+                                reload_frame!();
+                            }
                             reload_stack!();
                             *frame_slots.add(dest_reg_out) = result;
                             frame.ip = ip_out + 1;
@@ -242,9 +258,10 @@ impl VM {
                         }
                         let result = native(args);
                         reload_stack!();
-                        if self.stack.is_empty() {
+                        if self.stack.is_empty() || self.frames.is_empty() {
                             return Ok(Value::null());
                         }
+                        reload_frame!();
                         *frame_slots.add(dest_reg_out) = result;
                         frame.ip = ip_out + 1;
                         ip_val = frame.ip;
@@ -361,6 +378,9 @@ impl VM {
                         }
                         frame.ip = ip_out;
                         let result = crate::vm::alloc::construct_struct_from_args(descriptor, args)?;
+                        if !self.frames.is_empty() {
+                            reload_frame!();
+                        }
                         reload_stack!();
                         *frame_slots.add(dest_reg_out) = result;
                         frame.ip = ip_out + 1;
