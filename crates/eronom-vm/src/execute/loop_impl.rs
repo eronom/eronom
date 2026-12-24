@@ -201,6 +201,7 @@ impl VM {
                         } else {
                             self.globals.insert(Box::from(name_str), val);
                         }
+                        self.globals_version = self.globals_version.wrapping_add(1);
                     }
                     OpCode::GetGlobal => {
                         let name_val = *constants_ptr.add(instruction.operand as usize);
@@ -218,6 +219,7 @@ impl VM {
                         match self.globals.get_mut(name) {
                             Some(entry) => {
                                 *entry = val;
+                                self.globals_version = self.globals_version.wrapping_add(1);
                             }
                             None => {
                                 return Err(format_undeclared_var_error(name));

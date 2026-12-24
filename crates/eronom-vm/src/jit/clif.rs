@@ -26,10 +26,11 @@ use crate::vm::value::{
 };
 use crate::vm::value::Value;
 use crate::jit::feedback::{
-    alloc_call_ic_slot, alloc_prop_ic_slot, clear_all_feedback_slots,
+    alloc_call_ic_slot, alloc_global_ic_cell, alloc_prop_ic_slot, clear_all_feedback_slots,
     CALL_IC_ENTRY_ARITY_OFFSET, CALL_IC_ENTRY_CALLEE_OFFSET, CALL_IC_ENTRY_CONSTS_OFFSET,
     CALL_IC_ENTRY_FLAGS_OFFSET, CALL_IC_ENTRY_JIT_OFFSET, CALL_IC_ENTRY_STRIDE,
     CALL_IC_LEN_OFFSET, CALL_IC_WAYS_OFFSET,
+    GLOBAL_IC_VALUE_OFFSET, GLOBAL_IC_VERSION_OFFSET, GLOBAL_IC_VM_OFFSET,
     PROP_IC_ENTRY_FIELD_OFFSET, PROP_IC_ENTRY_SHAPE_OFFSET, PROP_IC_ENTRY_STRIDE,
     PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
 };
@@ -771,11 +772,39 @@ impl CraneliftJitEngine {
                             builder.def_var(reg_vars[ra], self_const);
                         } else {
                             let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
-                            let res = call_helper(&mut builder, "er_jit_get_global", &[vm_val, name_val]);
+                            let cell_ptr_addr = alloc_global_ic_cell() as usize as i64;
+                            let cell_ptr = builder.ins().iconst(types::I64, cell_ptr_addr);
+                            let vm_ver = builder.ins().load(
+                                types::I64,
+                                MemFlags::new(),
+                                vm_val,
+                                crate::vm::execute::types::VM_GLOBALS_VERSION_OFFSET,
+                            );
+                            let cell_vm = builder.ins().load(types::I64, MemFlags::new(), cell_ptr, GLOBAL_IC_VM_OFFSET);
+                            let cell_ver = builder.ins().load(types::I64, MemFlags::new(), cell_ptr, GLOBAL_IC_VERSION_OFFSET);
+                            let same_vm = builder.ins().icmp(IntCC::Equal, cell_vm, vm_val);
+                            let same_ver = builder.ins().icmp(IntCC::Equal, cell_ver, vm_ver);
+                            let hit = builder.ins().band(same_vm, same_ver);
+
+                            let hit_blk = builder.create_block();
+                            let miss_blk = builder.create_block();
+                            let merge_blk = builder.create_block();
+                            builder.ins().brif(hit, hit_blk, &[], miss_blk, &[]);
+
+                            builder.switch_to_block(hit_blk);
+                            let cached_val = builder.ins().load(types::I64, MemFlags::new(), cell_ptr, GLOBAL_IC_VALUE_OFFSET);
+                            builder.def_var(reg_vars[ra], cached_val);
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(miss_blk);
+                            let res = call_helper(&mut builder, "er_jit_get_global_ic", &[vm_val, name_val, cell_ptr]);
                             if in_try_handler {
                                 check_vm_err(&mut builder, pc);
                             }
                             builder.def_var(reg_vars[ra], res);
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(merge_blk);
                         }
                     }
                     OpCode::SetGlobal => {
@@ -2095,7 +2124,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         "er_jit_bit_and", "er_jit_bit_or", "er_jit_bit_xor", "er_jit_shift_left", "er_jit_shift_right",
         "er_jit_equal", "er_jit_greater", "er_jit_less", "er_jit_define_global", "er_jit_set_global",
         "er_jit_make_array", "er_jit_make_object", "er_jit_get_property", "er_jit_get_index", "er_jit_set_upvalue",
-        "er_jit_stack_alloc",
+        "er_jit_stack_alloc", "er_jit_get_global_ic",
     ];
 
     for name in helpers_3_args {
@@ -2219,6 +2248,7 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
         ("er_jit_less", helpers::er_jit_less as *const u8),
         ("er_jit_define_global", helpers::er_jit_define_global as *const u8),
         ("er_jit_get_global", helpers::er_jit_get_global as *const u8),
+        ("er_jit_get_global_ic", helpers::er_jit_get_global_ic as *const u8),
         ("er_jit_set_global", helpers::er_jit_set_global as *const u8),
         ("er_jit_make_array", helpers::er_jit_make_array as *const u8),
         ("er_jit_make_object", helpers::er_jit_make_object as *const u8),

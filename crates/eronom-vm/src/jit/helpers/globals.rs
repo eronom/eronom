@@ -37,7 +37,32 @@ pub extern "C" fn er_jit_define_global(vm: *mut VM, name_val: Value, val: Value)
         } else {
             (*vm).globals.insert(Box::from(name_str), val);
         }
+        (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_get_global_ic(
+    vm: *mut VM,
+    name_val: Value,
+    cell_ptr: *mut crate::jit::feedback::GlobalIcCell,
+) -> Value {
+    unsafe {
+        let name = name_val.as_str().unwrap_or("");
+        if let Some(&val) = (*vm).globals.get(name) {
+            if !cell_ptr.is_null() {
+                let cell = &mut *cell_ptr;
+                cell.vm_ptr = vm as usize;
+                cell.version = (*vm).globals_version;
+                cell.value = val.0;
+            }
+            val
+        } else {
+            (*vm).has_error_flag = 1;
+            (*vm).error = Some(format!("Undefined variable '{}'", name));
+            Value::null()
+        }
     }
 }
 
@@ -77,6 +102,7 @@ pub extern "C" fn er_jit_set_global(vm: *mut VM, val: Value, name_val: Value) ->
                 ic.key = key;
                 ic.val = val;
                 *entry = val;
+                (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
                 0
             }
             None => {
@@ -138,6 +164,7 @@ pub extern "C" fn er_jit_define_struct(vm: *mut VM, name_val: Value, fields_val:
         (*vm).shapes.structs.insert(Box::from(name_str), descriptor);
         let ptr = gc_allocate(GcData::StructConstructor(descriptor));
         (*vm).globals.insert(Box::from(name_str), Value::object(ptr));
+        (*vm).globals_version = (*vm).globals_version.wrapping_add(1);
         0
     }
 }

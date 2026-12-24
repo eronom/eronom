@@ -382,6 +382,7 @@ impl VM {
         self.shapes.structs.insert(Box::from(name_str), descriptor);
         let ptr = gc_allocate(GcData::StructConstructor(descriptor));
         self.globals.insert(Box::from(name_str), Value::object(ptr));
+        self.globals_version = self.globals_version.wrapping_add(1);
     }}
 
     pub unsafe fn execute_closure_op(

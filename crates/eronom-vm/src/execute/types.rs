@@ -30,6 +30,7 @@ pub struct VM {
     pub frames: Vec<CallFrame>,
     pub stack: Vec<Value>,
     pub globals: FnvHashMap<Box<str>, Value>,
+    pub globals_version: u64,
     pub error: Option<String>,
     pub use_jit: bool,
     pub jit_threshold: usize,
@@ -47,6 +48,7 @@ pub struct VM {
 }
 
 pub const VM_HAS_ERROR_FLAG_OFFSET: i32 = std::mem::offset_of!(VM, has_error_flag) as i32;
+pub const VM_GLOBALS_VERSION_OFFSET: i32 = std::mem::offset_of!(VM, globals_version) as i32;
 
 pub type JitCompileFn = fn(&mut VM, *mut crate::vm::gc::GcObject) -> *const std::ffi::c_void;
 pub type JitResetFn = fn();

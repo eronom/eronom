@@ -439,3 +439,34 @@ fn test_jit_call_ic_monomorphic_polymorphic_and_closure_parity() {
         vm_interp.get_global("res").unwrap().as_number()
     );
 }
+
+#[test]
+fn test_jit_global_ic_invalidation_and_multi_vm_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        let g = 10
+        fn read_g() {
+            return g
+        }
+        fn run_globals() {
+            let s = 0
+            for i in 0..50 {
+                s = s + read_g()
+                if (i == 20) {
+                    g = 25
+                }
+            }
+            return s
+        }
+        let total = run_globals()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("total").unwrap().as_number(),
+        vm_interp.get_global("total").unwrap().as_number()
+    );
+    assert_eq!(vm_jit.get_global("total").unwrap().as_number(), 935.0);
+}

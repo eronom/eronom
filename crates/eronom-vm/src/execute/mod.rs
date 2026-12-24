@@ -52,6 +52,7 @@ impl VM {
             frames: Vec::new(),
             stack: Vec::with_capacity(1024),
             globals: FnvHashMap::default(),
+            globals_version: 0,
             error: None,
             use_jit,
             jit_threshold,
@@ -77,6 +78,7 @@ impl VM {
         } else {
             self.globals.insert(Box::from(name), value);
         }
+        self.globals_version = self.globals_version.wrapping_add(1);
     }
 
     pub fn get_global(&self, name: &str) -> Option<&Value> {
