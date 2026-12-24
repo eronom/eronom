@@ -6,14 +6,18 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder};
 use cranelift_codegen::settings::{self, Configurable, Flags};
 use cranelift_codegen::{isa, Context};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use target_lexicon::Triple;
 
 use crate::vm::bytecode::{Function, OpCode};
 use crate::vm::execute::VM;
-use crate::vm::gc::{GcData, GcObject};
+use crate::vm::gc::{
+    array_layout_offsets, ArrayLayoutOffsets, GcData, GcObject,
+    GC_CLOSURE_FN_OFFSET, GC_COLOR_BLACK_U8, GC_DATA_TAG_CLOSURE,
+    GC_OBJECT_COLOR_OFFSET, GC_OBJECT_DATA_TAG_OFFSET,
+};
 use crate::vm::value::{TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_NUMBER_MASK, TAG_FUNCTION, TAG_METHOD_PUSH, TAG_METHOD_POP};
 use crate::vm::value::Value;
 
@@ -35,6 +39,7 @@ pub struct CraneliftJitEngine {
     pub fn_builder_ctx: FunctionBuilderContext,
     pub helper_funcs: HashMap<String, FuncId>,
     pub func_counter: usize,
+    pub array_offsets: ArrayLayoutOffsets,
 }
 
 impl CraneliftJitEngine {
@@ -68,6 +73,7 @@ impl CraneliftJitEngine {
             fn_builder_ctx,
             helper_funcs,
             func_counter: 0,
+            array_offsets: array_layout_offsets(),
         })
     }
 
@@ -89,6 +95,7 @@ impl CraneliftJitEngine {
         let num_regs = calculate_num_regs(func);
         let is_resume_target = calculate_resume_targets(func);
 
+        let array_offsets = self.array_offsets;
         {
             let mut builder = FunctionBuilder::new(&mut self.ctx.func, &mut self.fn_builder_ctx);
             let mut helper_refs = HashMap::new();
@@ -117,7 +124,7 @@ impl CraneliftJitEngine {
             let params = builder.block_params(entry_block).to_vec();
             let vm_val = params[0];
             let frame_slots_val = params[1];
-            let constants_ptr_val = params[2];
+            let _constants_ptr_val = params[2];
             let start_ip_val = params[3];
             let ip_out_val = params[4];
             let dest_reg_out_val = params[5];
@@ -190,7 +197,7 @@ impl CraneliftJitEngine {
                 }
             }
 
-            // Check resume targets for Start IP dispatch
+            // Dispatch resume targets via jump table (`Switch` lowers dense targets to `br_table`).
             let any_resume = is_resume_target.iter().any(|&b| b);
             if any_resume {
                 let zero = builder.ins().iconst(types::I64, 0);
@@ -199,22 +206,18 @@ impl CraneliftJitEngine {
                 builder.ins().brif(is_zero, block_map[&0], &[], resume_block, &[]);
 
                 builder.switch_to_block(resume_block);
-                // Reload registers from frame_slots when resuming
                 for i in 0..num_regs {
                     let offset = (i * 8) as i32;
-                    let val = builder.ins().load(types::I64, cranelift_codegen::ir::MemFlagsData::new(), frame_slots_val, offset);
+                    let val = builder.ins().load(types::I64, MemFlags::new(), frame_slots_val, offset);
                     builder.def_var(reg_vars[i], val);
                 }
+                let mut switch = Switch::new();
                 for (&target, &blk) in &block_map {
                     if target > 0 && target < is_resume_target.len() && is_resume_target[target] {
-                        let t_const = builder.ins().iconst(types::I64, target as i64);
-                        let is_t = builder.ins().icmp(IntCC::Equal, start_ip_val, t_const);
-                        let next_check = builder.create_block();
-                        builder.ins().brif(is_t, blk, &[], next_check, &[]);
-                        builder.switch_to_block(next_check);
+                        switch.set_entry(target as u128, blk);
                     }
                 }
-                builder.ins().jump(block_map[&0], &[]);
+                switch.emit(&mut builder, start_ip_val, block_map[&0]);
             } else {
                 builder.ins().jump(block_map[&0], &[]);
             }
@@ -241,8 +244,7 @@ impl CraneliftJitEngine {
 
                 match inst.op {
                     OpCode::LoadConst => {
-                        let offset = (operand * 8) as i32;
-                        let v = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let v = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         builder.def_var(reg_vars[ra], v);
                     }
                     OpCode::LoadNull => {
@@ -585,8 +587,7 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::DefineGlobal => {
-                        let offset = (operand * 8) as i32;
-                        let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let va = builder.use_var(reg_vars[ra]);
                         call_helper(&mut builder, "er_jit_define_global", &[vm_val, name_val, va]);
                     }
@@ -607,15 +608,13 @@ impl CraneliftJitEngine {
                             let self_const = builder.ins().iconst(types::I64, self_val);
                             builder.def_var(reg_vars[ra], self_const);
                         } else {
-                            let offset = (operand * 8) as i32;
-                            let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                            let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                             let res = call_helper(&mut builder, "er_jit_get_global", &[vm_val, name_val]);
                             builder.def_var(reg_vars[ra], res);
                         }
                     }
                     OpCode::SetGlobal => {
-                        let offset = (operand * 8) as i32;
-                        let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let va = builder.use_var(reg_vars[ra]);
                         let err = call_helper(&mut builder, "er_jit_set_global", &[vm_val, va, name_val]);
                         let zero = builder.ins().iconst(types::I64, 0);
@@ -659,15 +658,13 @@ impl CraneliftJitEngine {
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::GetProperty => {
-                        let offset = (operand * 8) as i32;
-                        let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let obj = builder.use_var(reg_vars[rb]);
                         let res = call_helper(&mut builder, "er_jit_get_property", &[vm_val, obj, name_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::SetProperty => {
-                        let offset = (operand * 8) as i32;
-                        let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let obj = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
                         call_helper(&mut builder, "er_jit_set_property", &[vm_val, obj, val, name_val]);
@@ -685,9 +682,9 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_set_index", &[vm_val, obj, idx, val]);
                     }
                     OpCode::DefineStruct => {
-                        let name_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, (operand * 8) as i32);
-                        let fields_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, (ra * 8) as i32);
-                        let methods_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, (rb * 8) as i32);
+                        let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
+                        let fields_val = builder.ins().iconst(types::I64, func.chunk.constants[ra].0 as i64);
+                        let methods_val = builder.ins().iconst(types::I64, func.chunk.constants[rb].0 as i64);
                         call_helper(&mut builder, "er_jit_define_struct", &[vm_val, name_val, fields_val, methods_val]);
                     }
                     OpCode::GetUpvalue => {
@@ -701,8 +698,7 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_set_upvalue", &[vm_val, idx_val, val]);
                     }
                     OpCode::Closure => {
-                        let offset = (operand * 8) as i32;
-                        let raw_fn_val = builder.ins().load(types::I64, MemFlags::new(), constants_ptr_val, offset);
+                        let raw_fn_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let res = call_helper(&mut builder, "er_jit_make_closure", &[vm_val, raw_fn_val]);
                         builder.def_var(reg_vars[ra], res);
                     }
@@ -753,24 +749,24 @@ impl CraneliftJitEngine {
 
                             builder.switch_to_block(push_block);
                             let obj_ptr = builder.ins().band(callee, ptr_mask);
-                            let len = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, 40);
-                            let cap = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, 24);
+                            let len = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, array_offsets.len);
+                            let cap = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, array_offsets.cap);
                             let can_fit = builder.ins().icmp(IntCC::SignedLessThan, len, cap);
                             let fast_push_block = builder.create_block();
                             let fallback_push_block = builder.create_block();
                             builder.ins().brif(can_fit, fast_push_block, &[], fallback_push_block, &[]);
 
                             builder.switch_to_block(fast_push_block);
-                            let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, 32);
+                            let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, array_offsets.ptr);
                             let elem_offset = builder.ins().ishl_imm_u(len, 3);
                             let elem_addr = builder.ins().iadd(buf_ptr, elem_offset);
                             let arg = builder.use_var(reg_vars[rb + 1]);
                             builder.ins().store(MemFlags::new(), arg, elem_addr, 0);
                             let new_len = builder.ins().iadd_imm_s(len, 1);
-                            builder.ins().store(MemFlags::new(), new_len, obj_ptr, 40);
+                            builder.ins().store(MemFlags::new(), new_len, obj_ptr, array_offsets.len);
 
-                            let color_byte = builder.ins().load(types::I8, MemFlags::new(), obj_ptr, 0);
-                            let black_val = builder.ins().iconst(types::I8, 2);
+                            let color_byte = builder.ins().load(types::I8, MemFlags::new(), obj_ptr, GC_OBJECT_COLOR_OFFSET);
+                            let black_val = builder.ins().iconst(types::I8, GC_COLOR_BLACK_U8 as i64);
                             let is_black = builder.ins().icmp(IntCC::Equal, color_byte, black_val);
                             let wb_block = builder.create_block();
                             let after_wb_block = builder.create_block();
@@ -809,7 +805,7 @@ impl CraneliftJitEngine {
 
                             builder.switch_to_block(pop_block);
                             let obj_ptr = builder.ins().band(callee, ptr_mask);
-                            let len = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, 40);
+                            let len = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, array_offsets.len);
                             let zero = builder.ins().iconst(types::I64, 0);
                             let has_elems = builder.ins().icmp(IntCC::SignedGreaterThan, len, zero);
                             let pop_has_block = builder.create_block();
@@ -818,8 +814,8 @@ impl CraneliftJitEngine {
 
                             builder.switch_to_block(pop_has_block);
                             let new_len = builder.ins().iadd_imm_s(len, -1);
-                            builder.ins().store(MemFlags::new(), new_len, obj_ptr, 40);
-                            let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, 32);
+                            builder.ins().store(MemFlags::new(), new_len, obj_ptr, array_offsets.len);
+                            let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, array_offsets.ptr);
                             let elem_offset = builder.ins().ishl_imm_u(new_len, 3);
                             let elem_addr = builder.ins().iadd(buf_ptr, elem_offset);
                             let pop_val = builder.ins().load(types::I64, MemFlags::new(), elem_addr, 0);
@@ -864,14 +860,14 @@ impl CraneliftJitEngine {
 
                             builder.switch_to_block(check_data_block);
                             let callee_ptr = builder.ins().band(callee, ptr_mask);
-                            let data_tag = builder.ins().load(types::I8, MemFlags::new(), callee_ptr, 16);
-                            let closure_tag_val = builder.ins().iconst(types::I8, 10);
+                            let data_tag = builder.ins().load(types::I8, MemFlags::new(), callee_ptr, GC_OBJECT_DATA_TAG_OFFSET);
+                            let closure_tag_val = builder.ins().iconst(types::I8, GC_DATA_TAG_CLOSURE as i64);
                             let is_closure = builder.ins().icmp(IntCC::Equal, data_tag, closure_tag_val);
                             let check_inner_fn_block = builder.create_block();
                             builder.ins().brif(is_closure, check_inner_fn_block, &[], not_self_call_block, &[]);
 
                             builder.switch_to_block(check_inner_fn_block);
-                            let inner_fn = builder.ins().load(types::I64, MemFlags::new(), callee_ptr, 24);
+                            let inner_fn = builder.ins().load(types::I64, MemFlags::new(), callee_ptr, GC_CLOSURE_FN_OFFSET);
                             let expected_fn = builder.ins().iconst(types::I64, func_obj_addr);
                             let is_same_fn = builder.ins().icmp(IntCC::Equal, inner_fn, expected_fn);
                             builder.ins().brif(is_same_fn, self_call_block, &[], not_self_call_block, &[]);
@@ -887,7 +883,7 @@ impl CraneliftJitEngine {
                             let call_inst = builder.ins().call(self_fref, &[
                                 vm_val,
                                 callee_slots,
-                                constants_ptr_val,
+                                _constants_ptr_val,
                                 zero,
                                 ip_out_val,
                                 dest_reg_out_val,
@@ -1320,9 +1316,11 @@ fn calculate_resume_targets(func: &Function) -> Vec<bool> {
     targets
 }
 
+type JitCacheKey = (Vec<crate::vm::bytecode::Instruction>, Vec<u64>, Option<String>);
+
 thread_local! {
     static CLIF_JIT_ENGINE: RefCell<Option<CraneliftJitEngine>> = const { RefCell::new(None) };
-    static CLIF_JIT_CACHE: RefCell<HashMap<Vec<crate::vm::bytecode::Instruction>, *const c_void>> = RefCell::new(HashMap::new());
+    static CLIF_JIT_CACHE: RefCell<HashMap<JitCacheKey, *const c_void>> = RefCell::new(HashMap::new());
 }
 
 pub fn get_or_init_clif_jit() -> *mut c_void {
@@ -1335,6 +1333,27 @@ pub fn get_or_init_clif_jit() -> *mut c_void {
     })
 }
 
+fn func_bakes_self_ptr(func: &Function) -> bool {
+    let has_self_get = func.name.as_deref().is_some_and(|fn_name| {
+        func.chunk.code.iter().any(|inst| {
+            inst.op == OpCode::GetGlobal
+                && func
+                    .chunk
+                    .constants
+                    .get(inst.operand as usize)
+                    .and_then(|v| v.as_str())
+                    == Some(fn_name)
+        })
+    });
+    let has_self_call = !func.is_async
+        && func
+            .chunk
+            .code
+            .iter()
+            .any(|inst| inst.op == OpCode::Call && inst.operand as usize == func.arity);
+    has_self_get || has_self_call
+}
+
 pub fn clif_compile_function(_vm: &mut VM, func_obj: *mut GcObject) -> *const c_void {
     let func = match unsafe { &(*func_obj).data } {
         GcData::Function(f) => f,
@@ -1345,11 +1364,20 @@ pub fn clif_compile_function(_vm: &mut VM, func_obj: *mut GcObject) -> *const c_
         return ptr;
     }
 
-    let code = &func.chunk.code;
-    let cached = CLIF_JIT_CACHE.with(|cache| cache.borrow().get(code).copied());
-    if let Some(ptr) = cached {
-        func.jit_ptr.set(Some(ptr));
-        return ptr;
+    let can_cache = !func_bakes_self_ptr(func);
+    let cache_key = can_cache.then(|| {
+        (
+            func.chunk.code.clone(),
+            func.chunk.constants.iter().map(|v| v.0).collect::<Vec<u64>>(),
+            func.name.clone(),
+        )
+    });
+    if let Some(ref key) = cache_key {
+        let cached = CLIF_JIT_CACHE.with(|cache| cache.borrow().get(key).copied());
+        if let Some(ptr) = cached {
+            func.jit_ptr.set(Some(ptr));
+            return ptr;
+        }
     }
 
     CLIF_JIT_ENGINE.with(|cell| {
@@ -1360,7 +1388,9 @@ pub fn clif_compile_function(_vm: &mut VM, func_obj: *mut GcObject) -> *const c_
         let engine = borrow.as_mut().unwrap();
         let code_ptr = engine.compile_function(func, Some(func_obj)).expect("Failed to compile function with Cranelift JIT");
         func.jit_ptr.set(Some(code_ptr));
-        CLIF_JIT_CACHE.with(|cache| cache.borrow_mut().insert(code.clone(), code_ptr));
+        if let Some(key) = cache_key {
+            CLIF_JIT_CACHE.with(|cache| cache.borrow_mut().insert(key, code_ptr));
+        }
         code_ptr
     })
 }

@@ -446,9 +446,74 @@ pub struct GcObject {
 }
 
 pub const GC_COLOR_BLACK_U8: u8 = GcColor::Black as u8;
+pub const GC_DATA_TAG_ARRAY: u8 = 2;
 pub const GC_DATA_TAG_STRUCT: u8 = 6;
+pub const GC_DATA_TAG_CLOSURE: u8 = 10;
 pub const GC_OBJECT_COLOR_OFFSET: i32 = std::mem::offset_of!(GcObject, color) as i32;
 pub const GC_OBJECT_DATA_TAG_OFFSET: i32 = std::mem::offset_of!(GcObject, data) as i32;
+
+const GC_DATA_ARRAY_PAYLOAD_OFFSET: usize = {
+    let tag_off = std::mem::offset_of!(GcObject, data);
+    let align = std::mem::align_of::<Vec<Value>>();
+    ((tag_off + 1) + (align - 1)) & !(align - 1)
+};
+
+const GC_DATA_CLOSURE_PAYLOAD_OFFSET: usize = {
+    let tag_off = std::mem::offset_of!(GcObject, data);
+    let align = std::mem::align_of::<GcClosure>();
+    ((tag_off + 1) + (align - 1)) & !(align - 1)
+};
+
+pub const GC_ARRAY_PAYLOAD_OFFSET: i32 = GC_DATA_ARRAY_PAYLOAD_OFFSET as i32;
+pub const GC_CLOSURE_FN_OFFSET: i32 =
+    (GC_DATA_CLOSURE_PAYLOAD_OFFSET + std::mem::offset_of!(GcClosure, function)) as i32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrayLayoutOffsets {
+    pub ptr: i32,
+    pub len: i32,
+    pub cap: i32,
+}
+
+/// Probes the exact byte offsets of `Vec<Value>`'s `(ptr, len, cap)` fields inside
+/// `GcObject` once per process so native codegen never hardcodes `Vec` field ordering.
+pub fn array_layout_offsets() -> ArrayLayoutOffsets {
+    static OFFSETS: std::sync::OnceLock<ArrayLayoutOffsets> = std::sync::OnceLock::new();
+    *OFFSETS.get_or_init(|| {
+        let mut v: Vec<Value> = Vec::with_capacity(11);
+        v.push(Value::number(1.0));
+        v.push(Value::number(2.0));
+        v.push(Value::number(3.0));
+        let expected_ptr = v.as_ptr() as usize;
+        let expected_len = v.len();
+        let expected_cap = v.capacity();
+        let obj = GcObject {
+            color: GcColor::White,
+            next: std::ptr::null_mut(),
+            data: GcData::Array(v),
+        };
+        let base = (&obj as *const GcObject) as usize + GC_DATA_ARRAY_PAYLOAD_OFFSET;
+        let words = unsafe { std::slice::from_raw_parts(base as *const usize, 3) };
+        let mut ptr_off = None;
+        let mut len_off = None;
+        let mut cap_off = None;
+        for (i, &w) in words.iter().enumerate() {
+            let off = (GC_DATA_ARRAY_PAYLOAD_OFFSET + i * std::mem::size_of::<usize>()) as i32;
+            if w == expected_ptr {
+                ptr_off = Some(off);
+            } else if w == expected_len {
+                len_off = Some(off);
+            } else if w == expected_cap {
+                cap_off = Some(off);
+            }
+        }
+        ArrayLayoutOffsets {
+            ptr: ptr_off.expect("Failed to locate Vec<Value> ptr offset in GcObject"),
+            len: len_off.expect("Failed to locate Vec<Value> len offset in GcObject"),
+            cap: cap_off.expect("Failed to locate Vec<Value> cap offset in GcObject"),
+        }
+    })
+}
 
 const GC_DATA_STRUCT_PAYLOAD_OFFSET: usize = {
     let tag_off = std::mem::offset_of!(GcObject, data);
@@ -512,6 +577,51 @@ mod layout_tests {
             } else {
                 panic!("Expected GcData::Struct");
             }
+        }
+    }
+
+    #[test]
+    fn test_gc_array_and_closure_offsets() {
+        let offsets = array_layout_offsets();
+        let mut arr = Vec::with_capacity(17);
+        arr.push(Value::number(10.0));
+        arr.push(Value::number(20.0));
+        let expected_ptr = arr.as_ptr() as usize;
+        let arr_obj = GcObject {
+            color: GcColor::White,
+            next: std::ptr::null_mut(),
+            data: GcData::Array(arr),
+        };
+        let arr_base = (&arr_obj as *const GcObject) as usize;
+        unsafe {
+            assert_eq!(
+                *((arr_base + GC_OBJECT_DATA_TAG_OFFSET as usize) as *const u8),
+                GC_DATA_TAG_ARRAY
+            );
+            assert_eq!(*((arr_base + offsets.ptr as usize) as *const usize), expected_ptr);
+            assert_eq!(*((arr_base + offsets.len as usize) as *const usize), 2);
+            assert_eq!(*((arr_base + offsets.cap as usize) as *const usize), 17);
+        }
+
+        let sentinel_fn = 0x1234_5678usize as *mut GcObject;
+        let cls_obj = GcObject {
+            color: GcColor::White,
+            next: std::ptr::null_mut(),
+            data: GcData::Closure(GcClosure {
+                function: sentinel_fn,
+                upvalues: Vec::new(),
+            }),
+        };
+        let cls_base = (&cls_obj as *const GcObject) as usize;
+        unsafe {
+            assert_eq!(
+                *((cls_base + GC_OBJECT_DATA_TAG_OFFSET as usize) as *const u8),
+                GC_DATA_TAG_CLOSURE
+            );
+            assert_eq!(
+                *((cls_base + GC_CLOSURE_FN_OFFSET as usize) as *const *mut GcObject),
+                sentinel_fn
+            );
         }
     }
 
