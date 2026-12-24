@@ -34,6 +34,9 @@ use crate::jit::feedback::{
     PROP_IC_ENTRY_FIELD_OFFSET, PROP_IC_ENTRY_SHAPE_OFFSET, PROP_IC_ENTRY_STRIDE,
     PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
 };
+use crate::jit::loop_opt::{
+    analyze_unboxed_loops, LoopRegKind, UnboxedLoopPlan, SAFE_I64_MAX, SAFE_I64_MIN,
+};
 
 pub type JitFn = unsafe extern "C" fn(
     vm: *mut VM,
@@ -212,6 +215,16 @@ impl CraneliftJitEngine {
                 }
             }
 
+            // Analyze innermost pure numeric loops for header-guarded unboxed `i64` lowering.
+            let unboxed_loops = analyze_unboxed_loops(func);
+            let mut loop_preheaders: HashMap<usize, Block> = HashMap::new();
+            let mut loop_by_header: HashMap<usize, &UnboxedLoopPlan> = HashMap::new();
+            for plan in &unboxed_loops {
+                let pre = builder.create_block();
+                loop_preheaders.insert(plan.header, pre);
+                loop_by_header.insert(plan.header, plan);
+            }
+
             // Create basic blocks for branch and jump targets
             let mut block_map: HashMap<usize, Block> = HashMap::new();
             block_map.insert(0, builder.create_block());
@@ -257,12 +270,15 @@ impl CraneliftJitEngine {
                 let mut switch = Switch::new();
                 for (&target, &blk) in &block_map {
                     if target > 0 && target < is_resume_target.len() && is_resume_target[target] {
-                        switch.set_entry(target as u128, blk);
+                        let dest = loop_preheaders.get(&target).copied().unwrap_or(blk);
+                        switch.set_entry(target as u128, dest);
                     }
                 }
-                switch.emit(&mut builder, start_ip_val, block_map[&0]);
+                let entry_dest = loop_preheaders.get(&0).copied().unwrap_or(block_map[&0]);
+                switch.emit(&mut builder, start_ip_val, entry_dest);
             } else {
-                builder.ins().jump(block_map[&0], &[]);
+                let entry_dest = loop_preheaders.get(&0).copied().unwrap_or(block_map[&0]);
+                builder.ins().jump(entry_dest, &[]);
             }
 
             let mut terminated = true;
@@ -270,7 +286,12 @@ impl CraneliftJitEngine {
             for (pc, inst) in func.chunk.code.iter().enumerate() {
                 if let Some(&block) = block_map.get(&pc) {
                     if !terminated {
-                        builder.ins().jump(block, &[]);
+                        let fallthrough = loop_preheaders
+                            .get(&pc)
+                            .copied()
+                            .filter(|_| pc > 0 && !loop_by_header.get(&pc).is_some_and(|p| pc - 1 >= p.header && pc - 1 <= p.latch))
+                            .unwrap_or(block);
+                        builder.ins().jump(fallthrough, &[]);
                     }
                     builder.switch_to_block(block);
                     terminated = false;
@@ -1195,7 +1216,12 @@ impl CraneliftJitEngine {
                     }
                     OpCode::Jump => {
                         let target = (pc as i32 + 1 + inst.operand as i32) as usize;
-                        builder.ins().jump(block_map[&target], &[]);
+                        let dest = loop_preheaders
+                            .get(&target)
+                            .copied()
+                            .filter(|_| !loop_by_header.get(&target).is_some_and(|p| pc >= p.header && pc <= p.latch))
+                            .unwrap_or(block_map[&target]);
+                        builder.ins().jump(dest, &[]);
                         terminated = true;
                     }
                     OpCode::JumpIfFalse => {
@@ -1206,7 +1232,17 @@ impl CraneliftJitEngine {
                         let is_false = builder.ins().icmp(IntCC::Equal, cond, false_tag);
                         let is_null = builder.ins().icmp(IntCC::Equal, cond, null_tag);
                         let is_falsey = builder.ins().bor(is_false, is_null);
-                        builder.ins().brif(is_falsey, block_map[&target], &[], block_map[&(pc + 1)], &[]);
+                        let t_dest = loop_preheaders
+                            .get(&target)
+                            .copied()
+                            .filter(|_| !loop_by_header.get(&target).is_some_and(|p| pc >= p.header && pc <= p.latch))
+                            .unwrap_or(block_map[&target]);
+                        let f_dest = loop_preheaders
+                            .get(&(pc + 1))
+                            .copied()
+                            .filter(|_| !loop_by_header.get(&(pc + 1)).is_some_and(|p| pc >= p.header && pc <= p.latch))
+                            .unwrap_or(block_map[&(pc + 1)]);
+                        builder.ins().brif(is_falsey, t_dest, &[], f_dest, &[]);
                         terminated = true;
                     }
                     OpCode::Loop => {
@@ -2101,6 +2137,25 @@ impl CraneliftJitEngine {
                 builder.ins().return_(&[ret_status]);
             }
 
+            // Emit header-guarded unboxed `i64` loop clones with `YieldDeopt` side exits.
+            for plan in &unboxed_loops {
+                let preheader_blk = loop_preheaders[&plan.header];
+                let boxed_header_blk = block_map[&plan.header];
+                let boxed_exit_blk = block_map[&plan.exit_target];
+                emit_unboxed_loop(
+                    &mut builder,
+                    func,
+                    plan,
+                    preheader_blk,
+                    boxed_header_blk,
+                    boxed_exit_blk,
+                    &reg_vars,
+                    frame_slots_var,
+                    ip_out_val,
+                    num_regs,
+                );
+            }
+
             builder.seal_all_blocks();
             builder.finalize(self.module.isa().frontend_config());
         }
@@ -2115,6 +2170,412 @@ impl CraneliftJitEngine {
 }
 
 type MemFlags = cranelift_codegen::ir::MemFlagsData;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_unboxed_loop(
+    builder: &mut FunctionBuilder,
+    func: &Function,
+    plan: &UnboxedLoopPlan,
+    preheader_blk: Block,
+    boxed_header_blk: Block,
+    boxed_exit_blk: Block,
+    reg_vars: &[cranelift_frontend::Variable],
+    frame_slots_var: cranelift_frontend::Variable,
+    ip_out_val: cranelift_codegen::ir::Value,
+    num_regs: usize,
+) {
+    let rebox_val = |b: &mut FunctionBuilder, kind: LoopRegKind, uval: cranelift_codegen::ir::Value| {
+        match kind {
+            LoopRegKind::Int64 => {
+                let f = b.ins().fcvt_from_sint(types::F64, uval);
+                b.ins().bitcast(types::I64, MemFlags::new(), f)
+            }
+            LoopRegKind::Bool => {
+                let is_t = b.ins().icmp_imm_u(IntCC::NotEqual, uval, 0);
+                let t_tag = b.ins().iconst(types::I64, TAG_TRUE as i64);
+                let f_tag = b.ins().iconst(types::I64, TAG_FALSE as i64);
+                b.ins().select(is_t, t_tag, f_tag)
+            }
+        }
+    };
+
+    builder.switch_to_block(preheader_blk);
+    let mut u_vars: HashMap<usize, cranelift_frontend::Variable> = HashMap::new();
+    for &r in &plan.all_regs {
+        let ty = match plan.reg_kinds[&r] {
+            LoopRegKind::Int64 => types::I64,
+            LoopRegKind::Bool => types::I8,
+        };
+        let v = builder.declare_var(ty);
+        u_vars.insert(r, v);
+    }
+
+    // Guard every upward-exposed register once before entering the unboxed loop.
+    let unbox_init_blk = builder.create_block();
+    let tag_num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+    let neg_zero = builder.ins().iconst(types::I64, 0x8000_0000_0000_0000u64 as i64);
+    let safe_min_f = builder.ins().f64const(SAFE_I64_MIN as f64);
+    let safe_max_f = builder.ins().f64const(SAFE_I64_MAX as f64);
+
+    let mut pending_unbox: Vec<(usize, LoopRegKind, cranelift_codegen::ir::Value)> = Vec::new();
+    for &r in &plan.live_in_regs {
+        let kind = plan.reg_kinds[&r];
+        let boxed = builder.use_var(reg_vars[r]);
+        let next_guard = builder.create_block();
+        match kind {
+            LoopRegKind::Int64 => {
+                let is_num = builder.ins().icmp(IntCC::UnsignedLessThan, boxed, tag_num_mask);
+                let not_nz = builder.ins().icmp(IntCC::NotEqual, boxed, neg_zero);
+                let g1 = builder.ins().band(is_num, not_nz);
+                let check_exact = builder.create_block();
+                builder.ins().brif(g1, check_exact, &[], boxed_header_blk, &[]);
+
+                builder.switch_to_block(check_exact);
+                let f = builder.ins().bitcast(types::F64, MemFlags::new(), boxed);
+                let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, f, safe_min_f);
+                let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, f, safe_max_f);
+                let in_range = builder.ins().band(ge_min, le_max);
+                let i = builder.ins().fcvt_to_sint_sat(types::I64, f);
+                let f_rt = builder.ins().fcvt_from_sint(types::F64, i);
+                let is_exact = builder.ins().fcmp(FloatCC::Equal, f, f_rt);
+                let ok = builder.ins().band(in_range, is_exact);
+                builder.ins().brif(ok, next_guard, &[], boxed_header_blk, &[]);
+                pending_unbox.push((r, kind, i));
+            }
+            LoopRegKind::Bool => {
+                let t_tag = builder.ins().iconst(types::I64, TAG_TRUE as i64);
+                let f_tag = builder.ins().iconst(types::I64, TAG_FALSE as i64);
+                let is_t = builder.ins().icmp(IntCC::Equal, boxed, t_tag);
+                let is_f = builder.ins().icmp(IntCC::Equal, boxed, f_tag);
+                let ok = builder.ins().bor(is_t, is_f);
+                let one_i8 = builder.ins().iconst(types::I8, 1);
+                let zero_i8 = builder.ins().iconst(types::I8, 0);
+                let b_val = builder.ins().select(is_t, one_i8, zero_i8);
+                builder.ins().brif(ok, next_guard, &[], boxed_header_blk, &[]);
+                pending_unbox.push((r, kind, b_val));
+            }
+        }
+        builder.switch_to_block(next_guard);
+    }
+    builder.ins().jump(unbox_init_blk, &[]);
+
+    builder.switch_to_block(unbox_init_blk);
+    // Spill boxed registers once so any future deopt keeps non-loop & untouched temp slots exact.
+    let fs_init = builder.use_var(frame_slots_var);
+    for i in 0..num_regs {
+        let v = builder.use_var(reg_vars[i]);
+        builder.ins().store(MemFlags::new(), v, fs_init, (i * 8) as i32);
+    }
+    for &r in &plan.all_regs {
+        match plan.reg_kinds[&r] {
+            LoopRegKind::Int64 => {
+                let z = builder.ins().iconst(types::I64, 0);
+                builder.def_var(u_vars[&r], z);
+            }
+            LoopRegKind::Bool => {
+                let z = builder.ins().iconst(types::I8, 0);
+                builder.def_var(u_vars[&r], z);
+            }
+        }
+    }
+    for (r, _kind, val) in pending_unbox {
+        builder.def_var(u_vars[&r], val);
+    }
+
+    // Create basic blocks for the unboxed loop body.
+    let mut ublocks: HashMap<usize, Block> = HashMap::new();
+    ublocks.insert(plan.header, builder.create_block());
+    for pc in plan.header..=plan.latch {
+        let op = func.chunk.code[pc];
+        if op.op == OpCode::Jump {
+            let t = (pc as i32 + 1 + op.operand as i32) as usize;
+            if t >= plan.header && t <= plan.latch {
+                ublocks.entry(t).or_insert_with(|| builder.create_block());
+            }
+        } else if op.op == OpCode::JumpIfFalse {
+            let t = (pc as i32 + 1 + op.operand as i32) as usize;
+            if t >= plan.header && t <= plan.latch {
+                ublocks.entry(t).or_insert_with(|| builder.create_block());
+            }
+            if pc + 1 <= plan.latch {
+                ublocks.entry(pc + 1).or_insert_with(|| builder.create_block());
+            }
+        }
+    }
+    let exit_rebox_blk = builder.create_block();
+    let gc_rebox_blk = builder.create_block();
+    let unboxed_header_blk = ublocks[&plan.header];
+    builder.ins().jump(unboxed_header_blk, &[]);
+
+    let live_in_set: std::collections::BTreeSet<usize> = plan.live_in_regs.iter().copied().collect();
+    let mut written_in_block: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut safe_prefix_writes: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut saw_branch = false;
+    let mut terminated = true;
+
+    let emit_deopt_guard = |b: &mut FunctionBuilder,
+                            cond_ok: cranelift_codegen::ir::Value,
+                            deopt_pc: usize,
+                            written: &std::collections::BTreeSet<usize>| {
+        let deopt_blk = b.create_block();
+        let cont_blk = b.create_block();
+        b.ins().brif(cond_ok, cont_blk, &[], deopt_blk, &[]);
+
+        b.switch_to_block(deopt_blk);
+        let fs = b.use_var(frame_slots_var);
+        for &r in &plan.all_regs {
+            if live_in_set.contains(&r) || written.contains(&r) {
+                let uval = b.use_var(u_vars[&r]);
+                let boxed = rebox_val(b, plan.reg_kinds[&r], uval);
+                b.ins().store(MemFlags::new(), boxed, fs, (r * 8) as i32);
+            }
+        }
+        let ip_c = b.ins().iconst(types::I64, deopt_pc as i64);
+        b.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
+        let status_deopt = b.ins().iconst(types::I64, 4);
+        b.ins().return_(&[status_deopt]);
+
+        b.switch_to_block(cont_blk);
+    };
+
+    let check_safe_i64 = |b: &mut FunctionBuilder, v: cranelift_codegen::ir::Value| {
+        let offset = b.ins().iconst(types::I64, SAFE_I64_MAX);
+        let shifted = b.ins().iadd(v, offset);
+        let span = b.ins().iconst(types::I64, 1i64 << 54);
+        b.ins().icmp(IntCC::UnsignedLessThanOrEqual, shifted, span)
+    };
+
+    for pc in plan.header..=plan.latch {
+        if let Some(&blk) = ublocks.get(&pc) {
+            if !terminated {
+                builder.ins().jump(blk, &[]);
+            }
+            builder.switch_to_block(blk);
+            terminated = false;
+            if pc != plan.header {
+                written_in_block.clear();
+            }
+        }
+        if terminated {
+            continue;
+        }
+        let inst = func.chunk.code[pc];
+        let ra = inst.ra as usize;
+        let rb = inst.rb as usize;
+        let rc = inst.rc as usize;
+        match inst.op {
+            OpCode::LoadConst => {
+                let c = builder.ins().iconst(types::I64, plan.const_ints[&pc]);
+                builder.def_var(u_vars[&ra], c);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::LoadBool => {
+                let c = builder.ins().iconst(types::I8, if plan.const_bools[&pc] { 1 } else { 0 });
+                builder.def_var(u_vars[&ra], c);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Move => {
+                let v = builder.use_var(u_vars[&rb]);
+                builder.def_var(u_vars[&ra], v);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Add => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let (res, ovf) = builder.ins().sadd_overflow(a, b_v);
+                let no_ovf = builder.ins().icmp_imm_u(IntCC::Equal, ovf, 0);
+                let in_safe = check_safe_i64(builder, res);
+                let ok = builder.ins().band(no_ovf, in_safe);
+                emit_deopt_guard(builder, ok, pc, &written_in_block);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Sub => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let (res, ovf) = builder.ins().ssub_overflow(a, b_v);
+                let no_ovf = builder.ins().icmp_imm_u(IntCC::Equal, ovf, 0);
+                let in_safe = check_safe_i64(builder, res);
+                let ok = builder.ins().band(no_ovf, in_safe);
+                emit_deopt_guard(builder, ok, pc, &written_in_block);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Mul => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let (res, ovf) = builder.ins().smul_overflow(a, b_v);
+                let no_ovf = builder.ins().icmp_imm_u(IntCC::Equal, ovf, 0);
+                let in_safe = check_safe_i64(builder, res);
+                let ok = builder.ins().band(no_ovf, in_safe);
+                emit_deopt_guard(builder, ok, pc, &written_in_block);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Mod => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let a_nonneg = builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, a, 0);
+                let b_pos = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, b_v, 0);
+                let ok = builder.ins().band(a_nonneg, b_pos);
+                emit_deopt_guard(builder, ok, pc, &written_in_block);
+                let res = builder.ins().srem(a, b_v);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Negate => {
+                let a = builder.use_var(u_vars[&rb]);
+                let not_zero = builder.ins().icmp_imm_s(IntCC::NotEqual, a, 0);
+                emit_deopt_guard(builder, not_zero, pc, &written_in_block);
+                let res = builder.ins().ineg(a);
+                let in_safe = check_safe_i64(builder, res);
+                emit_deopt_guard(builder, in_safe, pc, &written_in_block);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor | OpCode::ShiftLeft | OpCode::ShiftRight => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let res = match inst.op {
+                    OpCode::BitAnd => builder.ins().band(a, b_v),
+                    OpCode::BitOr => builder.ins().bor(a, b_v),
+                    OpCode::BitXor => builder.ins().bxor(a, b_v),
+                    OpCode::ShiftLeft => {
+                        let sh = builder.ins().band_imm_u(b_v, 63);
+                        builder.ins().ishl(a, sh)
+                    }
+                    OpCode::ShiftRight => {
+                        let sh = builder.ins().band_imm_u(b_v, 63);
+                        builder.ins().sshr(a, sh)
+                    }
+                    _ => unreachable!(),
+                };
+                if inst.op == OpCode::ShiftLeft {
+                    let in_safe = check_safe_i64(builder, res);
+                    emit_deopt_guard(builder, in_safe, pc, &written_in_block);
+                }
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::BitNot => {
+                let a = builder.use_var(u_vars[&rb]);
+                let res = builder.ins().bnot(a);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Less | OpCode::Greater | OpCode::Equal => {
+                let a = builder.use_var(u_vars[&rb]);
+                let b_v = builder.use_var(u_vars[&rc]);
+                let cc = match inst.op {
+                    OpCode::Less => IntCC::SignedLessThan,
+                    OpCode::Greater => IntCC::SignedGreaterThan,
+                    OpCode::Equal => IntCC::Equal,
+                    _ => unreachable!(),
+                };
+                let cmp = builder.ins().icmp(cc, a, b_v);
+                let res = builder.ins().uextend(types::I8, cmp);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Not => {
+                let a = builder.use_var(u_vars[&rb]);
+                let res = builder.ins().bxor_imm_u(a, 1);
+                builder.def_var(u_vars[&ra], res);
+                written_in_block.insert(ra);
+                if !saw_branch {
+                    safe_prefix_writes.insert(ra);
+                }
+            }
+            OpCode::Jump => {
+                saw_branch = true;
+                let t = (pc as i32 + 1 + inst.operand as i32) as usize;
+                let dest = if t == plan.exit_target { exit_rebox_blk } else { ublocks[&t] };
+                builder.ins().jump(dest, &[]);
+                terminated = true;
+            }
+            OpCode::JumpIfFalse => {
+                saw_branch = true;
+                let t = (pc as i32 + 1 + inst.operand as i32) as usize;
+                let cond = builder.use_var(u_vars[&ra]);
+                let is_false = builder.ins().icmp_imm_u(IntCC::Equal, cond, 0);
+                let t_dest = if t == plan.exit_target { exit_rebox_blk } else { ublocks[&t] };
+                let f_dest = if pc + 1 == plan.exit_target { exit_rebox_blk } else { ublocks[&(pc + 1)] };
+                builder.ins().brif(is_false, t_dest, &[], f_dest, &[]);
+                terminated = true;
+            }
+            OpCode::Loop => {
+                let gc_flag_ptr = builder.ins().iconst(
+                    types::I64,
+                    (&crate::vm::gc::GC_NEEDS_STEP as *const std::sync::atomic::AtomicBool) as usize as i64,
+                );
+                let needs_gc = builder.ins().load(types::I8, MemFlags::new(), gc_flag_ptr, 0);
+                let do_gc = builder.ins().icmp_imm_s(IntCC::NotEqual, needs_gc, 0);
+                builder.ins().brif(do_gc, gc_rebox_blk, &[], unboxed_header_blk, &[]);
+                terminated = true;
+            }
+            _ => unreachable!("Unexpected opcode in unboxed loop plan"),
+        }
+    }
+
+    // GC safepoint re-box block.
+    builder.switch_to_block(gc_rebox_blk);
+    let fs_gc = builder.use_var(frame_slots_var);
+    for &r in &plan.all_regs {
+        if live_in_set.contains(&r) || safe_prefix_writes.contains(&r) {
+            let uval = builder.use_var(u_vars[&r]);
+            let boxed = rebox_val(builder, plan.reg_kinds[&r], uval);
+            builder.ins().store(MemFlags::new(), boxed, fs_gc, (r * 8) as i32);
+        }
+    }
+    let gc_ip = builder.ins().iconst(types::I64, plan.header as i64);
+    builder.ins().store(MemFlags::new(), gc_ip, ip_out_val, 0);
+    let gc_status = builder.ins().iconst(types::I64, 2);
+    builder.ins().return_(&[gc_status]);
+
+    // Normal exit re-box block.
+    builder.switch_to_block(exit_rebox_blk);
+    for &r in &plan.all_regs {
+        if live_in_set.contains(&r) || safe_prefix_writes.contains(&r) {
+            let uval = builder.use_var(u_vars[&r]);
+            let boxed = rebox_val(builder, plan.reg_kinds[&r], uval);
+            builder.def_var(reg_vars[r], boxed);
+        }
+    }
+    builder.ins().jump(boxed_exit_blk, &[]);
+}
 
 fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, FuncId>> {
     let mut map = HashMap::new();

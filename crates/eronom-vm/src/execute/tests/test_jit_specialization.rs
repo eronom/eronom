@@ -470,3 +470,63 @@ fn test_jit_global_ic_invalidation_and_multi_vm_parity() {
     );
     assert_eq!(vm_jit.get_global("total").unwrap().as_number(), 935.0);
 }
+
+#[test]
+fn test_jit_unboxed_loop_and_deopt_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn mod_sum(n) {
+            let sum = 0
+            for i in 1..n {
+                sum = sum + (i % 7)
+            }
+            return sum
+        }
+        fn bit_loop(n) {
+            let acc = 0
+            for i in 0..n {
+                acc = acc + ((i & 15) ^ 3)
+            }
+            return acc
+        }
+        fn overflow_deopt(start) {
+            let x = start
+            for i in 0..10 {
+                x = x + 1
+            }
+            return x
+        }
+        fn float_entry_fallback(start) {
+            let x = start
+            for i in 0..10 {
+                x = x + 1
+            }
+            return x
+        }
+        fn neg_mod_deopt(a) {
+            let x = a
+            let s = 0
+            for i in 0..5 {
+                s = s + (x % 3)
+                x = x - 1
+            }
+            return s
+        }
+        let r_mod = mod_sum(1000)
+        let r_bit = bit_loop(500)
+        let r_ovf = overflow_deopt(9007199254740988)
+        let r_flt = float_entry_fallback(1.5)
+        let r_neg = neg_mod_deopt(1)
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    for name in ["r_mod", "r_bit", "r_ovf", "r_flt", "r_neg"] {
+        assert_eq!(
+            vm_jit.get_global(name).unwrap().as_number(),
+            vm_interp.get_global(name).unwrap().as_number(),
+            "mismatch for {name}"
+        );
+    }
+}

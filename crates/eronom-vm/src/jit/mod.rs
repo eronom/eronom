@@ -1,5 +1,6 @@
 pub mod feedback;
 pub mod helpers;
+pub mod loop_opt;
 pub mod profile;
 pub mod clif;
 
