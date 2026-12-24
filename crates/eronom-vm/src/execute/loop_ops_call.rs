@@ -8,6 +8,7 @@ pub enum CallOpOutcome {
     ContinueLoop,
     ReturnResult(Value),
     EnterInterpreterFrame,
+    Throw(Value),
 }
 
 impl VM {
@@ -93,7 +94,22 @@ impl VM {
                     });
 
                     let initial_depth = self.frames.len() - 1;
-                    let res = self.execute_loop(initial_depth)?;
+                    let res = match self.execute_loop(initial_depth) {
+                        Ok(val) => val,
+                        Err(err_msg) => {
+                            if !self.thrown_value.is_null() {
+                                let thrown = self.thrown_value;
+                                self.thrown_value = Value::null();
+                                while self.frames.len() > initial_depth {
+                                    let popped_depth = self.frames.len();
+                                    self.free_raw_stack_for_depth(popped_depth);
+                                    self.frames.pop();
+                                }
+                                return Ok(CallOpOutcome::Throw(thrown));
+                            }
+                            return Err(err_msg);
+                        }
+                    };
                     if self.frames.len() <= target_depth {
                         return Ok(CallOpOutcome::ReturnResult(res));
                     }

@@ -46,6 +46,8 @@ pub struct VM {
     pub scheduler: super::scheduler::FiberScheduler,
 }
 
+pub const VM_HAS_ERROR_FLAG_OFFSET: i32 = std::mem::offset_of!(VM, has_error_flag) as i32;
+
 pub type JitCompileFn = fn(&mut VM, *mut crate::vm::gc::GcObject) -> *const std::ffi::c_void;
 pub type JitResetFn = fn();
 pub type JitResetIcFn = fn();

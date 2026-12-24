@@ -132,14 +132,29 @@ impl CraneliftJitEngine {
             let arg_count_out_val = params[7];
             let ret_val_out_val = params[8];
 
+            let has_handlers = !func.chunk.handlers.is_empty();
+            let reg_vars_for_err: std::cell::RefCell<Vec<cranelift_frontend::Variable>> =
+                std::cell::RefCell::new(Vec::new());
+            let mut reg_vars = Vec::with_capacity(num_regs);
+            for _ in 0..num_regs {
+                reg_vars.push(builder.declare_var(types::I64));
+            }
+            *reg_vars_for_err.borrow_mut() = reg_vars.clone();
+
             let check_vm_err = |b: &mut FunctionBuilder, err_pc: usize| {
-                let flag = b.ins().load(types::I8, MemFlags::new(), vm_val, 0);
+                let flag = b.ins().load(types::I8, MemFlags::new(), vm_val, crate::vm::execute::types::VM_HAS_ERROR_FLAG_OFFSET);
                 let is_err = b.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
                 let err_blk = b.create_block();
                 let ok_blk = b.create_block();
                 b.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
 
                 b.switch_to_block(err_blk);
+                if has_handlers {
+                    for (i, &rv) in reg_vars_for_err.borrow().iter().enumerate() {
+                        let v = b.use_var(rv);
+                        b.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                    }
+                }
                 let ip_c = b.ins().iconst(types::I64, err_pc as i64);
                 b.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
                 let null_val = b.ins().iconst(types::I64, TAG_NULL as i64);
@@ -153,10 +168,6 @@ impl CraneliftJitEngine {
             let spills_upvalues = func.chunk.code.iter().any(|inst| {
                 matches!(inst.op, OpCode::Closure | OpCode::CloseUpvalue)
             });
-            let mut reg_vars = Vec::with_capacity(num_regs);
-            for _ in 0..num_regs {
-                reg_vars.push(builder.declare_var(types::I64));
-            }
 
             // Load arguments into initial registers from frame_slots
             let null_const = builder.ins().iconst(types::I64, TAG_NULL as i64);
@@ -241,6 +252,7 @@ impl CraneliftJitEngine {
                 let rb = inst.rb as usize;
                 let rc = inst.rc as usize;
                 let operand = inst.operand as usize;
+                let in_try_handler = has_handlers && func.chunk.find_handler(pc).is_some();
 
                 match inst.op {
                     OpCode::LoadConst => {
@@ -290,6 +302,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_add", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -325,6 +340,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_sub", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -360,6 +378,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_mul", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -395,6 +416,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_div", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -403,8 +427,55 @@ impl CraneliftJitEngine {
                     OpCode::Mod => {
                         let vb = builder.use_var(reg_vars[rb]);
                         let vc = builder.use_var(reg_vars[rc]);
+                        let tag_num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let b_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, vb, tag_num_mask);
+                        let c_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, vc, tag_num_mask);
+                        let both_num = builder.ins().band(b_is_num, c_is_num);
+
+                        let check_int_block = builder.create_block();
+                        let fast_mod_block = builder.create_block();
+                        let slow_block = builder.create_block();
+                        let merge_block = builder.create_block();
+
+                        builder.ins().brif(both_num, check_int_block, &[], slow_block, &[]);
+
+                        builder.switch_to_block(check_int_block);
+                        let fb = builder.ins().bitcast(types::F64, MemFlags::new(), vb);
+                        let fc = builder.ins().bitcast(types::F64, MemFlags::new(), vc);
+                        let ib = builder.ins().fcvt_to_sint_sat(types::I64, fb);
+                        let ic = builder.ins().fcvt_to_sint_sat(types::I64, fc);
+                        let fb_rt = builder.ins().fcvt_from_sint(types::F64, ib);
+                        let fc_rt = builder.ins().fcvt_from_sint(types::F64, ic);
+                        let b_exact = builder.ins().fcmp(FloatCC::Equal, fb, fb_rt);
+                        let c_exact = builder.ins().fcmp(FloatCC::Equal, fc, fc_rt);
+                        // Restrict fast integer path to non-negative dividend (excluding -0.0) and positive divisor
+                        // so remainder matches IEEE floating-point remainder bit-for-bit.
+                        let b_nonneg = builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, ib, 0);
+                        let neg_zero = builder.ins().iconst(types::I64, 0x8000_0000_0000_0000u64 as i64);
+                        let b_not_negzero = builder.ins().icmp(IntCC::NotEqual, vb, neg_zero);
+                        let c_pos = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, ic, 0);
+                        let ok1 = builder.ins().band(b_exact, c_exact);
+                        let ok2 = builder.ins().band(b_nonneg, b_not_negzero);
+                        let ok3 = builder.ins().band(ok1, ok2);
+                        let ok = builder.ins().band(ok3, c_pos);
+                        builder.ins().brif(ok, fast_mod_block, &[], slow_block, &[]);
+
+                        builder.switch_to_block(fast_mod_block);
+                        let irem = builder.ins().srem(ib, ic);
+                        let frem = builder.ins().fcvt_from_sint(types::F64, irem);
+                        let res_bits = builder.ins().bitcast(types::I64, MemFlags::new(), frem);
+                        builder.def_var(reg_vars[ra], res_bits);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_mod", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(merge_block);
                     }
                     OpCode::Negate => {
                         let vb = builder.use_var(reg_vars[rb]);
@@ -426,6 +497,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_negate", &[vm_val, vb]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -500,6 +574,9 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_greater", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
@@ -531,45 +608,99 @@ impl CraneliftJitEngine {
 
                         builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_less", &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                         builder.ins().jump(merge_block, &[]);
 
                         builder.switch_to_block(merge_block);
                     }
-                    OpCode::BitAnd => {
+                    OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor | OpCode::ShiftLeft | OpCode::ShiftRight => {
                         let vb = builder.use_var(reg_vars[rb]);
                         let vc = builder.use_var(reg_vars[rc]);
-                        let res = call_helper(&mut builder, "er_jit_bit_and", &[vm_val, vb, vc]);
+                        let tag_num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let b_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, vb, tag_num_mask);
+                        let c_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, vc, tag_num_mask);
+                        let both_num = builder.ins().band(b_is_num, c_is_num);
+
+                        let fast_block = builder.create_block();
+                        let slow_block = builder.create_block();
+                        let merge_block = builder.create_block();
+
+                        builder.ins().brif(both_num, fast_block, &[], slow_block, &[]);
+
+                        builder.switch_to_block(fast_block);
+                        let fb = builder.ins().bitcast(types::F64, MemFlags::new(), vb);
+                        let fc = builder.ins().bitcast(types::F64, MemFlags::new(), vc);
+                        let ib = builder.ins().fcvt_to_sint_sat(types::I64, fb);
+                        let ic = builder.ins().fcvt_to_sint_sat(types::I64, fc);
+                        let ires = match inst.op {
+                            OpCode::BitAnd => builder.ins().band(ib, ic),
+                            OpCode::BitOr => builder.ins().bor(ib, ic),
+                            OpCode::BitXor => builder.ins().bxor(ib, ic),
+                            OpCode::ShiftLeft => {
+                                let sh = builder.ins().band_imm_u(ic, 63);
+                                builder.ins().ishl(ib, sh)
+                            }
+                            OpCode::ShiftRight => {
+                                let sh = builder.ins().band_imm_u(ic, 63);
+                                builder.ins().sshr(ib, sh)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let fres = builder.ins().fcvt_from_sint(types::F64, ires);
+                        let res_bits = builder.ins().bitcast(types::I64, MemFlags::new(), fres);
+                        builder.def_var(reg_vars[ra], res_bits);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(slow_block);
+                        let helper_name = match inst.op {
+                            OpCode::BitAnd => "er_jit_bit_and",
+                            OpCode::BitOr => "er_jit_bit_or",
+                            OpCode::BitXor => "er_jit_bit_xor",
+                            OpCode::ShiftLeft => "er_jit_shift_left",
+                            OpCode::ShiftRight => "er_jit_shift_right",
+                            _ => unreachable!(),
+                        };
+                        let res = call_helper(&mut builder, helper_name, &[vm_val, vb, vc]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
-                    }
-                    OpCode::BitOr => {
-                        let vb = builder.use_var(reg_vars[rb]);
-                        let vc = builder.use_var(reg_vars[rc]);
-                        let res = call_helper(&mut builder, "er_jit_bit_or", &[vm_val, vb, vc]);
-                        builder.def_var(reg_vars[ra], res);
-                    }
-                    OpCode::BitXor => {
-                        let vb = builder.use_var(reg_vars[rb]);
-                        let vc = builder.use_var(reg_vars[rc]);
-                        let res = call_helper(&mut builder, "er_jit_bit_xor", &[vm_val, vb, vc]);
-                        builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(merge_block);
                     }
                     OpCode::BitNot => {
                         let vb = builder.use_var(reg_vars[rb]);
+                        let tag_num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let b_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, vb, tag_num_mask);
+
+                        let fast_block = builder.create_block();
+                        let slow_block = builder.create_block();
+                        let merge_block = builder.create_block();
+
+                        builder.ins().brif(b_is_num, fast_block, &[], slow_block, &[]);
+
+                        builder.switch_to_block(fast_block);
+                        let fb = builder.ins().bitcast(types::F64, MemFlags::new(), vb);
+                        let ib = builder.ins().fcvt_to_sint_sat(types::I64, fb);
+                        let ires = builder.ins().bnot(ib);
+                        let fres = builder.ins().fcvt_from_sint(types::F64, ires);
+                        let res_bits = builder.ins().bitcast(types::I64, MemFlags::new(), fres);
+                        builder.def_var(reg_vars[ra], res_bits);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(slow_block);
                         let res = call_helper(&mut builder, "er_jit_bit_not", &[vm_val, vb]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
-                    }
-                    OpCode::ShiftLeft => {
-                        let vb = builder.use_var(reg_vars[rb]);
-                        let vc = builder.use_var(reg_vars[rc]);
-                        let res = call_helper(&mut builder, "er_jit_shift_left", &[vm_val, vb, vc]);
-                        builder.def_var(reg_vars[ra], res);
-                    }
-                    OpCode::ShiftRight => {
-                        let vb = builder.use_var(reg_vars[rb]);
-                        let vc = builder.use_var(reg_vars[rc]);
-                        let res = call_helper(&mut builder, "er_jit_shift_right", &[vm_val, vb, vc]);
-                        builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_block, &[]);
+
+                        builder.switch_to_block(merge_block);
                     }
                     OpCode::TypeOf => {
                         let vb = builder.use_var(reg_vars[rb]);
@@ -610,6 +741,9 @@ impl CraneliftJitEngine {
                         } else {
                             let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                             let res = call_helper(&mut builder, "er_jit_get_global", &[vm_val, name_val]);
+                            if in_try_handler {
+                                check_vm_err(&mut builder, pc);
+                            }
                             builder.def_var(reg_vars[ra], res);
                         }
                     }
@@ -624,6 +758,12 @@ impl CraneliftJitEngine {
                         builder.ins().brif(is_err, err_block, &[], ok_block, &[]);
 
                         builder.switch_to_block(err_block);
+                        if has_handlers {
+                            for i in 0..num_regs {
+                                let v = builder.use_var(reg_vars[i]);
+                                builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                            }
+                        }
                         let ip_c = builder.ins().iconst(types::I64, pc as i64);
                         builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
                         let null_val = builder.ins().iconst(types::I64, TAG_NULL as i64);
@@ -661,6 +801,9 @@ impl CraneliftJitEngine {
                         let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let obj = builder.use_var(reg_vars[rb]);
                         let res = call_helper(&mut builder, "er_jit_get_property", &[vm_val, obj, name_val]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::SetProperty => {
@@ -668,11 +811,17 @@ impl CraneliftJitEngine {
                         let obj = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
                         call_helper(&mut builder, "er_jit_set_property", &[vm_val, obj, val, name_val]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                     }
                     OpCode::GetIndex => {
                         let obj = builder.use_var(reg_vars[rb]);
                         let idx = builder.use_var(reg_vars[rc]);
                         let res = call_helper(&mut builder, "er_jit_get_index", &[vm_val, obj, idx]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                         builder.def_var(reg_vars[ra], res);
                     }
                     OpCode::SetIndex => {
@@ -680,6 +829,9 @@ impl CraneliftJitEngine {
                         let idx = builder.use_var(reg_vars[rb]);
                         let val = builder.use_var(reg_vars[rc]);
                         call_helper(&mut builder, "er_jit_set_index", &[vm_val, obj, idx, val]);
+                        if in_try_handler {
+                            check_vm_err(&mut builder, pc);
+                        }
                     }
                     OpCode::DefineStruct => {
                         let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
@@ -698,6 +850,10 @@ impl CraneliftJitEngine {
                         call_helper(&mut builder, "er_jit_set_upvalue", &[vm_val, idx_val, val]);
                     }
                     OpCode::Closure => {
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                        }
                         let raw_fn_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let res = call_helper(&mut builder, "er_jit_make_closure", &[vm_val, raw_fn_val]);
                         builder.def_var(reg_vars[ra], res);
@@ -728,7 +884,24 @@ impl CraneliftJitEngine {
                     }
                     OpCode::Loop => {
                         let target = (pc as i32 + 1 - inst.operand as i32) as usize;
-                        builder.ins().jump(block_map[&target], &[]);
+                        let gc_flag_ptr = builder.ins().iconst(
+                            types::I64,
+                            (&crate::vm::gc::GC_NEEDS_STEP as *const std::sync::atomic::AtomicBool) as usize as i64,
+                        );
+                        let needs_gc = builder.ins().load(types::I8, MemFlags::new(), gc_flag_ptr, 0);
+                        let do_gc = builder.ins().icmp_imm_s(IntCC::NotEqual, needs_gc, 0);
+                        let gc_block = builder.create_block();
+                        builder.ins().brif(do_gc, gc_block, &[], block_map[&target], &[]);
+
+                        builder.switch_to_block(gc_block);
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                        }
+                        let ip_c = builder.ins().iconst(types::I64, target as i64);
+                        builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
+                        let gc_status = builder.ins().iconst(types::I64, 2);
+                        builder.ins().return_(&[gc_status]);
                         terminated = true;
                     }
                     OpCode::Call => {
@@ -836,7 +1009,7 @@ impl CraneliftJitEngine {
                             builder.switch_to_block(check_self_block);
                         }
 
-                        let is_self_recurse_candidate = operand == func.arity && !func.is_async && func_obj.is_some();
+                        let is_self_recurse_candidate = operand == func.arity && !func.is_async && !has_handlers && func_obj.is_some();
                         let not_self_call_block = builder.create_block();
 
                         if is_self_recurse_candidate {
@@ -958,6 +1131,14 @@ impl CraneliftJitEngine {
                         terminated = true;
                     }
                     OpCode::Throw => {
+                        for i in 0..num_regs {
+                            let v = builder.use_var(reg_vars[i]);
+                            builder.ins().store(MemFlags::new(), v, frame_slots_val, (i * 8) as i32);
+                        }
+                        let thrown_val = builder.use_var(reg_vars[ra]);
+                        builder.ins().store(MemFlags::new(), thrown_val, ret_val_out_val, 0);
+                        let ip_c = builder.ins().iconst(types::I64, pc as i64);
+                        builder.ins().store(MemFlags::new(), ip_c, ip_out_val, 0);
                         let ret_status = builder.ins().iconst(types::I64, -1);
                         builder.ins().return_(&[ret_status]);
                         terminated = true;
@@ -1310,6 +1491,11 @@ fn calculate_resume_targets(func: &Function) -> Vec<bool> {
         if matches!(inst.op, OpCode::Call | OpCode::Await) {
             if pc + 1 < targets.len() {
                 targets[pc + 1] = true;
+            }
+        } else if inst.op == OpCode::Loop {
+            let target = (pc as i32 + 1 - inst.operand as i32) as usize;
+            if target < targets.len() {
+                targets[target] = true;
             }
         }
     }

@@ -340,6 +340,9 @@ impl VM {
                                 reload_stack!();
                                 ip = code_ptr.add(frame.ip);
                             }
+                            CallOpOutcome::Throw(thrown) => {
+                                handle_exception!(thrown);
+                            }
                         }
                     }
                     OpCode::Await => {

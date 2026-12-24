@@ -188,3 +188,142 @@ fn test_jit_execution_sync_attribute_purity() {
     assert!(fn_obj.is_pure, "@sync compute should be is_pure = true");
     assert!(!fn_obj.can_suspend, "@sync compute should be can_suspend = false");
 }
+
+fn run_vm_script_mode(source: &str, use_jit: bool) -> Result<VM, String> {
+    let temp_dir = std::env::current_dir().unwrap().join("target").join(format!(
+        "test_jit_mode_{}_{}",
+        use_jit,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let main_path = temp_dir.join("main.er");
+    std::fs::write(&main_path, source).unwrap();
+
+    let stmts = parse_and_resolve_imports(&main_path)?;
+    let compiler = Compiler::new();
+    let function = compiler.compile(&stmts)?;
+
+    let mut vm = VM::new();
+    vm.use_jit = use_jit;
+    vm.jit_threshold = 0;
+    crate::vm::execute::fiber::register_fiber_natives(&mut vm);
+    vm.register_global("print", Value::native_function(|_| Value::null()));
+    vm.register_global("sleep", Value::native_function(crate::vm::er_http::native_sleep));
+
+    let func_ptr = crate::vm::gc::gc_allocate(GcData::Function(Box::new(function)));
+    vm.run_function_ptr(func_ptr)?;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(vm)
+}
+
+#[test]
+fn test_jit_mod_and_bitwise_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn compute() {
+            let acc = 0
+            for i in 1..200 {
+                acc = acc + (i % 7)
+            }
+            let neg_mod = -17 % 5
+            let float_mod = 7.5 % 2.0
+            let b_and = 255 & 15
+            let b_or = 16 | 3
+            let b_xor = 255 ^ 15
+            let b_not = ~0
+            let shl = 3 << 4
+            let shr = -32 >> 2
+            let big_shl = 1 << 65
+            return acc + neg_mod + float_mod + b_and + b_or + b_xor + b_not + shl + shr + big_shl
+        }
+        let out = compute()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("out").unwrap().as_number(),
+        vm_interp.get_global("out").unwrap().as_number()
+    );
+}
+
+#[test]
+fn test_jit_loop_gc_safepoint_resumes_accurately() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    crate::vm::gc::GC_NEEDS_STEP.store(true, std::sync::atomic::Ordering::Release);
+    let src = r#"
+        fn sum_loop(n) {
+            let s = 0
+            for i in 1..n {
+                s = s + i
+            }
+            return s
+        }
+        let total = sum_loop(501)
+    "#;
+    let vm = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(vm.get_global("total").unwrap().as_number(), 125250.0);
+    assert!(!crate::vm::gc::GC_NEEDS_STEP.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn test_jit_try_catch_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn boom(x) {
+            if (x == 1) {
+                throw "direct"
+            }
+            if (x == 2) {
+                throw "helper_err"
+            }
+            return 42
+        }
+        fn exercise() {
+            let res = 0
+            try {
+                let before = 10
+                boom(1)
+                res = before
+            } catch (e) {
+                if (e == "direct") {
+                    res = res + 100
+                }
+            }
+            try {
+                let r = boom(2)
+                res = res + r
+            } catch (e2) {
+                res = res + 200
+            }
+            try {
+                try {
+                    throw "nested"
+                } catch (inner) {
+                    if (inner == "nested") {
+                        res = res + 30
+                    }
+                    throw "outer"
+                }
+            } catch (outer) {
+                if (outer == "outer") {
+                    res = res + 4
+                }
+            }
+            res = res + boom(0)
+            return res
+        }
+        let final_val = exercise()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("final_val").unwrap().as_number(),
+        vm_interp.get_global("final_val").unwrap().as_number()
+    );
+    assert_eq!(vm_jit.get_global("final_val").unwrap().as_number(), 376.0);
+}

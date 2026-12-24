@@ -71,7 +71,7 @@ impl VM {
                 let count = raw_func.invocation_count.get() + 1;
                 raw_func.invocation_count.set(count);
 
-                let can_jit = self.use_jit && !raw_func.is_async && raw_func.chunk.handlers.is_empty();
+                let can_jit = self.use_jit && !raw_func.is_async;
                 let native_ptr = if !can_jit {
                     None
                 } else if let Some(ptr) = raw_func.jit_ptr.get() {
@@ -87,7 +87,47 @@ impl VM {
                 } else {
                     let child_dest_reg = frame.dest_reg;
                     let initial_depth = self.frames.len() - 1;
-                    let res = self.execute_loop_interpreter(initial_depth)?;
+                    let res = match self.execute_loop_interpreter(initial_depth) {
+                        Ok(val) => val,
+                        Err(err_msg) => {
+                            let thrown = if !self.thrown_value.is_null() {
+                                let t = self.thrown_value;
+                                self.thrown_value = Value::null();
+                                t
+                            } else {
+                                return Err(err_msg);
+                            };
+                            while self.frames.len() > initial_depth {
+                                let popped_depth = self.frames.len();
+                                self.free_raw_stack_for_depth(popped_depth);
+                                self.frames.pop();
+                            }
+                            let mut caught = false;
+                            while self.frames.len() > target_depth {
+                                let frame_idx = self.frames.len() - 1;
+                                let curr_ip = self.frames[frame_idx].ip;
+                                let curr_func = get_raw_func(self.frames[frame_idx].function);
+                                if let Some(handler) = curr_func.chunk.find_handler(curr_ip).cloned() {
+                                    let frame_slots_target = self.stack.as_mut_ptr().add(self.frames[frame_idx].slots_offset);
+                                    *frame_slots_target.add(handler.err_reg as usize) = thrown;
+                                    self.frames[frame_idx].ip = handler.catch_ip;
+                                    caught = true;
+                                    break;
+                                } else if self.frames.len() > target_depth + 1 {
+                                    let popped_depth = self.frames.len();
+                                    self.free_raw_stack_for_depth(popped_depth);
+                                    self.frames.pop();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if caught {
+                                return self.execute_loop_interpreter(target_depth);
+                            }
+                            self.thrown_value = thrown;
+                            return Err(err_msg);
+                        }
+                    };
                     if self.frames.len() <= target_depth {
                         return Ok(res);
                     }
@@ -404,7 +444,7 @@ impl VM {
                         return Err(thrown.to_string());
                     }
                     let initial_frame_idx = self.frames.len() - 1;
-                    while !self.frames.is_empty() {
+                    while self.frames.len() > target_depth {
                         let frame_idx = self.frames.len() - 1;
                         let curr_ip = if frame_idx == initial_frame_idx {
                             ip_out
@@ -421,9 +461,9 @@ impl VM {
                             let frame_slots_target = self.stack.as_mut_ptr().add(self.frames[frame_idx].slots_offset);
                             *frame_slots_target.add(handler.err_reg as usize) = thrown;
                             self.frames[frame_idx].ip = handler.catch_ip;
-                            return self.execute_loop_interpreter(0);
+                            return self.execute_loop_interpreter(target_depth);
                         } else {
-                            if self.frames.len() > 1 {
+                            if self.frames.len() > target_depth + 1 {
                                 let popped_depth = self.frames.len();
                                 self.free_raw_stack_for_depth(popped_depth);
                                 self.frames.pop();
@@ -433,6 +473,7 @@ impl VM {
                         }
                     }
 
+                    self.thrown_value = thrown;
                     let err_str = match thrown.as_str() {
                         Some(s) => s.to_string(),
                         None => format!("{}", thrown),
