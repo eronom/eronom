@@ -5,6 +5,51 @@ use crate::vm::gc::{gc_allocate, gc_write_barrier, GcData, get_or_create_string}
 use crate::jit::profile::{JIT_PROFILING, JIT_PROFILER};
 
 #[unsafe(no_mangle)]
+pub extern "C" fn er_jit_get_property_ic(
+    vm: *mut VM,
+    obj: Value,
+    name_val: Value,
+    slot_ptr: *mut crate::jit::feedback::PropIcSlot,
+) -> Value {
+    if (obj.0 & 0xffff_0000_0000_0000) == crate::vm::value::TAG_OBJECT {
+        let ptr = (obj.0 & crate::vm::value::PTR_MASK) as *mut crate::vm::gc::GcObject;
+        unsafe {
+            if let GcData::Struct(s) = &(*ptr).data {
+                if let Some(&idx) = s.descriptor.field_indices.get(&MapKey(name_val)) {
+                    if !slot_ptr.is_null() {
+                        (*slot_ptr).record(s.descriptor.id, idx as u32);
+                    }
+                    return s.fields[idx];
+                }
+            }
+        }
+    }
+    er_jit_get_property_slow(vm, obj, name_val)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn er_jit_set_property_ic(
+    vm: *mut VM,
+    obj: Value,
+    val: Value,
+    name_val: Value,
+    slot_ptr: *mut crate::jit::feedback::PropIcSlot,
+) -> i64 {
+    let status = er_jit_set_property(vm, obj, val, name_val);
+    if status == 0 && !slot_ptr.is_null() && obj.is_object() {
+        let ptr = obj.as_gc_ptr();
+        unsafe {
+            if let GcData::Struct(s) = &(*ptr).data {
+                if let Some(&idx) = s.descriptor.field_indices.get(&MapKey(name_val)) {
+                    (*slot_ptr).record(s.descriptor.id, idx as u32);
+                }
+            }
+        }
+    }
+    status
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn er_jit_get_property(vm: *mut VM, obj: Value, name_val: Value) -> Value {
     if (obj.0 & 0xffff_0000_0000_0000) == crate::vm::value::TAG_OBJECT {
         let ptr = (obj.0 & crate::vm::value::PTR_MASK) as *mut crate::vm::gc::GcObject;

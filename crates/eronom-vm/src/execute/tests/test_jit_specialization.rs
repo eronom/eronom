@@ -327,3 +327,73 @@ fn test_jit_try_catch_parity() {
     );
     assert_eq!(vm_jit.get_global("final_val").unwrap().as_number(), 376.0);
 }
+
+#[test]
+fn test_jit_polymorphic_and_heap_struct_ic_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn read_x(o) {
+            return o.kx
+        }
+        fn write_x(o, v) {
+            o.kx = v
+        }
+        fn run_ic() {
+            let s1 = { kx: 1 }
+            let s2 = { a: 0, kx: 2 }
+            let s3 = { a: 0, b: 0, kx: 3 }
+            let s4 = { a: 0, b: 0, c: 0, kx: 4 }
+            let s5 = { a: 0, b: 0, c: 0, d: 0, kx: 5 }
+            let s6 = { a: 0, b: 0, c: 0, d: 0, e: 0, kx: 6 }
+            let sum = 0
+            for i in 0..50 {
+                sum = sum + read_x(s1) + read_x(s2) + read_x(s3) + read_x(s4) + read_x(s5) + read_x(s6)
+                write_x(s1, i)
+                write_x(s5, i + 10)
+            }
+            sum = sum + s1.kx + s5.kx
+            return sum
+        }
+        let total = run_ic()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("total").unwrap().as_number(),
+        vm_interp.get_global("total").unwrap().as_number()
+    );
+}
+
+#[test]
+fn test_jit_inline_array_index_and_write_barrier_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let src = r#"
+        fn run_arr() {
+            let arr = []
+            for i in 0..64 {
+                arr[i] = { val: i }
+            }
+            let sum = 0
+            for i in 0..64 {
+                sum = sum + arr[i].val
+            }
+            let oob = arr[999]
+            if (oob == null) {
+                sum = sum + 1
+            }
+            return sum
+        }
+        let out = run_arr()
+    "#;
+    let vm_interp = run_vm_script_mode(src, false).unwrap();
+    gc_free_all();
+    let vm_jit = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(
+        vm_jit.get_global("out").unwrap().as_number(),
+        vm_interp.get_global("out").unwrap().as_number()
+    );
+    assert_eq!(vm_jit.get_global("out").unwrap().as_number(), 2017.0);
+}

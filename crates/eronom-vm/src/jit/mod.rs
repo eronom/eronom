@@ -1,3 +1,4 @@
+pub mod feedback;
 pub mod helpers;
 pub mod profile;
 pub mod clif;

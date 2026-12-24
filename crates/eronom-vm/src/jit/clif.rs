@@ -11,15 +11,24 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use target_lexicon::Triple;
 
-use crate::vm::bytecode::{Function, OpCode};
+use crate::vm::bytecode::{Function, OpCode, RawScalarKind};
 use crate::vm::execute::VM;
 use crate::vm::gc::{
     array_layout_offsets, ArrayLayoutOffsets, GcData, GcObject,
-    GC_CLOSURE_FN_OFFSET, GC_COLOR_BLACK_U8, GC_DATA_TAG_CLOSURE,
-    GC_OBJECT_COLOR_OFFSET, GC_OBJECT_DATA_TAG_OFFSET,
+    GC_CLOSURE_FN_OFFSET, GC_COLOR_BLACK_U8, GC_DATA_TAG_CLOSURE, GC_DATA_TAG_STRUCT,
+    GC_OBJECT_COLOR_OFFSET, GC_OBJECT_DATA_TAG_OFFSET, GC_STRUCT_DESC_ID_OFFSET,
+    GC_STRUCT_DESC_OFFSET, GC_STRUCT_FIELDS_CAP_OFFSET, GC_STRUCT_FIELDS_INLINE_OFFSET,
+    GC_STRUCT_FIELDS_PTR_OFFSET,
 };
-use crate::vm::value::{TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_NUMBER_MASK, TAG_FUNCTION, TAG_METHOD_PUSH, TAG_METHOD_POP};
+use crate::vm::value::{
+    PTR_MASK, TAG_ARRAY, TAG_FALSE, TAG_FUNCTION, TAG_METHOD_POP, TAG_METHOD_PUSH, TAG_NULL,
+    TAG_NUMBER_MASK, TAG_OBJECT, TAG_RAW_PTR, TAG_TRUE,
+};
 use crate::vm::value::Value;
+use crate::jit::feedback::{
+    alloc_prop_ic_slot, clear_all_feedback_slots, PROP_IC_ENTRY_FIELD_OFFSET,
+    PROP_IC_ENTRY_SHAPE_OFFSET, PROP_IC_ENTRY_STRIDE, PROP_IC_LEN_OFFSET, PROP_IC_WAYS_OFFSET,
+};
 
 pub type JitFn = unsafe extern "C" fn(
     vm: *mut VM,
@@ -800,38 +809,300 @@ impl CraneliftJitEngine {
                     OpCode::GetProperty => {
                         let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let obj = builder.use_var(reg_vars[rb]);
-                        let res = call_helper(&mut builder, "er_jit_get_property", &[vm_val, obj, name_val]);
+                        let slot_ptr_addr = alloc_prop_ic_slot() as usize as i64;
+                        let slot_ptr = builder.ins().iconst(types::I64, slot_ptr_addr);
+
+                        let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                        let obj_tag = builder.ins().band(obj, tag_mask);
+                        let expected_obj_tag = builder.ins().iconst(types::I64, TAG_OBJECT as i64);
+                        let is_obj = builder.ins().icmp(IntCC::Equal, obj_tag, expected_obj_tag);
+
+                        let check_struct_blk = builder.create_block();
+                        let check_ic_blk = builder.create_block();
+                        let hit_blk = builder.create_block();
+                        let slow_blk = builder.create_block();
+                        let merge_blk = builder.create_block();
+
+                        let field_idx_var = builder.declare_var(types::I64);
+                        let obj_ptr_var = builder.declare_var(types::I64);
+
+                        builder.ins().brif(is_obj, check_struct_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(check_struct_blk);
+                        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                        let obj_ptr = builder.ins().band(obj, ptr_mask);
+                        builder.def_var(obj_ptr_var, obj_ptr);
+                        let data_tag = builder.ins().load(types::I8, MemFlags::new(), obj_ptr, GC_OBJECT_DATA_TAG_OFFSET);
+                        let is_struct = builder.ins().icmp_imm_u(IntCC::Equal, data_tag, GC_DATA_TAG_STRUCT as i64);
+                        builder.ins().brif(is_struct, check_ic_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(check_ic_blk);
+                        let desc_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, GC_STRUCT_DESC_OFFSET);
+                        let desc_id = builder.ins().load(types::I32, MemFlags::new(), desc_ptr, GC_STRUCT_DESC_ID_OFFSET);
+                        let ic_len = builder.ins().load(types::I8, MemFlags::new(), slot_ptr, PROP_IC_LEN_OFFSET);
+                        for way in 0..4i32 {
+                            let way_off = PROP_IC_WAYS_OFFSET + way * PROP_IC_ENTRY_STRIDE;
+                            let next_check = if way < 3 { builder.create_block() } else { slow_blk };
+                            let way_hit = builder.create_block();
+                            if way == 0 {
+                                let cached_id = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_SHAPE_OFFSET);
+                                let matched = builder.ins().icmp(IntCC::Equal, desc_id, cached_id);
+                                builder.ins().brif(matched, way_hit, &[], next_check, &[]);
+                            } else {
+                                let has_way = builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, ic_len, way as i64);
+                                let cmp_blk = builder.create_block();
+                                builder.ins().brif(has_way, cmp_blk, &[], slow_blk, &[]);
+                                builder.switch_to_block(cmp_blk);
+                                let cached_id = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_SHAPE_OFFSET);
+                                let matched = builder.ins().icmp(IntCC::Equal, desc_id, cached_id);
+                                builder.ins().brif(matched, way_hit, &[], next_check, &[]);
+                            }
+                            builder.switch_to_block(way_hit);
+                            let fidx_32 = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_FIELD_OFFSET);
+                            let fidx_64 = builder.ins().uextend(types::I64, fidx_32);
+                            builder.def_var(field_idx_var, fidx_64);
+                            builder.ins().jump(hit_blk, &[]);
+                            if way < 3 {
+                                builder.switch_to_block(next_check);
+                            }
+                        }
+
+                        builder.switch_to_block(hit_blk);
+                        let obj_p = builder.use_var(obj_ptr_var);
+                        let fidx = builder.use_var(field_idx_var);
+                        let cap = builder.ins().load(types::I32, MemFlags::new(), obj_p, GC_STRUCT_FIELDS_CAP_OFFSET);
+                        let is_inline = builder.ins().icmp_imm_u(IntCC::Equal, cap, 0);
+                        let inline_base = builder.ins().iadd_imm_s(obj_p, GC_STRUCT_FIELDS_INLINE_OFFSET as i64);
+                        let heap_base = builder.ins().load(types::I64, MemFlags::new(), obj_p, GC_STRUCT_FIELDS_PTR_OFFSET);
+                        let fields_base = builder.ins().select(is_inline, inline_base, heap_base);
+                        let field_off = builder.ins().ishl_imm_u(fidx, 3);
+                        let field_addr = builder.ins().iadd(fields_base, field_off);
+                        let hit_val = builder.ins().load(types::I64, MemFlags::new(), field_addr, 0);
+                        builder.def_var(reg_vars[ra], hit_val);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(slow_blk);
+                        let res = call_helper(&mut builder, "er_jit_get_property_ic", &[vm_val, obj, name_val, slot_ptr]);
                         if in_try_handler {
                             check_vm_err(&mut builder, pc);
                         }
                         builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(merge_blk);
                     }
                     OpCode::SetProperty => {
                         let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
                         let obj = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
-                        call_helper(&mut builder, "er_jit_set_property", &[vm_val, obj, val, name_val]);
+                        let slot_ptr_addr = alloc_prop_ic_slot() as usize as i64;
+                        let slot_ptr = builder.ins().iconst(types::I64, slot_ptr_addr);
+
+                        let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                        let obj_tag = builder.ins().band(obj, tag_mask);
+                        let expected_obj_tag = builder.ins().iconst(types::I64, TAG_OBJECT as i64);
+                        let is_obj = builder.ins().icmp(IntCC::Equal, obj_tag, expected_obj_tag);
+
+                        let check_struct_blk = builder.create_block();
+                        let check_ic_blk = builder.create_block();
+                        let hit_blk = builder.create_block();
+                        let wb_blk = builder.create_block();
+                        let slow_blk = builder.create_block();
+                        let merge_blk = builder.create_block();
+
+                        let field_idx_var = builder.declare_var(types::I64);
+                        let obj_ptr_var = builder.declare_var(types::I64);
+
+                        builder.ins().brif(is_obj, check_struct_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(check_struct_blk);
+                        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                        let obj_ptr = builder.ins().band(obj, ptr_mask);
+                        builder.def_var(obj_ptr_var, obj_ptr);
+                        let data_tag = builder.ins().load(types::I8, MemFlags::new(), obj_ptr, GC_OBJECT_DATA_TAG_OFFSET);
+                        let is_struct = builder.ins().icmp_imm_u(IntCC::Equal, data_tag, GC_DATA_TAG_STRUCT as i64);
+                        builder.ins().brif(is_struct, check_ic_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(check_ic_blk);
+                        let desc_ptr = builder.ins().load(types::I64, MemFlags::new(), obj_ptr, GC_STRUCT_DESC_OFFSET);
+                        let desc_id = builder.ins().load(types::I32, MemFlags::new(), desc_ptr, GC_STRUCT_DESC_ID_OFFSET);
+                        let ic_len = builder.ins().load(types::I8, MemFlags::new(), slot_ptr, PROP_IC_LEN_OFFSET);
+                        for way in 0..4i32 {
+                            let way_off = PROP_IC_WAYS_OFFSET + way * PROP_IC_ENTRY_STRIDE;
+                            let next_check = if way < 3 { builder.create_block() } else { slow_blk };
+                            let way_hit = builder.create_block();
+                            if way == 0 {
+                                let cached_id = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_SHAPE_OFFSET);
+                                let matched = builder.ins().icmp(IntCC::Equal, desc_id, cached_id);
+                                builder.ins().brif(matched, way_hit, &[], next_check, &[]);
+                            } else {
+                                let has_way = builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, ic_len, way as i64);
+                                let cmp_blk = builder.create_block();
+                                builder.ins().brif(has_way, cmp_blk, &[], slow_blk, &[]);
+                                builder.switch_to_block(cmp_blk);
+                                let cached_id = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_SHAPE_OFFSET);
+                                let matched = builder.ins().icmp(IntCC::Equal, desc_id, cached_id);
+                                builder.ins().brif(matched, way_hit, &[], next_check, &[]);
+                            }
+                            builder.switch_to_block(way_hit);
+                            let fidx_32 = builder.ins().load(types::I32, MemFlags::new(), slot_ptr, way_off + PROP_IC_ENTRY_FIELD_OFFSET);
+                            let fidx_64 = builder.ins().uextend(types::I64, fidx_32);
+                            builder.def_var(field_idx_var, fidx_64);
+                            builder.ins().jump(hit_blk, &[]);
+                            if way < 3 {
+                                builder.switch_to_block(next_check);
+                            }
+                        }
+
+                        builder.switch_to_block(hit_blk);
+                        let obj_p = builder.use_var(obj_ptr_var);
+                        let fidx = builder.use_var(field_idx_var);
+                        let cap = builder.ins().load(types::I32, MemFlags::new(), obj_p, GC_STRUCT_FIELDS_CAP_OFFSET);
+                        let is_inline = builder.ins().icmp_imm_u(IntCC::Equal, cap, 0);
+                        let inline_base = builder.ins().iadd_imm_s(obj_p, GC_STRUCT_FIELDS_INLINE_OFFSET as i64);
+                        let heap_base = builder.ins().load(types::I64, MemFlags::new(), obj_p, GC_STRUCT_FIELDS_PTR_OFFSET);
+                        let fields_base = builder.ins().select(is_inline, inline_base, heap_base);
+                        let field_off = builder.ins().ishl_imm_u(fidx, 3);
+                        let field_addr = builder.ins().iadd(fields_base, field_off);
+                        builder.ins().store(MemFlags::new(), val, field_addr, 0);
+
+                        let color_byte = builder.ins().load(types::I8, MemFlags::new(), obj_p, GC_OBJECT_COLOR_OFFSET);
+                        let is_black = builder.ins().icmp_imm_u(IntCC::Equal, color_byte, GC_COLOR_BLACK_U8 as i64);
+                        builder.ins().brif(is_black, wb_blk, &[], merge_blk, &[]);
+
+                        builder.switch_to_block(wb_blk);
+                        call_helper(&mut builder, "er_jit_write_barrier", &[obj_p, val]);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(slow_blk);
+                        call_helper(&mut builder, "er_jit_set_property_ic", &[vm_val, obj, val, name_val, slot_ptr]);
                         if in_try_handler {
                             check_vm_err(&mut builder, pc);
                         }
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(merge_blk);
                     }
                     OpCode::GetIndex => {
                         let obj = builder.use_var(reg_vars[rb]);
                         let idx = builder.use_var(reg_vars[rc]);
+
+                        let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                        let obj_tag = builder.ins().band(obj, tag_mask);
+                        let arr_tag = builder.ins().iconst(types::I64, TAG_ARRAY as i64);
+                        let is_arr = builder.ins().icmp(IntCC::Equal, obj_tag, arr_tag);
+                        let num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let is_num = builder.ins().icmp(IntCC::UnsignedLessThan, idx, num_mask);
+                        let can_fast = builder.ins().band(is_arr, is_num);
+
+                        let bounds_blk = builder.create_block();
+                        let fast_blk = builder.create_block();
+                        let slow_blk = builder.create_block();
+                        let merge_blk = builder.create_block();
+                        let idx_var = builder.declare_var(types::I64);
+                        let arr_ptr_var = builder.declare_var(types::I64);
+
+                        builder.ins().brif(can_fast, bounds_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(bounds_blk);
+                        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                        let arr_ptr = builder.ins().band(obj, ptr_mask);
+                        builder.def_var(arr_ptr_var, arr_ptr);
+                        let idx_f = builder.ins().bitcast(types::F64, MemFlags::new(), idx);
+                        let idx_i = builder.ins().fcvt_to_sint_sat(types::I64, idx_f);
+                        let idx_rt = builder.ins().fcvt_from_sint(types::F64, idx_i);
+                        let is_exact = builder.ins().fcmp(FloatCC::Equal, idx_f, idx_rt);
+                        let is_nonneg = builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, idx_i, 0);
+                        let len = builder.ins().load(types::I64, MemFlags::new(), arr_ptr, array_offsets.len);
+                        let in_len = builder.ins().icmp(IntCC::SignedLessThan, idx_i, len);
+                        let ok1 = builder.ins().band(is_exact, is_nonneg);
+                        let ok = builder.ins().band(ok1, in_len);
+                        builder.def_var(idx_var, idx_i);
+                        builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(fast_blk);
+                        let ap = builder.use_var(arr_ptr_var);
+                        let i_val = builder.use_var(idx_var);
+                        let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), ap, array_offsets.ptr);
+                        let elem_off = builder.ins().ishl_imm_u(i_val, 3);
+                        let elem_addr = builder.ins().iadd(buf_ptr, elem_off);
+                        let elem_val = builder.ins().load(types::I64, MemFlags::new(), elem_addr, 0);
+                        builder.def_var(reg_vars[ra], elem_val);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(slow_blk);
                         let res = call_helper(&mut builder, "er_jit_get_index", &[vm_val, obj, idx]);
                         if in_try_handler {
                             check_vm_err(&mut builder, pc);
                         }
                         builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(merge_blk);
                     }
                     OpCode::SetIndex => {
                         let obj = builder.use_var(reg_vars[ra]);
                         let idx = builder.use_var(reg_vars[rb]);
                         let val = builder.use_var(reg_vars[rc]);
+
+                        let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                        let obj_tag = builder.ins().band(obj, tag_mask);
+                        let arr_tag = builder.ins().iconst(types::I64, TAG_ARRAY as i64);
+                        let is_arr = builder.ins().icmp(IntCC::Equal, obj_tag, arr_tag);
+                        let num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let is_num = builder.ins().icmp(IntCC::UnsignedLessThan, idx, num_mask);
+                        let can_fast = builder.ins().band(is_arr, is_num);
+
+                        let bounds_blk = builder.create_block();
+                        let fast_blk = builder.create_block();
+                        let wb_blk = builder.create_block();
+                        let slow_blk = builder.create_block();
+                        let merge_blk = builder.create_block();
+                        let idx_var = builder.declare_var(types::I64);
+                        let arr_ptr_var = builder.declare_var(types::I64);
+
+                        builder.ins().brif(can_fast, bounds_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(bounds_blk);
+                        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                        let arr_ptr = builder.ins().band(obj, ptr_mask);
+                        builder.def_var(arr_ptr_var, arr_ptr);
+                        let idx_f = builder.ins().bitcast(types::F64, MemFlags::new(), idx);
+                        let idx_i = builder.ins().fcvt_to_sint_sat(types::I64, idx_f);
+                        let idx_rt = builder.ins().fcvt_from_sint(types::F64, idx_i);
+                        let is_exact = builder.ins().fcmp(FloatCC::Equal, idx_f, idx_rt);
+                        let is_nonneg = builder.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, idx_i, 0);
+                        let len = builder.ins().load(types::I64, MemFlags::new(), arr_ptr, array_offsets.len);
+                        let in_len = builder.ins().icmp(IntCC::SignedLessThan, idx_i, len);
+                        let ok1 = builder.ins().band(is_exact, is_nonneg);
+                        let ok = builder.ins().band(ok1, in_len);
+                        builder.def_var(idx_var, idx_i);
+                        builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(fast_blk);
+                        let ap = builder.use_var(arr_ptr_var);
+                        let i_val = builder.use_var(idx_var);
+                        let buf_ptr = builder.ins().load(types::I64, MemFlags::new(), ap, array_offsets.ptr);
+                        let elem_off = builder.ins().ishl_imm_u(i_val, 3);
+                        let elem_addr = builder.ins().iadd(buf_ptr, elem_off);
+                        builder.ins().store(MemFlags::new(), val, elem_addr, 0);
+
+                        let color_byte = builder.ins().load(types::I8, MemFlags::new(), ap, GC_OBJECT_COLOR_OFFSET);
+                        let is_black = builder.ins().icmp_imm_u(IntCC::Equal, color_byte, GC_COLOR_BLACK_U8 as i64);
+                        builder.ins().brif(is_black, wb_blk, &[], merge_blk, &[]);
+
+                        builder.switch_to_block(wb_blk);
+                        call_helper(&mut builder, "er_jit_write_barrier", &[ap, val]);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(slow_blk);
                         call_helper(&mut builder, "er_jit_set_index", &[vm_val, obj, idx, val]);
                         if in_try_handler {
                             check_vm_err(&mut builder, pc);
                         }
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(merge_blk);
                     }
                     OpCode::DefineStruct => {
                         let name_val = builder.ins().iconst(types::I64, func.chunk.constants[operand].0 as i64);
@@ -1164,32 +1435,160 @@ impl CraneliftJitEngine {
                     }
                     OpCode::RawLoad => {
                         let meta = func.chunk.raw_ops[operand];
-                        let packed = ((meta.kind as u64)
-                            | if meta.has_index { 1u64 << 8 } else { 0 }
-                            | ((meta.elem_size as u64) << 16)) as i64;
-                        let packed_c = builder.ins().iconst(types::I64, packed);
-                        let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
                         let base = builder.use_var(reg_vars[rb]);
                         let idx = if meta.has_index {
                             builder.use_var(reg_vars[rc])
                         } else {
                             builder.ins().iconst(types::I64, TAG_NULL as i64)
                         };
-                        let res = call_helper(
-                            &mut builder,
-                            "er_jit_raw_load",
-                            &[vm_val, packed_c, off_c, base, idx],
-                        );
-                        check_vm_err(&mut builder, pc);
-                        builder.def_var(reg_vars[ra], res);
+                        if meta.kind == RawScalarKind::StrSlice {
+                            let packed = ((meta.kind as u64)
+                                | if meta.has_index { 1u64 << 8 } else { 0 }
+                                | ((meta.elem_size as u64) << 16)) as i64;
+                            let packed_c = builder.ins().iconst(types::I64, packed);
+                            let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                            let res = call_helper(
+                                &mut builder,
+                                "er_jit_raw_load",
+                                &[vm_val, packed_c, off_c, base, idx],
+                            );
+                            check_vm_err(&mut builder, pc);
+                            builder.def_var(reg_vars[ra], res);
+                        } else {
+                            let dbg_ptr = builder.ins().iconst(
+                                types::I64,
+                                eronom_core::debug_alloc::enabled_flag_ptr() as usize as i64,
+                            );
+                            let dbg_on = builder.ins().load(types::I8, MemFlags::new(), dbg_ptr, 0);
+                            let dbg_off = builder.ins().icmp_imm_u(IntCC::Equal, dbg_on, 0);
+                            let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                            let base_tag = builder.ins().band(base, tag_mask);
+                            let raw_tag = builder.ins().iconst(types::I64, TAG_RAW_PTR as i64);
+                            let is_raw = builder.ins().icmp(IntCC::Equal, base_tag, raw_tag);
+                            let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let raw_ptr = builder.ins().band(base, ptr_mask);
+                            let non_null = builder.ins().icmp_imm_u(IntCC::NotEqual, raw_ptr, 0);
+                            let is_raw_nn = builder.ins().band(is_raw, non_null);
+                            let ok_base = builder.ins().band(dbg_off, is_raw_nn);
+                            let ok_all = if meta.has_index {
+                                let num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                                let idx_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, idx, num_mask);
+                                builder.ins().band(ok_base, idx_is_num)
+                            } else {
+                                ok_base
+                            };
+
+                            let fast_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            let merge_blk = builder.create_block();
+                            builder.ins().brif(ok_all, fast_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(fast_blk);
+                            let addr = if meta.has_index {
+                                let idx_f = builder.ins().bitcast(types::F64, MemFlags::new(), idx);
+                                let idx_i = builder.ins().fcvt_to_sint_sat(types::I64, idx_f);
+                                let elem_sz = builder.ins().iconst(types::I64, meta.elem_size.max(1) as i64);
+                                let scaled = builder.ins().imul(idx_i, elem_sz);
+                                let p1 = builder.ins().iadd(raw_ptr, scaled);
+                                if meta.field_offset != 0 {
+                                    builder.ins().iadd_imm_s(p1, meta.field_offset as i64)
+                                } else {
+                                    p1
+                                }
+                            } else if meta.field_offset != 0 {
+                                builder.ins().iadd_imm_s(raw_ptr, meta.field_offset as i64)
+                            } else {
+                                raw_ptr
+                            };
+                            let loaded_val = match meta.kind {
+                                RawScalarKind::I8 => {
+                                    let v = builder.ins().sload8(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_sint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::U8 => {
+                                    let v = builder.ins().uload8(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_uint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::I16 => {
+                                    let v = builder.ins().sload16(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_sint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::U16 => {
+                                    let v = builder.ins().uload16(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_uint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::I32 => {
+                                    let v = builder.ins().sload32(MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_sint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::U32 => {
+                                    let v = builder.ins().uload32(MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_uint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::I64 => {
+                                    let v = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_sint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::U64 => {
+                                    let v = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fcvt_from_uint(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::F32 => {
+                                    let v = builder.ins().load(types::F32, MemFlags::new(), addr, 0);
+                                    let f = builder.ins().fpromote(types::F64, v);
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), f)
+                                }
+                                RawScalarKind::F64 => {
+                                    builder.ins().load(types::I64, MemFlags::new(), addr, 0)
+                                }
+                                RawScalarKind::Bool => {
+                                    let v = builder.ins().uload8(types::I64, MemFlags::new(), addr, 0);
+                                    let is_true = builder.ins().icmp_imm_u(IntCC::NotEqual, v, 0);
+                                    let t_v = builder.ins().iconst(types::I64, TAG_TRUE as i64);
+                                    let f_v = builder.ins().iconst(types::I64, TAG_FALSE as i64);
+                                    builder.ins().select(is_true, t_v, f_v)
+                                }
+                                RawScalarKind::Ptr => {
+                                    let p = builder.ins().load(types::I64, MemFlags::new(), addr, 0);
+                                    let is_null = builder.ins().icmp_imm_u(IntCC::Equal, p, 0);
+                                    let p_masked = builder.ins().band(p, ptr_mask);
+                                    let tagged = builder.ins().bor(raw_tag, p_masked);
+                                    let null_v = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                                    builder.ins().select(is_null, null_v, tagged)
+                                }
+                                RawScalarKind::StrSlice => unreachable!(),
+                            };
+                            builder.def_var(reg_vars[ra], loaded_val);
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(slow_blk);
+                            let packed = ((meta.kind as u64)
+                                | if meta.has_index { 1u64 << 8 } else { 0 }
+                                | ((meta.elem_size as u64) << 16)) as i64;
+                            let packed_c = builder.ins().iconst(types::I64, packed);
+                            let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                            let res = call_helper(
+                                &mut builder,
+                                "er_jit_raw_load",
+                                &[vm_val, packed_c, off_c, base, idx],
+                            );
+                            check_vm_err(&mut builder, pc);
+                            builder.def_var(reg_vars[ra], res);
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(merge_blk);
+                        }
                     }
                     OpCode::RawStore => {
                         let meta = func.chunk.raw_ops[operand];
-                        let packed = ((meta.kind as u64)
-                            | if meta.has_index { 1u64 << 8 } else { 0 }
-                            | ((meta.elem_size as u64) << 16)) as i64;
-                        let packed_c = builder.ins().iconst(types::I64, packed);
-                        let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
                         let base = builder.use_var(reg_vars[ra]);
                         let val = builder.use_var(reg_vars[rb]);
                         let idx = if meta.has_index {
@@ -1197,24 +1596,196 @@ impl CraneliftJitEngine {
                         } else {
                             builder.ins().iconst(types::I64, TAG_NULL as i64)
                         };
-                        call_helper(
-                            &mut builder,
-                            "er_jit_raw_store",
-                            &[vm_val, packed_c, off_c, base, val, idx],
-                        );
-                        check_vm_err(&mut builder, pc);
+                        if meta.kind == RawScalarKind::StrSlice {
+                            let packed = ((meta.kind as u64)
+                                | if meta.has_index { 1u64 << 8 } else { 0 }
+                                | ((meta.elem_size as u64) << 16)) as i64;
+                            let packed_c = builder.ins().iconst(types::I64, packed);
+                            let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                            call_helper(
+                                &mut builder,
+                                "er_jit_raw_store",
+                                &[vm_val, packed_c, off_c, base, val, idx],
+                            );
+                            check_vm_err(&mut builder, pc);
+                        } else {
+                            let dbg_ptr = builder.ins().iconst(
+                                types::I64,
+                                eronom_core::debug_alloc::enabled_flag_ptr() as usize as i64,
+                            );
+                            let dbg_on = builder.ins().load(types::I8, MemFlags::new(), dbg_ptr, 0);
+                            let dbg_off = builder.ins().icmp_imm_u(IntCC::Equal, dbg_on, 0);
+                            let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                            let base_tag = builder.ins().band(base, tag_mask);
+                            let raw_tag = builder.ins().iconst(types::I64, TAG_RAW_PTR as i64);
+                            let is_raw = builder.ins().icmp(IntCC::Equal, base_tag, raw_tag);
+                            let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                            let raw_ptr = builder.ins().band(base, ptr_mask);
+                            let non_null = builder.ins().icmp_imm_u(IntCC::NotEqual, raw_ptr, 0);
+                            let is_raw_nn = builder.ins().band(is_raw, non_null);
+                            let ok_base = builder.ins().band(dbg_off, is_raw_nn);
+                            let num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                            let ok_idx = if meta.has_index {
+                                let idx_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, idx, num_mask);
+                                builder.ins().band(ok_base, idx_is_num)
+                            } else {
+                                ok_base
+                            };
+                            let ok_val = match meta.kind {
+                                RawScalarKind::Bool => ok_idx,
+                                RawScalarKind::Ptr => {
+                                    let null_tag = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                                    let val_is_null = builder.ins().icmp(IntCC::Equal, val, null_tag);
+                                    let val_tag = builder.ins().band(val, tag_mask);
+                                    let val_is_raw = builder.ins().icmp(IntCC::Equal, val_tag, raw_tag);
+                                    let ok_ptr = builder.ins().bor(val_is_null, val_is_raw);
+                                    builder.ins().band(ok_idx, ok_ptr)
+                                }
+                                _ => {
+                                    let val_is_num = builder.ins().icmp(IntCC::UnsignedLessThan, val, num_mask);
+                                    builder.ins().band(ok_idx, val_is_num)
+                                }
+                            };
+
+                            let fast_blk = builder.create_block();
+                            let slow_blk = builder.create_block();
+                            let merge_blk = builder.create_block();
+                            builder.ins().brif(ok_val, fast_blk, &[], slow_blk, &[]);
+
+                            builder.switch_to_block(fast_blk);
+                            let addr = if meta.has_index {
+                                let idx_f = builder.ins().bitcast(types::F64, MemFlags::new(), idx);
+                                let idx_i = builder.ins().fcvt_to_sint_sat(types::I64, idx_f);
+                                let elem_sz = builder.ins().iconst(types::I64, meta.elem_size.max(1) as i64);
+                                let scaled = builder.ins().imul(idx_i, elem_sz);
+                                let p1 = builder.ins().iadd(raw_ptr, scaled);
+                                if meta.field_offset != 0 {
+                                    builder.ins().iadd_imm_s(p1, meta.field_offset as i64)
+                                } else {
+                                    p1
+                                }
+                            } else if meta.field_offset != 0 {
+                                builder.ins().iadd_imm_s(raw_ptr, meta.field_offset as i64)
+                            } else {
+                                raw_ptr
+                            };
+                            match meta.kind {
+                                RawScalarKind::I8 | RawScalarKind::U8 => {
+                                    let f = builder.ins().bitcast(types::F64, MemFlags::new(), val);
+                                    let i = builder.ins().fcvt_to_sint_sat(types::I64, f);
+                                    builder.ins().istore8(MemFlags::new(), i, addr, 0);
+                                }
+                                RawScalarKind::I16 | RawScalarKind::U16 => {
+                                    let f = builder.ins().bitcast(types::F64, MemFlags::new(), val);
+                                    let i = builder.ins().fcvt_to_sint_sat(types::I64, f);
+                                    builder.ins().istore16(MemFlags::new(), i, addr, 0);
+                                }
+                                RawScalarKind::I32 | RawScalarKind::U32 => {
+                                    let f = builder.ins().bitcast(types::F64, MemFlags::new(), val);
+                                    let i = builder.ins().fcvt_to_sint_sat(types::I64, f);
+                                    builder.ins().istore32(MemFlags::new(), i, addr, 0);
+                                }
+                                RawScalarKind::I64 | RawScalarKind::U64 => {
+                                    let f = builder.ins().bitcast(types::F64, MemFlags::new(), val);
+                                    let i = builder.ins().fcvt_to_sint_sat(types::I64, f);
+                                    builder.ins().store(MemFlags::new(), i, addr, 0);
+                                }
+                                RawScalarKind::F32 => {
+                                    let f64_v = builder.ins().bitcast(types::F64, MemFlags::new(), val);
+                                    let f32_v = builder.ins().fdemote(types::F32, f64_v);
+                                    builder.ins().store(MemFlags::new(), f32_v, addr, 0);
+                                }
+                                RawScalarKind::F64 => {
+                                    builder.ins().store(MemFlags::new(), val, addr, 0);
+                                }
+                                RawScalarKind::Bool => {
+                                    let false_tag = builder.ins().iconst(types::I64, TAG_FALSE as i64);
+                                    let null_tag = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                                    let is_f = builder.ins().icmp(IntCC::Equal, val, false_tag);
+                                    let is_n = builder.ins().icmp(IntCC::Equal, val, null_tag);
+                                    let is_falsey = builder.ins().bor(is_f, is_n);
+                                    let one = builder.ins().iconst(types::I8, 1);
+                                    let zero = builder.ins().iconst(types::I8, 0);
+                                    let b = builder.ins().select(is_falsey, zero, one);
+                                    builder.ins().store(MemFlags::new(), b, addr, 0);
+                                }
+                                RawScalarKind::Ptr => {
+                                    let null_tag = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                                    let is_n = builder.ins().icmp(IntCC::Equal, val, null_tag);
+                                    let raw_v = builder.ins().band(val, ptr_mask);
+                                    let zero = builder.ins().iconst(types::I64, 0);
+                                    let p = builder.ins().select(is_n, zero, raw_v);
+                                    builder.ins().store(MemFlags::new(), p, addr, 0);
+                                }
+                                RawScalarKind::StrSlice => unreachable!(),
+                            }
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(slow_blk);
+                            let packed = ((meta.kind as u64)
+                                | if meta.has_index { 1u64 << 8 } else { 0 }
+                                | ((meta.elem_size as u64) << 16)) as i64;
+                            let packed_c = builder.ins().iconst(types::I64, packed);
+                            let off_c = builder.ins().iconst(types::I64, meta.field_offset as i64);
+                            call_helper(
+                                &mut builder,
+                                "er_jit_raw_store",
+                                &[vm_val, packed_c, off_c, base, val, idx],
+                            );
+                            check_vm_err(&mut builder, pc);
+                            builder.ins().jump(merge_blk, &[]);
+
+                            builder.switch_to_block(merge_blk);
+                        }
                     }
                     OpCode::RawPtrAdd => {
                         let base = builder.use_var(reg_vars[rb]);
                         let idx = builder.use_var(reg_vars[rc]);
-                        let es_c = builder.ins().iconst(types::I64, operand.max(1) as i64);
+                        let elem_size = operand.max(1) as i64;
+
+                        let tag_mask = builder.ins().iconst(types::I64, 0xffff_0000_0000_0000u64 as i64);
+                        let base_tag = builder.ins().band(base, tag_mask);
+                        let raw_tag = builder.ins().iconst(types::I64, TAG_RAW_PTR as i64);
+                        let is_raw = builder.ins().icmp(IntCC::Equal, base_tag, raw_tag);
+                        let ptr_mask = builder.ins().iconst(types::I64, PTR_MASK as i64);
+                        let raw_ptr = builder.ins().band(base, ptr_mask);
+                        let non_null = builder.ins().icmp_imm_u(IntCC::NotEqual, raw_ptr, 0);
+                        let num_mask = builder.ins().iconst(types::I64, TAG_NUMBER_MASK as i64);
+                        let is_num = builder.ins().icmp(IntCC::UnsignedLessThan, idx, num_mask);
+                        let nn_num = builder.ins().band(non_null, is_num);
+                        let ok = builder.ins().band(is_raw, nn_num);
+
+                        let fast_blk = builder.create_block();
+                        let slow_blk = builder.create_block();
+                        let merge_blk = builder.create_block();
+                        builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+                        builder.switch_to_block(fast_blk);
+                        let idx_f = builder.ins().bitcast(types::F64, MemFlags::new(), idx);
+                        let idx_i = builder.ins().fcvt_to_sint_sat(types::I64, idx_f);
+                        let es_c = builder.ins().iconst(types::I64, elem_size);
+                        let byte_delta = builder.ins().imul(idx_i, es_c);
+                        let new_ptr = builder.ins().iadd(raw_ptr, byte_delta);
+                        let is_z = builder.ins().icmp_imm_u(IntCC::Equal, new_ptr, 0);
+                        let new_masked = builder.ins().band(new_ptr, ptr_mask);
+                        let tagged = builder.ins().bor(raw_tag, new_masked);
+                        let null_v = builder.ins().iconst(types::I64, TAG_NULL as i64);
+                        let fast_res = builder.ins().select(is_z, null_v, tagged);
+                        builder.def_var(reg_vars[ra], fast_res);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(slow_blk);
+                        let es_s = builder.ins().iconst(types::I64, elem_size);
                         let res = call_helper(
                             &mut builder,
                             "er_jit_raw_ptr_add",
-                            &[vm_val, base, idx, es_c],
+                            &[vm_val, base, idx, es_s],
                         );
                         check_vm_err(&mut builder, pc);
                         builder.def_var(reg_vars[ra], res);
+                        builder.ins().jump(merge_blk, &[]);
+
+                        builder.switch_to_block(merge_blk);
                     }
                     OpCode::RawMemCopy => {
                         let dst = builder.use_var(reg_vars[ra]);
@@ -1366,6 +1937,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
     let helpers_4_args = [
         "er_jit_set_property", "er_jit_set_index", "er_jit_define_struct",
         "er_jit_raw_alloc", "er_jit_raw_ptr_add", "er_jit_raw_realloc",
+        "er_jit_get_property_ic",
     ];
 
     for name in helpers_4_args {
@@ -1385,6 +1957,7 @@ fn declare_vm_helpers(module: &mut JITModule) -> anyhow::Result<HashMap<String, 
         "er_jit_raw_str_op",
         "er_jit_raw_arena_op",
         "er_jit_raw_fb_op",
+        "er_jit_set_property_ic",
     ] {
         let mut sig = module.make_signature();
         for _ in 0..5 {
@@ -1437,7 +2010,9 @@ fn register_vm_helpers(builder: &mut JITBuilder) {
         ("er_jit_make_array", helpers::er_jit_make_array as *const u8),
         ("er_jit_make_object", helpers::er_jit_make_object as *const u8),
         ("er_jit_get_property", helpers::er_jit_get_property as *const u8),
+        ("er_jit_get_property_ic", helpers::er_jit_get_property_ic as *const u8),
         ("er_jit_set_property", helpers::er_jit_set_property as *const u8),
+        ("er_jit_set_property_ic", helpers::er_jit_set_property_ic as *const u8),
         ("er_jit_get_index", helpers::er_jit_get_index as *const u8),
         ("er_jit_set_index", helpers::er_jit_set_index as *const u8),
         ("er_jit_call_fast", helpers::er_jit_call_fast as *const u8),
@@ -1582,6 +2157,7 @@ pub fn clif_compile_function(_vm: &mut VM, func_obj: *mut GcObject) -> *const c_
 }
 
 pub fn clif_reset_jit_state() {
+    clear_all_feedback_slots();
     CLIF_JIT_CACHE.with(|cache| cache.borrow_mut().clear());
     CLIF_JIT_ENGINE.with(|cell| {
         *cell.borrow_mut() = None;

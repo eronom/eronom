@@ -42,6 +42,11 @@ pub fn is_enabled() -> bool {
     DEBUG_ALLOC_ENABLED.load(Ordering::Relaxed)
 }
 
+#[inline]
+pub fn enabled_flag_ptr() -> *const AtomicBool {
+    &DEBUG_ALLOC_ENABLED as *const AtomicBool
+}
+
 pub fn set_enabled(enabled: bool) {
     DEBUG_ALLOC_ENABLED.store(enabled, Ordering::Release);
 }

@@ -521,6 +521,7 @@ const GC_DATA_STRUCT_PAYLOAD_OFFSET: usize = {
     ((tag_off + 1) + (align - 1)) & !(align - 1)
 };
 
+pub const GC_STRUCT_DESC_ID_OFFSET: i32 = std::mem::offset_of!(StructDescriptor, id) as i32;
 pub const GC_STRUCT_DESC_OFFSET: i32 =
     (GC_DATA_STRUCT_PAYLOAD_OFFSET + std::mem::offset_of!(GcStruct, descriptor)) as i32;
 pub const GC_STRUCT_FIELDS_PTR_OFFSET: i32 = (GC_DATA_STRUCT_PAYLOAD_OFFSET
