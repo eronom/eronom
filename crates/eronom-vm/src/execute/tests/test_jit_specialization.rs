@@ -589,9 +589,125 @@ fn test_jit_background_worker_compiles_and_resets_cleanly() {
     }
     assert!(installed, "expected background worker to publish jit_ptr");
 
+    // Also enqueue a brand-new uncompiled function directly to prove the worker thread builds it.
+    let fresh_fn_path = temp_dir.join("fresh.er");
+    std::fs::write(&fresh_fn_path, "fn worker_only(x) { return x * 7 + 1 }").unwrap();
+    let fresh_stmts = parse_and_resolve_imports(&fresh_fn_path).unwrap();
+    let fresh_root = Compiler::new().compile(&fresh_stmts).unwrap();
+    let fresh_fn_obj = fresh_root
+        .chunk
+        .constants
+        .iter()
+        .find(|v| v.is_function())
+        .map(|v| v.as_gc_ptr())
+        .expect("worker_only constant");
+    let first_poll = crate::jit::background::poll_or_enqueue(fresh_fn_obj);
+    assert!(first_poll.is_none(), "expected initial enqueue to return None");
+    let mut worker_ready = false;
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline2 {
+        if crate::jit::background::poll_or_enqueue(fresh_fn_obj).is_some() {
+            worker_ready = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(worker_ready, "expected background worker to compile fresh function");
+
     // Epoch bump clears pending jobs safely without crashing.
     let epoch_before = crate::jit::background::current_jit_epoch();
     crate::jit::reset_jit_state();
     assert!(crate::jit::background::current_jit_epoch() > epoch_before);
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_jit_raw_mem_debug_alloc_guard_parity() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gc_free_all();
+    let prev = eronom_core::debug_alloc::is_enabled();
+    let src = r#"
+        fn sum_raw() {
+            let mut s = 0
+            raw {
+                let p: *i32 = Memory.alloc<i32>(8)
+                for i in 0..8 {
+                    p[i] = i * 10
+                }
+                for i in 0..8 {
+                    s = s + p[i]
+                }
+                Memory.free(p)
+            }
+            return s
+        }
+        let out = sum_raw()
+    "#;
+    eronom_core::debug_alloc::set_enabled(false);
+    let vm_fast = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(vm_fast.get_global("out").unwrap().as_number(), 280.0);
+
+    eronom_core::debug_alloc::set_enabled(true);
+    let vm_dbg = run_vm_script_mode(src, true).unwrap();
+    assert_eq!(vm_dbg.get_global("out").unwrap().as_number(), 280.0);
+
+    let uaf_src = r#"
+        raw {
+            let p: *i32 = Memory.alloc<i32>(4)
+            Memory.free(p)
+            let bad: i32 = p[0]
+        }
+    "#;
+    let uaf_res = run_vm_script_mode(uaf_src, true);
+    assert!(uaf_res.is_err(), "expected debug allocator UAF check to fire in JIT");
+    eronom_core::debug_alloc::set_enabled(prev);
+}
+
+#[test]
+fn test_jit_call_ic_nested_frame_reallocation_regression() {
+    let _lock = crate::vm::gc::TEST_GC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let src = r#"
+        fn wrap_chunk(id, body) {
+            let cid = ""
+            if (id != null) { cid = "" + id }
+            let inner = ""
+            if (body != null) { inner = "" + body }
+            return "[" + cid + ":" + inner + "]"
+        }
+        fn render_hole(x) {
+            let out = ""
+            let items = ["a", "b"]
+            for item in items {
+                out = out + item + x
+            }
+            return out
+        }
+        fn dispatch(x) {
+            let a = wrap_chunk("0", render_hole(x))
+            let b = wrap_chunk("1", render_hole(x))
+            return a + "|" + b
+        }
+        let mut last = ""
+        for i in 0..32 {
+            let x = "" + i
+            last = dispatch(x)
+        }
+    "#;
+
+    let mut last_len = 0usize;
+    for sync_mode in [false, true] {
+        gc_free_all();
+        crate::jit::reset_jit_state();
+        if sync_mode {
+            unsafe { std::env::set_var("ER_SYNC_JIT", "1"); }
+        } else {
+            unsafe { std::env::remove_var("ER_SYNC_JIT"); }
+        }
+        let vm = run_vm_script_mode(src, true).unwrap();
+        let got = vm.get_global("last").unwrap().as_str().unwrap().to_string();
+        assert_eq!(got, "[0:a31b31]|[1:a31b31]");
+        last_len = got.len();
+    }
+    unsafe { std::env::remove_var("ER_SYNC_JIT"); }
+    assert_eq!(last_len, 21);
 }
