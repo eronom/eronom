@@ -88,7 +88,6 @@ impl VM {
                     Some(ptr)
                 } else if self.jit_threshold == 0
                     || raw_func.has_loop
-                    || self.frames.len() <= 1
                     || crate::jit::background::sync_jit_forced()
                 {
                     super::types::JIT_COMPILE_HOOK.map(|compile| compile(self, raw_fn_ptr))
